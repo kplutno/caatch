@@ -10,14 +10,19 @@ from app.services.freshness import evaluate_connection_freshness
 
 
 def test_freshness_policy_weights_recent_event_heavier_than_old_event() -> None:
-    now = datetime(2026, 12, 28, 0, 0, 0)
+    now = datetime(2026, 12, 28, 12, 0, 0)
     person = Entity(id=uuid.uuid4(), type=EntityType.person, name="Leader")
-    recent_ev = Entity(
+    today_ev = Entity(
         id=uuid.uuid4(),
         type=EntityType.event,
-        name="2026 Summit",
-        occurred_at=datetime(2026, 10, 1),
-        ended_at=datetime(2026, 10, 3),
+        name="Today Summit",
+        occurred_at=datetime(2026, 12, 28, 11, 0, 0),
+    )
+    yesterday_ev = Entity(
+        id=uuid.uuid4(),
+        type=EntityType.event,
+        name="Yesterday Summit",
+        occurred_at=datetime(2026, 12, 27, 12, 0, 0),
     )
     old_ev = Entity(
         id=uuid.uuid4(),
@@ -26,19 +31,28 @@ def test_freshness_policy_weights_recent_event_heavier_than_old_event() -> None:
         occurred_at=datetime(1945, 2, 4),
         ended_at=datetime(1945, 2, 11),
     )
-    c_recent = Connection(
-        source_id=person.id, target_id=recent_ev.id, label=ConnectionLabel.ATTENDED
+    c_today = Connection(
+        source_id=person.id, target_id=today_ev.id, label=ConnectionLabel.ATTENDED
+    )
+    c_yesterday = Connection(
+        source_id=person.id, target_id=yesterday_ev.id, label=ConnectionLabel.ATTENDED
     )
     c_old = Connection(
         source_id=person.id, target_id=old_ev.id, label=ConnectionLabel.ATTENDED
     )
 
-    s_recent = evaluate_connection_freshness(person, c_recent, recent_ev, now=now)
+    s_today = evaluate_connection_freshness(person, c_today, today_ev, now=now)
+    s_yesterday = evaluate_connection_freshness(
+        person, c_yesterday, yesterday_ev, now=now
+    )
     s_old = evaluate_connection_freshness(person, c_old, old_ev, now=now)
 
-    assert s_recent.freshness > 0.95
-    assert s_old.freshness < 0.20
-    assert s_recent.weight > s_old.weight * 4
+    # Exponential hour curve (e^2 - 1)/(e^(x/24 + 2) - 1): today ~ 0.96, 24h ~ 0.37, 1945 ~ 0.05
+    assert s_today.freshness > 0.90
+    assert 0.30 < s_yesterday.freshness < 0.45
+    assert s_old.freshness <= 0.06
+    assert s_today.weight > s_yesterday.weight * 2
+    assert s_today.weight > s_old.weight * 10
 
 
 def test_ongoing_org_membership_scores_heavier_than_ended_membership() -> None:
@@ -147,3 +161,80 @@ async def test_persons_sorted_by_weighted_relevance_and_include_connections(
     assert top["connection_breakdown"] == {"event": 1, "organization": 1}
     assert len(top["top_connections"]) == 2
     assert top["top_connections"][0]["weight"] >= top["top_connections"][1]["weight"]
+
+
+@pytest.mark.asyncio
+async def test_dynamic_freshest_events_gives_up_to_10_for_active_and_fewer_for_old(
+    client: AsyncClient,
+) -> None:
+    from datetime import UTC, timedelta
+
+    now = datetime.now(UTC).replace(tzinfo=None)
+    p_active = (await client.post("/api/persons", json={"name": "Very Active"})).json()
+    p_rare = (
+        await client.post("/api/persons", json={"name": "Historical Only"})
+    ).json()
+    org = (await client.post("/api/organizations", json={"name": "Some Org"})).json()
+
+    # Active person: 12 fresh events today + 1 org
+    for i in range(12):
+        ev = (
+            await client.post(
+                "/api/events",
+                json={
+                    "name": f"Breaking Event {i}",
+                    "occurred_at": (now - timedelta(hours=i)).isoformat(),
+                },
+            )
+        ).json()
+        await client.post(
+            "/api/connections",
+            json={
+                "source_id": p_active["id"],
+                "target_id": ev["id"],
+                "label": "ATTENDED",
+            },
+        )
+    await client.post(
+        "/api/connections",
+        json={
+            "source_id": p_active["id"],
+            "target_id": org["id"],
+            "label": "MEMBER_OF",
+        },
+    )
+
+    # Historical person: 5 old events from 1945 -> should only get 2 shown dynamically
+    for i in range(5):
+        ev = (
+            await client.post(
+                "/api/events",
+                json={
+                    "name": f"Old Treaty {i}",
+                    "occurred_at": f"194{i + 1}-05-01T00:00:00",
+                },
+            )
+        ).json()
+        await client.post(
+            "/api/connections",
+            json={
+                "source_id": p_rare["id"],
+                "target_id": ev["id"],
+                "label": "ATTENDED",
+            },
+        )
+
+    resp = await client.get(
+        "/api/persons?sort=relevance&include_connections=true"
+        "&connection_entity_type=event&dynamic_connections=true&max_connections_per_entity=10"
+    )
+    assert resp.status_code == 200
+    by_id = {p["id"]: p for p in resp.json()["items"]}
+
+    active_conns = by_id[p_active["id"]]["top_connections"]
+    rare_conns = by_id[p_rare["id"]]["top_connections"]
+
+    assert len(active_conns) == 10
+    assert all(c["counterpart_type"] == "event" for c in active_conns)
+    assert len(rare_conns) == 2
+    assert all(c["counterpart_type"] == "event" for c in rare_conns)

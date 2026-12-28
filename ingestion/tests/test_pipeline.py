@@ -91,6 +91,7 @@ async def test_ingest_transform_and_incremental_refresh(tmp_path: Path) -> None:
             "event": 1,
             "place": 2,
             "organization": 1,
+            "publication": 0,
         }
         assert ingest_res.dataset.connections.height == 5
         assert ingest_res.wikipedia_summary_count == 2

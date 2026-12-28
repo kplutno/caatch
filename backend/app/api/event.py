@@ -10,6 +10,7 @@ from app.api._entity_crud import (
     create_typed_entity,
     delete_typed_entity,
     get_typed_entity,
+    list_entity_connections_paginated,
     list_typed_entities,
     update_typed_entity,
 )
@@ -17,6 +18,7 @@ from app.database import get_session
 from app.models.entity import EntityType
 from app.models.event import EventCreate, EventRead
 from app.models.pagination import PaginatedResponse
+from app.models.person import WeightedConnectionRead
 
 router = APIRouter(prefix="/api/events", tags=["events"])
 
@@ -72,6 +74,30 @@ async def read_event(
     event_id: uuid.UUID, session: Annotated[AsyncSession, Depends(get_session)]
 ):
     return await get_typed_entity(session, EntityType.event, event_id, "Event")
+
+
+@router.get(
+    "/{event_id}/publications",
+    response_model=PaginatedResponse[WeightedConnectionRead],
+)
+async def read_event_publications(
+    event_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    include_sources: bool = False,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+):
+    """Return SQL-paginated Publications (articles/posts) mentioning this event."""
+    return await list_entity_connections_paginated(
+        session,
+        EntityType.event,
+        event_id,
+        "Event",
+        counterpart_type=EntityType.publication,
+        include_sources=include_sources,
+        page=page,
+        page_size=page_size,
+    )
 
 
 @router.put("/{event_id}", response_model=EventRead)

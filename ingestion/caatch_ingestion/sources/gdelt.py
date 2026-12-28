@@ -21,8 +21,9 @@ import polars as pl
 
 from caatch_ingestion.config import FetchConfig, GdeltSourceConfig
 from caatch_ingestion.filters import ResolvedFilter
-from caatch_ingestion.geo import resolve_country_by_fips
+from caatch_ingestion.geo import COUNTRIES, resolve_country_by_fips
 from caatch_ingestion.ids import connection_uuid, content_hash, entity_uuid, source_uuid
+from caatch_ingestion.publications import PublicationEngine
 from caatch_ingestion.retry import RetryPolicy, retry_async
 from caatch_ingestion.schemas import (
     CATALOG_SCHEMA,
@@ -31,6 +32,7 @@ from caatch_ingestion.schemas import (
     SOURCE_SCHEMA,
     empty_frame,
 )
+from caatch_ingestion.sources.wikipedia import WikipediaClient
 from caatch_ingestion.transform import TransformedDataset
 
 GDELT_LASTUPDATE_URL = "http://data.gdeltproject.org/gdeltv2/lastupdate.txt"
@@ -55,7 +57,163 @@ _BAD_NAME_TOKENS = {
     "new york times",
     "washington post",
     "the guardian",
+    "wall street journal",
+    "los angeles times",
+    "white house",
+    "wall street",
+    "capitol hill",
+    "downing street",
+    "supreme court",
+    "european union",
+    "european commission",
+    "european parliament",
+    "united nations",
+    "red cross",
+    "los angeles",
+    "las vegas",
+    "san francisco",
+    "san diego",
+    "san antonio",
+    "san jose",
+    "santa fe",
+    "santa monica",
+    "santa barbara",
+    "new york",
+    "new jersey",
+    "new mexico",
+    "new orleans",
+    "new hampshire",
+    "new england",
+    "north carolina",
+    "south carolina",
+    "north dakota",
+    "south dakota",
+    "west virginia",
+    "rhode island",
+    "el paso",
+    "fort worth",
+    "kansas city",
+    "salt lake",
+    "palm beach",
+    "mar a lago",
+    "silicon valley",
+    "buenos aires",
+    "rio de janeiro",
+    "sao paulo",
+    "hong kong",
+    "tel aviv",
+    "abu dhabi",
+    "kuala lumpur",
+    "st petersburg",
+    "saint petersburg",
+    "costa rica",
+    "puerto rico",
+    "sri lanka",
+    "saudi arabia",
+    "united states",
+    "united kingdom",
+    "great britain",
+    "northern ireland",
+    "middle east",
+    "eastern europe",
+    "western europe",
+    "north america",
+    "south america",
+    "latin america",
+    "atlantic ocean",
+    "pacific ocean",
+    "indian ocean",
+    "arctic ocean",
+    "black sea",
+    "red sea",
+    "baltic sea",
+    "north sea",
+    "mediterranean sea",
+    "persian gulf",
 }
+
+_NON_PERSON_KEYWORDS = frozenset(
+    {
+        "ocean",
+        "sea",
+        "river",
+        "lake",
+        "bay",
+        "gulf",
+        "strait",
+        "island",
+        "islands",
+        "mountain",
+        "mountains",
+        "valley",
+        "desert",
+        "peninsula",
+        "county",
+        "city",
+        "town",
+        "village",
+        "state",
+        "province",
+        "voivodeship",
+        "district",
+        "municipality",
+        "airport",
+        "highway",
+        "bridge",
+        "street",
+        "avenue",
+        "boulevard",
+        "plaza",
+        "square",
+        "park",
+        "university",
+        "college",
+        "school",
+        "hospital",
+        "ministry",
+        "department",
+        "agency",
+        "bureau",
+        "committee",
+        "commission",
+        "council",
+        "parliament",
+        "congress",
+        "senate",
+        "court",
+        "police",
+        "military",
+        "army",
+        "navy",
+        "airforce",
+        "party",
+        "union",
+        "alliance",
+        "federation",
+        "association",
+        "foundation",
+        "institute",
+        "corporation",
+        "company",
+        "bank",
+        "group",
+        "media",
+        "news",
+        "press",
+        "times",
+        "herald",
+        "tribune",
+        "gazette",
+        "journal",
+        "post",
+        "telegraph",
+        "daily",
+    }
+)
+
+_COUNTRY_NAMES_NORM: frozenset[str] = frozenset(
+    re.sub(r"[^a-z0-9]+", " ", c.name.lower()).strip() for c in COUNTRIES
+)
 
 CAMEO_ROOT_LABELS: dict[str, str] = {
     "01": "Public statement",
@@ -146,10 +304,39 @@ def _extract_page_title(extras_xml: str | None) -> str | None:
     return title if len(title) >= 12 else None
 
 
-def _parse_v2_names(raw: str | None, *, max_items: int, is_person: bool) -> list[str]:
+def _extract_gkg_location_names(raw_locations: str | None) -> set[str]:
+    """Extract normalized place names from GDELT GKG V2Locations to filter NER false positives."""
+    if not raw_locations:
+        return set()
+    names: set[str] = set()
+    for entry in raw_locations.split(";"):
+        fields = entry.split("#")
+        if len(fields) < 2:
+            continue
+        fullname = fields[1].strip()
+        if not fullname:
+            continue
+        for part in fullname.split(","):
+            norm = normalize_entity_name(part)
+            if norm:
+                names.add(norm)
+        full_norm = normalize_entity_name(fullname)
+        if full_norm:
+            names.add(full_norm)
+    return names
+
+
+def _parse_v2_names(
+    raw: str | None,
+    *,
+    max_items: int,
+    is_person: bool,
+    excluded_norms: set[str] | None = None,
+) -> list[str]:
     """Extract deduplicated clean names from GDELT GKG V2Persons or V2Organizations."""
     if not raw or max_items <= 0:
         return []
+    blocked = excluded_norms or set()
     out: list[str] = []
     seen: set[str] = set()
     for token in raw.split(";"):
@@ -162,8 +349,14 @@ def _parse_v2_names(raw: str | None, *, max_items: int, is_person: bool) -> list
         if is_person and (len(words) < 2 or len(words) > 4):
             continue
         norm = normalize_entity_name(name_part)
-        if not norm or norm in seen or norm in _BAD_NAME_TOKENS:
+        if not norm or norm in seen or norm in _BAD_NAME_TOKENS or norm in blocked:
             continue
+        if is_person:
+            norm_words = norm.split()
+            if norm in _COUNTRY_NAMES_NORM or any(
+                w in _NON_PERSON_KEYWORDS for w in norm_words
+            ):
+                continue
         seen.add(norm)
         # Preserve original capitalization if mixed, otherwise Title Case
         display = (
@@ -284,10 +477,12 @@ def parse_gdelt_gkg_csv(
             continue
         if url in metadata:
             continue
+        v2_locations = parts[10] if len(parts) > 10 else ""
         v2_persons = parts[12] if len(parts) > 12 else ""
         v2_orgs = parts[14] if len(parts) > 14 else ""
         extras = parts[26] if len(parts) > 26 else ""
         metadata[url] = {
+            "v2_locations": v2_locations,
             "v2_persons": v2_persons,
             "v2_orgs": v2_orgs,
             "extras": extras,
@@ -328,19 +523,20 @@ def generate_slice_timestamps_for_window(
     end_ts: str,
     *,
     max_slices: int = 96,
+    step_minutes: int = 15,
 ) -> list[str]:
-    """Generate 15-minute GDELT timestamps oldest-first within (start_ts, end_ts]."""
+    """Generate GDELT timestamps oldest-first within (start_ts, end_ts] at `step_minutes` cadence."""
     start_dt = datetime.strptime(start_ts, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
     end_dt = datetime.strptime(end_ts, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
     if end_dt <= start_dt:
         return []
 
-    # Snap cursor to the next 15-minute boundary after start_dt
-    cursor = start_dt + timedelta(minutes=15)
+    step = timedelta(minutes=max(15, step_minutes))
+    cursor = start_dt + step
     slices: list[str] = []
     while cursor <= end_dt and len(slices) < max_slices:
         slices.append(cursor.strftime("%Y%m%d%H%M%S"))
-        cursor += timedelta(minutes=15)
+        cursor += step
     return slices
 
 
@@ -352,11 +548,13 @@ class GdeltClient:
         fetch_config: FetchConfig,
         *,
         http_client: httpx.AsyncClient | None = None,
+        wikipedia_client: WikipediaClient | None = None,
         retry_policy: RetryPolicy | None = None,
         lastupdate_url: str = GDELT_LASTUPDATE_URL,
         base_url: str = GDELT_BASE_URL,
     ) -> None:
         self._cfg = fetch_config
+        self._wiki_client = wikipedia_client
         self._retry_policy = retry_policy or RetryPolicy(
             max_attempts=4, base_delay_seconds=1.0, max_delay_seconds=20.0
         )
@@ -512,6 +710,13 @@ class GdeltClient:
             known_by_name=known_by_name,
             fetched_at=now,
         )
+        if self._cfg.enrich_wikipedia:
+            ds = await enrich_gdelt_dataset_bios(
+                ds,
+                self._cfg,
+                wikipedia_client=self._wiki_client,
+                fetched_at=now,
+            )
         return ds, len(selected_rows)
 
     async def fetch_filtered_dataset(
@@ -664,6 +869,13 @@ class GdeltClient:
             known_by_name=known_by_name,
             fetched_at=now,
         )
+        if self._cfg.enrich_wikipedia:
+            dataset = await enrich_gdelt_dataset_bios(
+                dataset,
+                self._cfg,
+                wikipedia_client=self._wiki_client,
+                fetched_at=now,
+            )
         return GdeltFetchResult(
             dataset=dataset,
             slices_fetched=len(non_empty_slices),
@@ -691,6 +903,7 @@ def transform_gdelt_rows(
     source_records: list[dict[str, object]] = []
     catalog_records: list[dict[str, object]] = []
     seen_event_clusters: dict[str, str] = {}
+    pub_engine = PublicationEngine(fetched_at=now)
 
     def _resolve_or_create_entity(
         *,
@@ -723,6 +936,8 @@ def transform_gdelt_rows(
                 "external_id": f"{source_prefix}:{external_key}",
                 "name": name,
                 "description": description,
+                "url": None,
+                "publisher": None,
                 "country_code": country_code,
                 "country_name": country_name,
                 "region": region,
@@ -732,6 +947,8 @@ def transform_gdelt_rows(
                 "place_kind": place_kind,
                 "occurred_at": occurred_at,
                 "ended_at": None,
+                "published_at": None,
+                "source_updated_at": None,
                 "ingested_at": now_naive,
                 "updated_at": now,
                 "ingest_date": ingest_date,
@@ -739,12 +956,26 @@ def transform_gdelt_rows(
         )
         return eid, False
 
+    # Precompute known non-person names (places & organizations) so GDELT NER never promotes them as people
+    known_non_persons: set[str] = {
+        norm_name
+        for (etype, norm_name) in name_index
+        if etype in {"place", "organization"}
+    }
+
     for row in event_rows:
         source_url = str(row["source_url"])
         event_ext_id = str(row["event_id"])
-        occurred_at = _parse_gdelt_datetime(
-            str(row["dateadded"]) if row.get("dateadded") else None,
-            str(row["sqldate"]) if row.get("sqldate") else None,
+        # Separate event date (SQLDATE) from article publication timestamp (DATEADDED)
+        raw_sqldate = str(row["sqldate"]) if row.get("sqldate") else None
+        raw_dateadded = str(row["dateadded"]) if row.get("dateadded") else None
+        article_published_at = _parse_gdelt_datetime(raw_dateadded, raw_sqldate)
+        occurred_at = (
+            _parse_gdelt_datetime(None, raw_sqldate)
+            if raw_sqldate
+            and raw_dateadded
+            and raw_sqldate.strip()[:8] != raw_dateadded.strip()[:8]
+            else article_published_at
         )
         c_code = (
             str(row["parsed_country_code"]) if row.get("parsed_country_code") else None
@@ -810,6 +1041,8 @@ def transform_gdelt_rows(
                     "external_id": f"gdelt:{event_ext_id}",
                     "name": event_name,
                     "description": event_desc,
+                    "url": None,
+                    "publisher": None,
                     "country_code": c_code,
                     "country_name": c_name,
                     "region": region,
@@ -819,6 +1052,8 @@ def transform_gdelt_rows(
                     "place_kind": None,
                     "occurred_at": occurred_at,
                     "ended_at": None,
+                    "published_at": None,
+                    "source_updated_at": None,
                     "ingested_at": now_naive,
                     "updated_at": now,
                     "ingest_date": ingest_date,
@@ -845,8 +1080,36 @@ def transform_gdelt_rows(
                 }
             )
 
-        # News article provenance link on the event
+        # News article provenance link + first-class Publication entity mentioning the event
         domain = _domain_label(source_url)
+        pub_id = pub_engine.register_publication(
+            url=source_url,
+            title=event_name,
+            published_at=article_published_at,
+            description=f"{action_label} · {loc_display}"
+            if loc_display
+            else action_label,
+            source_name="gdelt_news",
+            external_id=f"gdelt_pub:{event_ext_id}",
+            revision_id=str(row.get("slice_ts") or ""),
+            country_code=c_code,
+            country_name=c_name,
+            region=region,
+            city=city,
+            latitude=lat,
+            longitude=lon,
+        )
+        if pub_id:
+            pub_engine.link_mention(
+                publication_id=pub_id,
+                target_id=event_id,
+                target_type="event",
+                description="Reports on event",
+                source_url=source_url,
+                source_name="gdelt_news",
+                revision_id=str(row.get("slice_ts") or ""),
+                published_at=article_published_at,
+            )
         source_records.append(
             {
                 "id": source_uuid("event", event_id, "gdelt_news", source_url),
@@ -857,6 +1120,8 @@ def transform_gdelt_rows(
                 "url": source_url,
                 "title": f"{domain}: {event_name[:120]}",
                 "revision_id": str(row.get("slice_ts") or ""),
+                "published_at": article_published_at,
+                "source_updated_at": None,
                 "fetched_at": now,
                 "ingest_date": ingest_date,
             }
@@ -899,15 +1164,25 @@ def transform_gdelt_rows(
             )
 
         # Link named people from GKG to this fresh event (preferring existing Wikidata people!)
-        people_names = _parse_v2_names(
-            gkg.get("v2_persons"),
-            max_items=gdelt_cfg.max_people_per_event,
-            is_person=True,
-        )
+        # Cross-check against V2Locations, ActionGeo, V2Organizations, and known places/orgs
+        # so GDELT NER place/org false positives (e.g. "Los Angeles", "Atlantic Ocean") are rejected.
         org_names = _parse_v2_names(
             gkg.get("v2_orgs"),
             max_items=gdelt_cfg.max_orgs_per_event,
             is_person=False,
+        )
+        article_locations = _extract_gkg_location_names(gkg.get("v2_locations"))
+        for geo_part in (city, region, c_name):
+            if geo_part:
+                article_locations.add(normalize_entity_name(geo_part))
+        article_orgs = {normalize_entity_name(o) for o in org_names}
+        excluded_person_norms = known_non_persons | article_locations | article_orgs
+
+        people_names = _parse_v2_names(
+            gkg.get("v2_persons"),
+            max_items=gdelt_cfg.max_people_per_event,
+            is_person=True,
+            excluded_norms=excluded_person_norms,
         )
 
         # Create/link organizations mentioned alongside the event
@@ -919,13 +1194,24 @@ def transform_gdelt_rows(
                 name=org_name,
                 source_prefix="gdelt_org",
                 external_key=norm_org,
-                description=f"Organization mentioned in {domain} coverage",
+                description=None,
                 country_code=c_code,
                 country_name=c_name,
                 region=region,
                 city=city,
             )
             org_ids.append(org_id)
+            if pub_id:
+                pub_engine.link_mention(
+                    publication_id=pub_id,
+                    target_id=org_id,
+                    target_type="organization",
+                    description="Mentions organization",
+                    source_url=source_url,
+                    source_name="gdelt_news",
+                    revision_id=str(row.get("slice_ts") or ""),
+                    published_at=article_published_at,
+                )
             if not matched_existing:
                 source_records.append(
                     {
@@ -939,6 +1225,8 @@ def transform_gdelt_rows(
                         "url": source_url,
                         "title": f"{domain}: {event_name[:120]}",
                         "revision_id": str(row.get("slice_ts") or ""),
+                        "published_at": article_published_at,
+                        "source_updated_at": None,
                         "fetched_at": now,
                         "ingest_date": ingest_date,
                     }
@@ -951,7 +1239,7 @@ def transform_gdelt_rows(
                 name=person_name,
                 source_prefix="gdelt_person",
                 external_key=norm_person,
-                description=f"Public figure mentioned in {loc_display or 'recent news'} coverage",
+                description=None,
                 country_code=c_code,
                 country_name=c_name,
                 region=region,
@@ -972,6 +1260,17 @@ def transform_gdelt_rows(
                     "ingest_date": ingest_date,
                 }
             )
+            if pub_id:
+                pub_engine.link_mention(
+                    publication_id=pub_id,
+                    target_id=person_id,
+                    target_type="person",
+                    description="Mentions person",
+                    source_url=source_url,
+                    source_name="gdelt_news",
+                    revision_id=str(row.get("slice_ts") or ""),
+                    published_at=article_published_at,
+                )
             source_records.append(
                 {
                     "id": source_uuid("connection", cid, "gdelt_news", source_url),
@@ -982,6 +1281,8 @@ def transform_gdelt_rows(
                     "url": source_url,
                     "title": f"{domain}: {event_name[:120]}",
                     "revision_id": str(row.get("slice_ts") or ""),
+                    "published_at": article_published_at,
+                    "source_updated_at": None,
                     "fetched_at": now,
                     "ingest_date": ingest_date,
                 }
@@ -999,10 +1300,18 @@ def transform_gdelt_rows(
                         "url": source_url,
                         "title": f"{domain}: {event_name[:120]}",
                         "revision_id": str(row.get("slice_ts") or ""),
+                        "published_at": article_published_at,
+                        "source_updated_at": None,
                         "fetched_at": now,
                         "ingest_date": ingest_date,
                     }
                 )
+
+    # Merge PublicationEngine outputs (first-class Publication entities + MENTIONS links)
+    entity_records.extend(pub_engine.entity_records)
+    connection_records.extend(pub_engine.connection_records)
+    source_records.extend(pub_engine.source_records)
+    catalog_records.extend(pub_engine.catalog_records)
 
     entities_df = (
         pl.DataFrame(entity_records, schema=ENTITY_SCHEMA)
@@ -1038,4 +1347,104 @@ def transform_gdelt_rows(
         connections=connections_df,
         sources=sources_df,
         catalog=catalog_df,
+    )
+
+
+def _is_wikipedia_disambiguation(extract: str) -> bool:
+    head = extract[:200].lower()
+    return "may refer to:" in head or "can refer to:" in head
+
+
+async def enrich_gdelt_dataset_bios(
+    dataset: TransformedDataset,
+    fetch_config: FetchConfig,
+    *,
+    wikipedia_client: WikipediaClient | None = None,
+    fetched_at: datetime | None = None,
+) -> TransformedDataset:
+    """Enrich newly discovered GDELT people & organizations with real Wikipedia bios."""
+    if not fetch_config.enrich_wikipedia or dataset.entities.height == 0:
+        return dataset
+
+    candidates = dataset.entities.filter(
+        pl.col("entity_type").cast(pl.Utf8).is_in(["person", "organization"])
+        & (
+            pl.col("description").is_null()
+            | (pl.col("description").str.strip_chars() == "")
+        )
+    )
+    if candidates.height == 0:
+        return dataset
+
+    names = [str(n) for n in candidates["name"].unique().to_list() if n]
+    if not names:
+        return dataset
+
+    if wikipedia_client is not None:
+        summaries = await wikipedia_client.fetch_summaries(names)
+    else:
+        async with WikipediaClient(fetch_config) as wiki:
+            summaries = await wiki.fetch_summaries(names)
+
+    valid_bios = {
+        name: summary
+        for name, summary in summaries.items()
+        if summary.extract
+        and len(summary.extract) >= 25
+        and not _is_wikipedia_disambiguation(summary.extract)
+    }
+    if not valid_bios:
+        return dataset
+
+    now = fetched_at or datetime.now(UTC)
+    ingest_date = now.date()
+
+    updated_entities: list[dict[str, object]] = []
+    new_source_rows: list[dict[str, object]] = []
+    for row in dataset.entities.to_dicts():
+        etype = str(row["entity_type"])
+        name = str(row["name"])
+        desc = row.get("description")
+        if (
+            etype in ("person", "organization")
+            and (desc is None or not str(desc).strip())
+            and name in valid_bios
+        ):
+            bio = valid_bios[name]
+            row["description"] = (bio.extract or "")[:600]
+            url = bio.permalink_url or bio.url
+            new_source_rows.append(
+                {
+                    "id": source_uuid(etype, str(row["id"]), "wikipedia", url),
+                    "target_type": etype,
+                    "target_id": str(row["id"]),
+                    "source_name": "wikipedia",
+                    "external_id": bio.title,
+                    "url": url,
+                    "title": f"Wikipedia: {bio.title}",
+                    "revision_id": bio.revision_id,
+                    "published_at": None,
+                    "source_updated_at": None,
+                    "fetched_at": now,
+                    "ingest_date": ingest_date,
+                }
+            )
+        updated_entities.append(row)
+
+    entities_df = pl.DataFrame(updated_entities, schema=ENTITY_SCHEMA)
+    if new_source_rows:
+        added_sources = pl.DataFrame(new_source_rows, schema=SOURCE_SCHEMA)
+        sources_df = (
+            pl.concat([dataset.sources, added_sources], how="vertical")
+            .sort("fetched_at")
+            .unique(subset=["id"], keep="last")
+        )
+    else:
+        sources_df = dataset.sources
+
+    return TransformedDataset(
+        entities=entities_df,
+        connections=dataset.connections,
+        sources=sources_df,
+        catalog=dataset.catalog,
     )

@@ -1,0 +1,136 @@
+{{- if and .Values.observability.enabled .Values.observability.elk.enabled .Values.observability.elk.filebeat.enabled }}
+{{- $fullName := include "caatch.fullname" . -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $fullName }}-filebeat
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: filebeat
+    component: observability
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $fullName }}-filebeat
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: filebeat
+    component: observability
+rules:
+- apiGroups: [""]
+  resources: ["namespaces", "pods", "nodes"]
+  verbs: ["get", "watch", "list"]
+- apiGroups: ["apps"]
+  resources: ["replicasets"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $fullName }}-filebeat
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: filebeat
+    component: observability
+subjects:
+- kind: ServiceAccount
+  name: {{ $fullName }}-filebeat
+  namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: ClusterRole
+  name: {{ $fullName }}-filebeat
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullName }}-filebeat-config
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: filebeat
+    component: observability
+data:
+  filebeat.yml: |
+    filebeat.inputs:
+    - type: container
+      paths:
+        - /var/log/containers/*{{ $fullName }}-*.log
+      exclude_files:
+        - '.*filebeat.*'
+        - '.*elasticsearch.*'
+        - '.*logstash.*'
+        - '.*kibana.*'
+      processors:
+        - add_kubernetes_metadata:
+            host: ${NODE_NAME}
+            matchers:
+            - logs_path:
+                logs_path: "/var/log/containers/"
+        - add_fields:
+            target: ''
+            fields:
+              environment: {{ .Values.environment | quote }}
+    output.logstash:
+      hosts: ["{{ $fullName }}-logstash:5044"]
+    logging.level: warning
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ $fullName }}-filebeat
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: filebeat
+    component: observability
+spec:
+  selector:
+    matchLabels:
+      {{- include "caatch.selectorLabels" . | nindent 6 }}
+      app: filebeat
+  template:
+    metadata:
+      labels:
+        {{- include "caatch.selectorLabels" . | nindent 8 }}
+        app: filebeat
+        component: observability
+    spec:
+      serviceAccountName: {{ $fullName }}-filebeat
+      terminationGracePeriodSeconds: 15
+      containers:
+      - name: filebeat
+        image: {{ .Values.observability.elk.filebeat.image | quote }}
+        imagePullPolicy: IfNotPresent
+        args: ["-c", "/etc/filebeat.yml", "-e"]
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        securityContext:
+          runAsUser: 0
+        resources:
+          {{- toYaml .Values.observability.elk.filebeat.resources | nindent 10 }}
+        volumeMounts:
+        - name: config
+          mountPath: /etc/filebeat.yml
+          readOnly: true
+          subPath: filebeat.yml
+        - name: varlogcontainers
+          mountPath: /var/log/containers
+          readOnly: true
+        - name: varlogpods
+          mountPath: /var/log/pods
+          readOnly: true
+      volumes:
+      - name: config
+        configMap:
+          defaultMode: 0640
+          name: {{ $fullName }}-filebeat-config
+      - name: varlogcontainers
+        hostPath:
+          path: /var/log/containers
+      - name: varlogpods
+        hostPath:
+          path: /var/log/pods
+{{- end }}

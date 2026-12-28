@@ -10,13 +10,16 @@ from app.api._entity_crud import (
     create_typed_entity,
     delete_typed_entity,
     get_typed_entity_detail,
+    list_entity_connections_paginated,
     list_typed_entities,
     update_typed_entity,
 )
 from app.database import get_session
 from app.models.entity import EntityType
 from app.models.pagination import PaginatedResponse
-from app.models.person import PersonCreate, PersonRead
+from app.models.person import PersonCreate, PersonRead, WeightedConnectionRead
+from app.models.similarity import SimilarPersonRead
+from app.services.similarity_pipeline import get_similar_people
 
 router = APIRouter(prefix="/api/persons", tags=["persons"])
 
@@ -47,6 +50,17 @@ async def read_persons(
     include_connections: Annotated[
         bool, Query(description="Include freshness-weighted attached connections")
     ] = False,
+    connection_entity_type: Annotated[
+        EntityType | None,
+        Query(description="Optional filter for preview connections (e.g. 'event')"),
+    ] = None,
+    dynamic_connections: Annotated[
+        bool,
+        Query(
+            description="Dynamically size preview connections by freshness (up to max_connections_per_entity)"
+        ),
+    ] = False,
+    max_connections_per_entity: int = Query(default=10, ge=1, le=20),
     cursor: str | None = None,
     page: int = Query(default=1, ge=1, description="1-based page number"),
     page_size: int = Query(default=20, ge=1, le=200, description="Items per page"),
@@ -65,6 +79,9 @@ async def read_persons(
         sort=sort,
         include_sources=include_sources,
         include_connections=include_connections,
+        connection_entity_type=connection_entity_type,
+        dynamic_connections=dynamic_connections,
+        max_connections_per_entity=max_connections_per_entity,
         page=page,
         page_size=page_size,
         cursor=cursor,
@@ -93,6 +110,45 @@ async def read_person(
         include_connections=include_connections,
         max_connections=max_connections,
     )
+
+
+@router.get(
+    "/{person_id}/connections",
+    response_model=PaginatedResponse[WeightedConnectionRead],
+)
+async def read_person_connections(
+    person_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    entity_type: Annotated[
+        EntityType | None,
+        Query(description="Optional filter by linked entity type"),
+    ] = None,
+    include_sources: Annotated[
+        bool, Query(description="Include clickable provenance source links")
+    ] = False,
+    page: int = Query(default=1, ge=1, description="1-based page number"),
+    page_size: int = Query(default=15, ge=1, le=100, description="Items per page"),
+):
+    return await list_entity_connections_paginated(
+        session,
+        EntityType.person,
+        person_id,
+        "Person",
+        counterpart_type=entity_type,
+        include_sources=include_sources,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get("/{person_id}/similar", response_model=list[SimilarPersonRead])
+async def read_similar_persons(
+    person_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    limit: int = Query(default=10, ge=1, le=50),
+):
+    """Return precomputed Top-K similar people with scores and shared context reasons."""
+    return await get_similar_people(session, person_id, limit=limit)
 
 
 @router.put("/{person_id}", response_model=PersonRead)

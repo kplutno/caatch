@@ -1,0 +1,172 @@
+{{- if and .Values.observability.enabled .Values.observability.elk.enabled }}
+{{- $fullName := include "caatch.fullname" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullName }}-logstash-config
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: logstash
+    component: observability
+data:
+  logstash.yml: |
+    http.host: "0.0.0.0"
+    xpack.monitoring.enabled: false
+    pipeline.ecs_compatibility: disabled
+  logstash.conf: |
+    input {
+      beats {
+        port => 5044
+      }
+      http {
+        port => 8080
+        codec => "json"
+      }
+      tcp {
+        port => 5000
+        codec => "json_lines"
+      }
+    }
+
+    filter {
+      # Parse container stdout JSON payloads shipped by Filebeat
+      if [message] and [message] =~ /^\{.*\}$/ {
+        json {
+          source => "message"
+          skip_on_invalid_json => true
+        }
+      }
+
+      # Ensure consistent environment & service labels
+      if ![environment] {
+        mutate {
+          add_field => { "environment" => "{{ .Values.environment }}" }
+        }
+      }
+
+      if ![service][name] {
+        if [kubernetes][labels][app] {
+          mutate {
+            add_field => { "[service][name]" => "%{[kubernetes][labels][app]}" }
+          }
+        } else {
+          mutate {
+            add_field => { "[service][name]" => "caatch" }
+          }
+        }
+      }
+
+      if ![level] {
+        if [message] =~ /(?i)\berror\b|\bexception\b|\btraceback\b/ {
+          mutate { add_field => { "level" => "ERROR" } }
+        } else if [message] =~ /(?i)\bwarn/ {
+          mutate { add_field => { "level" => "WARNING" } }
+        } else {
+          mutate { add_field => { "level" => "INFO" } }
+        }
+      }
+
+      # Drop noisy successful health-check probes to keep dev indices clean
+      if [http][route] == "/api/health" and [http][status_code] == 200 {
+        drop {}
+      }
+
+      mutate {
+        convert => {
+          "latency_ms" => "float"
+          "[http][status_code]" => "integer"
+          "[pipeline][duration_ms]" => "float"
+        }
+        remove_field => ["headers", "host"]
+      }
+    }
+
+    output {
+      elasticsearch {
+        hosts => ["http://{{ $fullName }}-elasticsearch:9200"]
+        index => "{{ .Values.observability.indexPrefix }}-{{ .Values.environment }}-%{+YYYY.MM.dd}"
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullName }}-logstash
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: logstash
+    component: observability
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "caatch.selectorLabels" . | nindent 6 }}
+      app: logstash
+  template:
+    metadata:
+      labels:
+        {{- include "caatch.selectorLabels" . | nindent 8 }}
+        app: logstash
+        component: observability
+    spec:
+      containers:
+      - name: logstash
+        image: {{ .Values.observability.elk.logstash.image | quote }}
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: beats
+          containerPort: 5044
+        - name: http-in
+          containerPort: 8080
+        - name: tcp-in
+          containerPort: 5000
+        - name: api
+          containerPort: 9600
+        env:
+        - name: LS_JAVA_OPTS
+          value: {{ .Values.observability.elk.logstash.javaOpts | quote }}
+        resources:
+          {{- toYaml .Values.observability.elk.logstash.resources | nindent 10 }}
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 9600
+          initialDelaySeconds: 25
+          periodSeconds: 10
+          timeoutSeconds: 5
+        volumeMounts:
+        - name: config
+          mountPath: /usr/share/logstash/config/logstash.yml
+          subPath: logstash.yml
+        - name: config
+          mountPath: /usr/share/logstash/pipeline/logstash.conf
+          subPath: logstash.conf
+      volumes:
+      - name: config
+        configMap:
+          name: {{ $fullName }}-logstash-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullName }}-logstash
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: logstash
+    component: observability
+spec:
+  type: ClusterIP
+  ports:
+  - name: beats
+    port: 5044
+    targetPort: 5044
+  - name: http-in
+    port: 8080
+    targetPort: 8080
+  - name: tcp-in
+    port: 5000
+    targetPort: 5000
+  selector:
+    {{- include "caatch.selectorLabels" . | nindent 4 }}
+    app: logstash
+{{- end }}

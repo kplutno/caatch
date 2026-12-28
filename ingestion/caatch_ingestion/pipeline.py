@@ -8,8 +8,10 @@ from typing import Any
 import polars as pl
 
 from caatch_ingestion.config import FetchConfig, SeedConfig
+from caatch_ingestion.publications import fetch_rss_publications
 from caatch_ingestion.sources.base import WikipediaSummary
 from caatch_ingestion.sources.gdelt import GdeltClient, normalize_entity_name
+from caatch_ingestion.sources.sejm import SejmClient
 from caatch_ingestion.sources.wikidata import (
     EVENT_NEIGHBOR_PROPS,
     ORG_NEIGHBOR_PROPS,
@@ -22,7 +24,6 @@ from caatch_ingestion.sources.wikipedia import WikipediaClient
 from caatch_ingestion.state import SyncStateStore
 from caatch_ingestion.storage import ParquetStore
 from caatch_ingestion.transform import (
-    PERSON_P31,
     TransformedDataset,
     transform_wikidata_snapshot,
 )
@@ -60,7 +61,8 @@ def _collect_role_hints_and_neighbors(
 ) -> list[str]:
     """Discover unseen neighbor QIDs and record role-based type hints."""
     place_props = {"P276", "P17", "P131", "P159", "P27", "P19", "P551"}
-    org_props = {"P463", "P102", "P664"}
+    org_props = {"P463", "P102", "P108", "P664"}
+    event_props = {"P1344"}
 
     discovered: list[str] = []
     for entity in entities.values():
@@ -72,6 +74,8 @@ def _collect_role_hints_and_neighbors(
                     role_hints.setdefault(qid, "place")
                 elif prop in org_props:
                     role_hints.setdefault(qid, "organization")
+                elif prop in event_props:
+                    role_hints.setdefault(qid, "event")
                 if qid not in seen:
                     seen.add(qid)
                     discovered.append(qid)
@@ -168,9 +172,17 @@ async def run_ingest(
             modified_since=sparql_since,
             resolved_filter=resolved_filter,
         )
+        discovered_leaders = (
+            await wd.discover_leaders_sparql(
+                resolved_filter=resolved_filter,
+                limit=min(600, max(150, seed_config.sparql_discovery.limit // 2)),
+            )
+            if seed_config.sparql_discovery.enabled
+            else []
+        )
         for qid in [*seed_config.seed_events, *discovered_events]:
             seed_types[qid] = "event"
-        for qid in seed_config.seed_persons:
+        for qid in [*seed_config.seed_persons, *discovered_leaders]:
             seed_types[qid] = "person"
         for qid in [
             *seed_config.seed_organizations,
@@ -233,12 +245,13 @@ async def run_ingest(
                 role_hints: dict[str, str] = {}
                 remaining_budget = seed_config.fetch.max_neighbor_entities
 
-                # 4. Hop 1: hydrate unseen neighbors referenced by newly fetched seeds
+                # 4. Hop 1: hydrate unseen neighbors referenced by newly fetched seeds (events, people, orgs, places)
                 if remaining_budget > 0:
                     hop1_props = tuple(
                         dict.fromkeys(
                             (
                                 *EVENT_NEIGHBOR_PROPS,
+                                *PERSON_NEIGHBOR_PROPS,
                                 *ORG_NEIGHBOR_PROPS,
                                 *PLACE_NEIGHBOR_PROPS,
                             )
@@ -256,23 +269,22 @@ async def run_ingest(
                         raw_entities.update(hop1_entities)
                         remaining_budget = max(0, remaining_budget - len(hop1_qids))
 
-                # 5. Hop 2: optionally hydrate unseen memberships & locations of newly fetched people
+                # 5. Hop 2: hydrate memberships/events of newly discovered people + locations of discovered events/orgs
                 if (
                     seed_config.fetch.hydrate_person_memberships
                     and remaining_budget > 0
                 ):
-                    person_entities = {
-                        qid: ent
-                        for qid, ent in raw_entities.items()
-                        if "missing" not in ent
-                        and (
-                            seed_types.get(qid) == "person"
-                            or bool(set(extract_claim_qids(ent, "P31")) & PERSON_P31)
-                        )
-                    }
                     hop2_qids = _collect_role_hints_and_neighbors(
-                        person_entities,
-                        props=PERSON_NEIGHBOR_PROPS,
+                        raw_entities,
+                        props=tuple(
+                            dict.fromkeys(
+                                (
+                                    *PERSON_NEIGHBOR_PROPS,
+                                    *EVENT_NEIGHBOR_PROPS,
+                                    *ORG_NEIGHBOR_PROPS,
+                                )
+                            )
+                        ),
                         seen=seen_qids,
                         role_hints=role_hints,
                         limit=remaining_budget,
@@ -323,7 +335,27 @@ async def run_ingest(
             if seed_config.sparql_discovery.enabled:
                 sync_state.set_sparql_watermark(sparql_wm_key, run_started_at)
 
-        # 9. Optional GDELT 2.0 filtered live news events + GKG entities
+        # 9. Official Sejm RP Open Data API (Polish Parliament MPs, clubs, committees, sittings)
+        if seed_config.sejm.enabled and resolved_filter.matches_country(iso2="PL"):
+            known_by_name = _known_entities_by_name(store)
+            async with SejmClient(
+                seed_config.fetch, wikipedia_client=wp
+            ) as sejm_client:
+                sejm_res = await sejm_client.fetch_dataset(
+                    seed_config.sejm,
+                    known_by_name=known_by_name,
+                    fetched_at=datetime.now(UTC),
+                )
+            if (
+                sejm_res.dataset.entities.height > 0
+                or sejm_res.dataset.connections.height > 0
+            ):
+                sejm_run_id = (
+                    f"{run_id or datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}_sejm"
+                )
+                store.append_batch(sejm_res.dataset, run_id=sejm_run_id)
+
+        # 10. Optional GDELT 2.0 filtered live news events + GKG entities
         gdelt_slices = 0
         gdelt_events = 0
         if seed_config.gdelt.enabled:
@@ -351,6 +383,26 @@ async def run_ingest(
                 store.append_batch(gdelt_res.dataset, run_id=gdelt_run_id)
             if gdelt_res.latest_slice_ts:
                 sync_state.set_gdelt_watermark(gdelt_wm_key, gdelt_res.latest_slice_ts)
+
+        # 11. Quality RSS/Atom Publications (EU institutions, Poland, Europe, US newsrooms)
+        if seed_config.publications.enabled and seed_config.publications.rss_feeds:
+            known_by_name = _known_entities_by_name(store)
+            rss_ds = await fetch_rss_publications(
+                seed_config.publications.rss_feeds,
+                fetch_config=seed_config.fetch,
+                known_by_name=known_by_name,
+                max_items_per_feed=seed_config.publications.max_items_per_feed,
+                fetched_at=datetime.now(UTC),
+            )
+            if (
+                rss_ds.entities.height > 0
+                or rss_ds.connections.height > 0
+                or rss_ds.sources.height > 0
+            ):
+                rss_run_id = (
+                    f"{run_id or datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}_rss"
+                )
+                store.append_batch(rss_ds, run_id=rss_run_id)
 
         merged = store.read_dataset()
         return IngestResult(

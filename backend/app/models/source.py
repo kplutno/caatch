@@ -13,6 +13,8 @@ class SourceReferenceBase(SQLModel):
     url: str = Field(sa_type=AutoString)
     title: str | None = None
     revision_id: str | None = None
+    published_at: NaiveDatetime | None = Field(default=None, nullable=True)
+    source_updated_at: NaiveDatetime | None = Field(default=None, nullable=True)
     fetched_at: NaiveDatetime
 
 

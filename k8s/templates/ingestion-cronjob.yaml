@@ -1,7 +1,10 @@
 {{- if .Values.ingestion.enabled }}
 {{- $fullName := include "caatch.fullname" . -}}
 {{- $dbUrl := printf "cockroachdb+asyncpg://%s%s@%s:%v/%s" .Values.cockroach.user (ternary (printf ":%s" .Values.cockroach.password) "" (ne .Values.cockroach.password "")) (default (printf "%s-cockroach" $fullName) .Values.cockroach.host) .Values.cockroach.port .Values.cockroach.database -}}
-{{- $recomputeUrl := printf "http://%s-backend:%v/api/system/recompute-scores" $fullName .Values.backend.service.port -}}
+{{- $recomputeUrl := printf "http://%s-backend:%v/api/system/refresh-weights" $fullName .Values.backend.service.port -}}
+{{- $dedupUrl := printf "http://%s-backend:%v/api/system/deduplicate" $fullName .Values.backend.service.port -}}
+{{- $similarityUrl := printf "http://%s-backend:%v/api/system/compute-similarities" $fullName .Values.backend.service.port -}}
+{{- $enrichUrl := printf "http://%s-backend:%v/api/system/enrich-descriptions" $fullName .Values.backend.service.port -}}
 
 {{- if eq .Values.ingestion.mode "cronjob" }}
 # 1. Frequent low-memory streaming CronJob (live delta + automatic failed-window backfill)
@@ -196,6 +199,236 @@ spec:
               {{- else }}
               emptyDir: {}
               {{- end }}
+---
+# 4. Periodic Link Weight Calculation Pipeline CronJob (refreshes decayed link weights & entity scores)
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullName }}-weight-refresh
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: ingestion
+    job: weight-refresh
+spec:
+  schedule: {{ .Values.ingestion.schedules.weights | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      backoffLimit: {{ .Values.ingestion.backoffLimit }}
+      activeDeadlineSeconds: {{ .Values.ingestion.activeDeadlineSeconds }}
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            {{- include "caatch.selectorLabels" . | nindent 12 }}
+            app: ingestion
+            job: weight-refresh
+        spec:
+          restartPolicy: OnFailure
+          containers:
+          - name: weight-refresh
+            image: "{{ .Values.ingestion.image.repository }}:{{ .Values.ingestion.image.tag }}"
+            imagePullPolicy: {{ .Values.ingestion.image.pullPolicy }}
+            args:
+              - refresh-weights
+              - --url
+              - {{ $recomputeUrl | quote }}
+              - --stale-after-hours
+              - {{ .Values.ingestion.weightRefreshStaleAfterHours | quote }}
+              - --batch-size
+              - {{ .Values.ingestion.weightRefreshBatchSize | quote }}
+              - --max-retries
+              - {{ .Values.ingestion.retry.maxAttempts | quote }}
+              - --backoff-base
+              - {{ .Values.ingestion.retry.baseDelaySeconds | quote }}
+              - --backoff-max
+              - {{ .Values.ingestion.retry.maxDelaySeconds | quote }}
+            resources:
+              requests:
+                cpu: 25m
+                memory: 64Mi
+              limits:
+                cpu: 250m
+                memory: 256Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+---
+# 5. Nightly Context-Aware Entity Deduplication Pipeline CronJob
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullName }}-dedup
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: ingestion
+    job: dedup
+spec:
+  schedule: {{ .Values.ingestion.schedules.dedup | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      backoffLimit: {{ .Values.ingestion.backoffLimit }}
+      activeDeadlineSeconds: {{ .Values.ingestion.activeDeadlineSeconds }}
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            {{- include "caatch.selectorLabels" . | nindent 12 }}
+            app: ingestion
+            job: dedup
+        spec:
+          restartPolicy: OnFailure
+          containers:
+          - name: dedup
+            image: "{{ .Values.ingestion.image.repository }}:{{ .Values.ingestion.image.tag }}"
+            imagePullPolicy: {{ .Values.ingestion.image.pullPolicy }}
+            args:
+              - deduplicate
+              - --url
+              - {{ $dedupUrl | quote }}
+              - --min-similarity
+              - {{ .Values.ingestion.dedupMinSimilarity | quote }}
+              - --max-merges
+              - {{ .Values.ingestion.dedupMaxMerges | quote }}
+              - --max-retries
+              - {{ .Values.ingestion.retry.maxAttempts | quote }}
+              - --backoff-base
+              - {{ .Values.ingestion.retry.baseDelaySeconds | quote }}
+              - --backoff-max
+              - {{ .Values.ingestion.retry.maxDelaySeconds | quote }}
+            resources:
+              requests:
+                cpu: 25m
+                memory: 64Mi
+              limits:
+                cpu: 250m
+                memory: 256Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+---
+# 6. Nightly Hybrid People Vector & Top-K Similarity Pipeline CronJob
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullName }}-similarity
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: ingestion
+    job: similarity
+spec:
+  schedule: {{ .Values.ingestion.schedules.similarity | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      backoffLimit: {{ .Values.ingestion.backoffLimit }}
+      activeDeadlineSeconds: {{ .Values.ingestion.activeDeadlineSeconds }}
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            {{- include "caatch.selectorLabels" . | nindent 12 }}
+            app: ingestion
+            job: similarity
+        spec:
+          restartPolicy: OnFailure
+          containers:
+          - name: similarity
+            image: "{{ .Values.ingestion.image.repository }}:{{ .Values.ingestion.image.tag }}"
+            imagePullPolicy: {{ .Values.ingestion.image.pullPolicy }}
+            args:
+              - compute-similarities
+              - --url
+              - {{ $similarityUrl | quote }}
+              - --top-k
+              - {{ .Values.ingestion.similarityTopK | quote }}
+              - --min-score
+              - {{ .Values.ingestion.similarityMinScore | quote }}
+              - --max-retries
+              - {{ .Values.ingestion.retry.maxAttempts | quote }}
+              - --backoff-base
+              - {{ .Values.ingestion.retry.baseDelaySeconds | quote }}
+              - --backoff-max
+              - {{ .Values.ingestion.retry.maxDelaySeconds | quote }}
+            resources:
+              requests:
+                cpu: 25m
+                memory: 64Mi
+              limits:
+                cpu: 250m
+                memory: 256Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+---
+# 7. Nightly Wikipedia Bio Enrichment Pipeline CronJob (replaces missing/placeholder descriptions)
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullName }}-enrich
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: ingestion
+    job: enrich
+spec:
+  schedule: {{ .Values.ingestion.schedules.enrich | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      backoffLimit: {{ .Values.ingestion.backoffLimit }}
+      activeDeadlineSeconds: {{ .Values.ingestion.activeDeadlineSeconds }}
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            {{- include "caatch.selectorLabels" . | nindent 12 }}
+            app: ingestion
+            job: enrich
+        spec:
+          restartPolicy: OnFailure
+          containers:
+          - name: enrich
+            image: "{{ .Values.ingestion.image.repository }}:{{ .Values.ingestion.image.tag }}"
+            imagePullPolicy: {{ .Values.ingestion.image.pullPolicy }}
+            args:
+              - enrich-descriptions
+              - --url
+              - {{ $enrichUrl | quote }}
+              - --limit
+              - {{ .Values.ingestion.enrichLimit | quote }}
+              - --max-retries
+              - {{ .Values.ingestion.retry.maxAttempts | quote }}
+              - --backoff-base
+              - {{ .Values.ingestion.retry.baseDelaySeconds | quote }}
+              - --backoff-max
+              - {{ .Values.ingestion.retry.maxDelaySeconds | quote }}
+            resources:
+              requests:
+                cpu: 25m
+                memory: 64Mi
+              limits:
+                cpu: 250m
+                memory: 256Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
 {{- else if eq .Values.ingestion.mode "watch" }}
 # Alternative single-pod continuous streaming watch daemon
 apiVersion: apps/v1

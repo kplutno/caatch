@@ -25,6 +25,8 @@ def _init_sqlite_schema(db_path: Path) -> None:
                 external_id TEXT,
                 name TEXT NOT NULL,
                 description TEXT,
+                url TEXT,
+                publisher TEXT,
                 country_code TEXT,
                 country_name TEXT,
                 region TEXT,
@@ -34,6 +36,8 @@ def _init_sqlite_schema(db_path: Path) -> None:
                 place_kind TEXT,
                 occurred_at TEXT,
                 ended_at TEXT,
+                published_at TEXT,
+                source_updated_at TEXT,
                 ingested_at TEXT,
                 origin TEXT NOT NULL DEFAULT 'manual'
             );
@@ -56,6 +60,8 @@ def _init_sqlite_schema(db_path: Path) -> None:
                 url TEXT NOT NULL,
                 title TEXT,
                 revision_id TEXT,
+                published_at TEXT,
+                source_updated_at TEXT,
                 fetched_at TEXT NOT NULL
             );
             """
@@ -106,16 +112,26 @@ async def test_bulk_load_to_sqlite_and_preserve_manual_edits(tmp_path: Path) -> 
     yalta_desc, yalta_origin = conn.execute(
         "SELECT description, origin FROM entity WHERE id = ?", (yalta_hex,)
     ).fetchone()
-    churchill_desc, churchill_origin = conn.execute(
-        "SELECT description, origin FROM entity WHERE id = ?", (churchill_hex,)
+    churchill_desc, churchill_origin, churchill_upd = conn.execute(
+        "SELECT description, origin, source_updated_at FROM entity WHERE id = ?",
+        (churchill_hex,),
+    ).fetchone()
+    src_fetched, src_updated = conn.execute(
+        "SELECT fetched_at, source_updated_at FROM source_reference WHERE target_id = ? AND source_name = 'wikidata'",
+        (churchill_hex,),
     ).fetchone()
     conn.close()
 
-    # Manual edit on Yalta must be preserved; ingested Churchill must be updated
+    # Manual edit on Yalta must be preserved; ingested Churchill must be updated & tracked
     assert yalta_desc == "User custom note"
     assert yalta_origin == "manual"
     assert churchill_desc == "Updated upstream Churchill bio"
     assert churchill_origin == "ingested"
+    assert churchill_upd is not None
+    # Source reference preserves original fetched_at and records post-ingestion update timestamp
+    assert src_fetched.startswith("2026-06-01 12:00:00")
+    assert src_updated is not None
+    assert src_updated.startswith("2026-06-01 13:00:00")
 
     # Running incremental load again with no newer Parquet updates loads 0 rows
     noop_stats = await load_parquet_to_database(store, db_url, incremental=True)

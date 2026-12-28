@@ -81,3 +81,73 @@ async def test_person_detail_endpoint_returns_enriched_connections_and_sources(
     assert conn["counterpart_city"] == "Brussels"
     assert conn["counterpart_country_name"] == "Belgium"
     assert conn["weight"] > 0
+
+
+@pytest.mark.asyncio
+async def test_person_connections_database_pagination_and_type_filter(
+    client: AsyncClient,
+):
+    """GET /api/persons/{id}/connections pages in SQL and filters by entity_type."""
+    pid = (
+        await client.post(
+            "/api/persons",
+            json={"name": "Paginated Person", "description": "Bio"},
+        )
+    ).json()["id"]
+
+    # Create 3 events with distinct dates + 1 organization
+    for idx, dt in enumerate(
+        ("2023-01-01T00:00:00", "2025-06-01T00:00:00", "2024-03-01T00:00:00"), start=1
+    ):
+        eid = (
+            await client.post(
+                "/api/events",
+                json={"name": f"Event {idx}", "occurred_at": dt},
+            )
+        ).json()["id"]
+        assert (
+            await client.post(
+                "/api/connections",
+                json={"source_id": pid, "target_id": eid, "label": "ATTENDED"},
+            )
+        ).status_code == 200
+
+    oid = (await client.post("/api/organizations", json={"name": "Org Alpha"})).json()[
+        "id"
+    ]
+    assert (
+        await client.post(
+            "/api/connections",
+            json={
+                "source_id": pid,
+                "target_id": oid,
+                "label": "MEMBER_OF",
+                "start_time": "2026-01-01T00:00:00",
+            },
+        )
+    ).status_code == 200
+
+    # Page 1 (size 2): Org Alpha (2026) then Event 2 (2025)
+    p1 = await client.get(f"/api/persons/{pid}/connections?page=1&page_size=2")
+    assert p1.status_code == 200
+    d1 = p1.json()
+    assert d1["total"] == 4
+    assert d1["total_pages"] == 2
+    assert [i["counterpart_name"] for i in d1["items"]] == ["Org Alpha", "Event 2"]
+
+    # Page 2 (size 2): Event 3 (2024) then Event 1 (2023)
+    p2 = await client.get(f"/api/persons/{pid}/connections?page=2&page_size=2")
+    assert p2.status_code == 200
+    d2 = p2.json()
+    assert d2["total"] == 4
+    assert [i["counterpart_name"] for i in d2["items"]] == ["Event 3", "Event 1"]
+
+    # Filter by entity_type=event
+    ev_only = await client.get(
+        f"/api/persons/{pid}/connections?entity_type=event&page=1&page_size=2"
+    )
+    assert ev_only.status_code == 200
+    ev_data = ev_only.json()
+    assert ev_data["total"] == 3
+    assert ev_data["total_pages"] == 2
+    assert [i["counterpart_name"] for i in ev_data["items"]] == ["Event 2", "Event 3"]

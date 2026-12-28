@@ -35,12 +35,34 @@ filter:
   # Define any custom reusable geopolitical groups here:
   custom_scopes: {}
 
+seed_persons:
+  # Key Polish & EU political leaders (augmented dynamically by Wikidata SPARQL & Sejm RP API)
+  - Q44761     # Donald Tusk (Prime Minister of Poland)
+  - Q57845     # Andrzej Duda
+  - Q9302627   # Rafał Trzaskowski
+  - Q44780     # Jarosław Kaczyński
+  - Q55832     # Radosław Sikorski
+  - Q9352427   # Szymon Hołownia
+  - Q9379753   # Władysław Kosiniak-Kamysz
+  - Q11749218  # Krzysztof Bosak
+  - Q60734     # Ursula von der Leyen (President of the European Commission)
+  - Q12366176  # Kaja Kallas (EU High Representative for Foreign Affairs)
+  - Q435709    # António Costa (President of the European Council)
+  - Q13581482  # Roberta Metsola (President of the European Parliament)
+  - Q3052772   # Emmanuel Macron
+  - Q566257    # Friedrich Merz
+  - Q57798     # Mark Rutte (NATO Secretary General)
+  - Q211079    # Giorgia Meloni
+  - Q16031529  # Keir Starmer
+  - Q3874799   # Volodymyr Zelenskyy
+
 seed_organizations:
   - Q458       # European Union
   - Q7184      # NATO
   - Q8880      # European Commission
   - Q8889      # European Parliament
   - Q8896      # European Council
+  - Q98964     # Sejm of the Republic of Poland
   - Q1065      # United Nations
 
 sparql_discovery:
@@ -63,16 +85,39 @@ sparql_discovery:
 
 gdelt:
   enabled: true
-  lookback_hours: 12.0
-  max_slices: 16
-  max_events: 400
-  min_mentions: 3
+  lookback_hours: 24.0
+  max_slices: 32
+  max_events: 800
+  min_mentions: 2
   include_gkg_entities: true
   max_people_per_event: 5
   max_orgs_per_event: 3
 
+sejm:
+  enabled: true
+  term: 10
+  max_proceedings: 90
+
+publications:
+  enabled: true
+  max_items_per_feed: 40
+  rss_feeds:
+    # Poland & Central Europe quality feeds
+    - https://notesfrompoland.com/feed/
+    - https://tvn24.pl/najnowsze.xml
+    # Official European Union institutional feeds
+    - https://www.europarl.europa.eu/rss/doc/top-stories/en.xml
+    - https://www.consilium.europa.eu/en/rss/pressreleases.ashx
+    - https://ec.europa.eu/commission/presscorner/api/rss?language=en
+    # Leading EU & Transatlantic policy newsrooms
+    - https://www.euractiv.com/feed/
+    - https://www.politico.eu/feed/
+    - https://feeds.bbci.co.uk/news/world/europe/rss.xml
+    - https://feeds.bbci.co.uk/news/world/us_and_canada/rss.xml
+    - https://www.euronews.com/rss?level=theme&name=news
+
 fetch:
-  max_neighbor_entities: 4000
+  max_neighbor_entities: 8000
   hydrate_person_memberships: true
   enrich_wikipedia: true
   language: en

@@ -1,0 +1,382 @@
+{{- if and .Values.observability.enabled .Values.observability.elk.enabled .Values.observability.elk.kibana.dashboards.enabled }}
+{{- $fullName := include "caatch.fullname" . -}}
+{{- $indexPattern := printf "%s-%s-*" .Values.observability.indexPrefix .Values.environment -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullName }}-kibana-dashboards-script
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: kibana-dashboards
+    component: observability
+data:
+  provision.py: |
+    import json
+    import os
+    import time
+    import urllib.error
+    import urllib.request
+
+    ES_URL = os.environ["ES_URL"].rstrip("/")
+    KIBANA_URL = os.environ["KIBANA_URL"].rstrip("/")
+    ENV = os.environ["ENVIRONMENT"]
+    INDEX_PREFIX = os.environ["INDEX_PREFIX"]
+    INDEX_PATTERN = f"{INDEX_PREFIX}-{ENV}-*"
+    RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", "7"))
+    DATA_VIEW_ID = f"caatch-logs-{ENV}"
+    DASHBOARD_ID = f"caatch-observability-{ENV}"
+
+    def req(method, url, body=None, headers=None, timeout=15):
+        hdrs = {"Content-Type": "application/json"}
+        if headers:
+            hdrs.update(headers)
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        r = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+        with urllib.request.urlopen(r, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, (json.loads(raw) if raw.strip().startswith("{") else raw)
+
+    def wait_for(name, url, check_fn, max_wait=300):
+        print(f"Waiting for {name} at {url}...", flush=True)
+        deadline = time.time() + max_wait
+        while time.time() < deadline:
+            try:
+                status, data = req("GET", url)
+                if status == 200 and check_fn(data):
+                    print(f"{name} is ready!", flush=True)
+                    return
+            except Exception:
+                pass
+            time.sleep(5)
+        raise RuntimeError(f"Timed out waiting for {name}")
+
+    # 1. Wait for Elasticsearch & configure ILM policy + Index Template
+    wait_for("Elasticsearch", f"{ES_URL}/_cluster/health", lambda d: d.get("status") in {"green", "yellow"})
+
+    ilm_policy = {
+        "policy": {
+            "phases": {
+                "hot": {"actions": {}},
+                "delete": {
+                    "min_age": f"{RETENTION_DAYS}d",
+                    "actions": {"delete": {}},
+                },
+            }
+        }
+    }
+    req("PUT", f"{ES_URL}/_ilm/policy/caatch-logs-{ENV}-policy", ilm_policy)
+
+    index_template = {
+        "index_patterns": [INDEX_PATTERN],
+        "priority": 200,
+        "template": {
+            "settings": {
+                "number_of_shards": 1,
+                "number_of_replicas": 0,
+                "index.lifecycle.name": f"caatch-logs-{ENV}-policy",
+            },
+            "mappings": {
+                "properties": {
+                    "@timestamp": {"type": "date"},
+                    "environment": {"type": "keyword"},
+                    "level": {"type": "keyword"},
+                    "logger": {"type": "keyword"},
+                    "message": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}},
+                    "request_id": {"type": "keyword"},
+                    "latency_ms": {"type": "float"},
+                    "service": {
+                        "properties": {
+                            "name": {"type": "keyword"},
+                            "version": {"type": "keyword"},
+                            "environment": {"type": "keyword"},
+                        }
+                    },
+                    "event": {
+                        "properties": {
+                            "kind": {"type": "keyword"},
+                            "category": {"type": "keyword"},
+                            "outcome": {"type": "keyword"},
+                        }
+                    },
+                    "http": {
+                        "properties": {
+                            "method": {"type": "keyword"},
+                            "path": {"type": "keyword"},
+                            "route": {"type": "keyword"},
+                            "status_code": {"type": "integer"},
+                            "status_class": {"type": "keyword"},
+                        }
+                    },
+                    "pipeline": {
+                        "properties": {
+                            "name": {"type": "keyword"},
+                            "duration_ms": {"type": "float"},
+                        }
+                    },
+                    "error": {
+                        "properties": {
+                            "type": {"type": "keyword"},
+                            "message": {"type": "text"},
+                        }
+                    },
+                }
+            },
+        },
+    }
+    req("PUT", f"{ES_URL}/_index_template/caatch-logs-{ENV}-template", index_template)
+    print(f"Configured ES ILM policy ({RETENTION_DAYS}d) & index template for {INDEX_PATTERN}", flush=True)
+
+    # 2. Wait for Kibana
+    wait_for(
+        "Kibana",
+        f"{KIBANA_URL}/api/status",
+        lambda d: d.get("status", {}).get("overall", {}).get("level") in {"available", "degraded"},
+    )
+
+    kb_headers = {"kbn-xsrf": "true"}
+
+    # 3. Create or update Data View
+    try:
+        req(
+            "POST",
+            f"{KIBANA_URL}/api/data_views/data_view",
+            {
+                "data_view": {
+                    "id": DATA_VIEW_ID,
+                    "title": INDEX_PATTERN,
+                    "name": f"Caatch Logs ({ENV})",
+                    "timeFieldName": "@timestamp",
+                },
+                "override": True,
+            },
+            headers=kb_headers,
+        )
+        req("POST", f"{KIBANA_URL}/api/data_views/default", {"data_view_id": DATA_VIEW_ID, "force": True}, headers=kb_headers)
+        print(f"Created default Kibana Data View: {DATA_VIEW_ID} ({INDEX_PATTERN})", flush=True)
+    except urllib.error.HTTPError as exc:
+        print(f"Data view setup note ({exc.code}): {exc.read().decode('utf-8', errors='replace')}", flush=True)
+
+    # 4. Provision Saved Objects: Visualizations, Saved Search, and Master Observability Dashboard
+    def _vis(vis_id, title, vis_state, query_str=""):
+        return {
+            "id": vis_id,
+            "type": "visualization",
+            "attributes": {
+                "title": title,
+                "visState": json.dumps(vis_state),
+                "uiStateJSON": "{}",
+                "kibanaSavedObjectMeta": {
+                    "searchSourceJSON": json.dumps(
+                        {
+                            "query": {"query": query_str, "language": "kuery"},
+                            "filter": [],
+                            "indexRefName": "kibanaSavedObjectMeta.searchSourceJSON.index",
+                        }
+                    )
+                },
+            },
+            "references": [
+                {
+                    "name": "kibanaSavedObjectMeta.searchSourceJSON.index",
+                    "type": "index-pattern",
+                    "id": DATA_VIEW_ID,
+                }
+            ],
+        }
+
+    vis_requests = _vis(
+        f"caatch-vis-requests-{ENV}",
+        "API Requests by Status Class",
+        {
+            "title": "API Requests by Status Class",
+            "type": "histogram",
+            "aggs": [
+                {"id": "1", "enabled": True, "type": "count", "schema": "metric", "params": {}},
+                {"id": "2", "enabled": True, "type": "date_histogram", "schema": "segment", "params": {"field": "@timestamp", "interval": "auto"}},
+                {"id": "3", "enabled": True, "type": "terms", "schema": "group", "params": {"field": "http.status_class", "size": 5, "order": "desc", "orderBy": "1"}},
+            ],
+            "params": {"type": "histogram", "addLegend": True, "legendPosition": "right", "seriesParams": [{"show": True, "type": "histogram", "mode": "stacked", "data": {"label": "Count", "id": "1"}, "valueAxis": "ValueAxis-1"}]},
+        },
+        query_str='event.kind: "http_request"',
+    )
+
+    vis_latency = _vis(
+        f"caatch-vis-latency-{ENV}",
+        "API Latency Percentiles (ms)",
+        {
+            "title": "API Latency Percentiles (ms)",
+            "type": "line",
+            "aggs": [
+                {"id": "1", "enabled": True, "type": "percentiles", "schema": "metric", "params": {"field": "latency_ms", "percents": [50, 95, 99]}},
+                {"id": "2", "enabled": True, "type": "date_histogram", "schema": "segment", "params": {"field": "@timestamp", "interval": "auto"}},
+            ],
+            "params": {"type": "line", "addLegend": True, "legendPosition": "right"},
+        },
+        query_str='event.kind: "http_request"',
+    )
+
+    vis_routes = _vis(
+        f"caatch-vis-routes-{ENV}",
+        "Top API Routes (Requests & Avg Latency)",
+        {
+            "title": "Top API Routes (Requests & Avg Latency)",
+            "type": "table",
+            "aggs": [
+                {"id": "1", "enabled": True, "type": "count", "schema": "metric", "params": {"customLabel": "Requests"}},
+                {"id": "2", "enabled": True, "type": "avg", "schema": "metric", "params": {"field": "latency_ms", "customLabel": "Avg ms"}},
+                {"id": "3", "enabled": True, "type": "terms", "schema": "bucket", "params": {"field": "http.route", "size": 15, "order": "desc", "orderBy": "1", "customLabel": "Route"}},
+            ],
+            "params": {"perPage": 10, "showPartialRows": False, "showTotal": False},
+        },
+        query_str='event.kind: "http_request"',
+    )
+
+    vis_services = _vis(
+        f"caatch-vis-services-{ENV}",
+        "Log Volume by Service & Level",
+        {
+            "title": "Log Volume by Service & Level",
+            "type": "histogram",
+            "aggs": [
+                {"id": "1", "enabled": True, "type": "count", "schema": "metric", "params": {}},
+                {"id": "2", "enabled": True, "type": "terms", "schema": "segment", "params": {"field": "service.name", "size": 10, "order": "desc", "orderBy": "1"}},
+                {"id": "3", "enabled": True, "type": "terms", "schema": "group", "params": {"field": "level", "size": 5, "order": "desc", "orderBy": "1"}},
+            ],
+            "params": {"type": "histogram", "addLegend": True, "legendPosition": "right", "seriesParams": [{"show": True, "type": "histogram", "mode": "stacked", "data": {"label": "Count", "id": "1"}, "valueAxis": "ValueAxis-1"}]},
+        },
+    )
+
+    vis_pipelines = _vis(
+        f"caatch-vis-pipelines-{ENV}",
+        "Data Pipeline Runs & Avg Duration (ms)",
+        {
+            "title": "Data Pipeline Runs & Avg Duration (ms)",
+            "type": "table",
+            "aggs": [
+                {"id": "1", "enabled": True, "type": "count", "schema": "metric", "params": {"customLabel": "Runs"}},
+                {"id": "2", "enabled": True, "type": "avg", "schema": "metric", "params": {"field": "pipeline.duration_ms", "customLabel": "Avg Duration (ms)"}},
+                {"id": "3", "enabled": True, "type": "terms", "schema": "bucket", "params": {"field": "pipeline.name", "size": 10, "order": "desc", "orderBy": "1", "customLabel": "Pipeline"}},
+            ],
+            "params": {"perPage": 10},
+        },
+        query_str='event.kind: "pipeline_run"',
+    )
+
+    search_logs = {
+        "id": f"caatch-search-logs-{ENV}",
+        "type": "search",
+        "attributes": {
+            "title": "Recent Structured Logs & Errors",
+            "columns": ["level", "service.name", "http.route", "http.status_code", "latency_ms", "message"],
+            "sort": [["@timestamp", "desc"]],
+            "kibanaSavedObjectMeta": {
+                "searchSourceJSON": json.dumps(
+                    {
+                        "query": {"query": "", "language": "kuery"},
+                        "filter": [],
+                        "indexRefName": "kibanaSavedObjectMeta.searchSourceJSON.index",
+                    }
+                )
+            },
+        },
+        "references": [
+            {
+                "name": "kibanaSavedObjectMeta.searchSourceJSON.index",
+                "type": "index-pattern",
+                "id": DATA_VIEW_ID,
+            }
+        ],
+    }
+
+    panels = [
+        {"version": "8.17.4", "type": "visualization", "gridData": {"x": 0, "y": 0, "w": 24, "h": 12, "i": "1"}, "panelIndex": "1", "panelRefName": "panel_1"},
+        {"version": "8.17.4", "type": "visualization", "gridData": {"x": 24, "y": 0, "w": 24, "h": 12, "i": "2"}, "panelIndex": "2", "panelRefName": "panel_2"},
+        {"version": "8.17.4", "type": "visualization", "gridData": {"x": 0, "y": 12, "w": 24, "h": 12, "i": "3"}, "panelIndex": "3", "panelRefName": "panel_3"},
+        {"version": "8.17.4", "type": "visualization", "gridData": {"x": 24, "y": 12, "w": 24, "h": 12, "i": "4"}, "panelIndex": "4", "panelRefName": "panel_4"},
+        {"version": "8.17.4", "type": "visualization", "gridData": {"x": 0, "y": 24, "w": 48, "h": 10, "i": "5"}, "panelIndex": "5", "panelRefName": "panel_5"},
+        {"version": "8.17.4", "type": "search", "gridData": {"x": 0, "y": 34, "w": 48, "h": 16, "i": "6"}, "panelIndex": "6", "panelRefName": "panel_6"},
+    ]
+
+    dashboard = {
+        "id": DASHBOARD_ID,
+        "type": "dashboard",
+        "attributes": {
+            "title": f"Caatch Observability ({ENV})",
+            "description": f"API traffic, latency percentiles, data pipelines, and live logs for Caatch ({ENV}).",
+            "panelsJSON": json.dumps(panels),
+            "optionsJSON": json.dumps({"useMargins": True, "syncColors": True, "hidePanelTitles": False}),
+            "timeRestore": True,
+            "timeTo": "now",
+            "timeFrom": "now-24h",
+            "kibanaSavedObjectMeta": {
+                "searchSourceJSON": json.dumps({"query": {"query": "", "language": "kuery"}, "filter": []})
+            },
+        },
+        "references": [
+            {"name": "panel_1", "type": "visualization", "id": vis_requests["id"]},
+            {"name": "panel_2", "type": "visualization", "id": vis_latency["id"]},
+            {"name": "panel_3", "type": "visualization", "id": vis_routes["id"]},
+            {"name": "panel_4", "type": "visualization", "id": vis_services["id"]},
+            {"name": "panel_5", "type": "visualization", "id": vis_pipelines["id"]},
+            {"name": "panel_6", "type": "search", "id": search_logs["id"]},
+        ],
+    }
+
+    for obj in (vis_requests, vis_latency, vis_routes, vis_services, vis_pipelines, search_logs, dashboard):
+        obj_type = obj["type"]
+        obj_id = obj["id"]
+        payload = {"attributes": obj["attributes"], "references": obj["references"]}
+        req(
+            "POST",
+            f"{KIBANA_URL}/api/saved_objects/{obj_type}/{obj_id}?overwrite=true",
+            payload,
+            headers=kb_headers,
+        )
+        print(f"Provisioned Kibana {obj_type}: {obj_id}", flush=True)
+
+    print(f"Kibana Observability Dashboard ready: {KIBANA_URL}/app/dashboards#/view/{DASHBOARD_ID}", flush=True)
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $fullName }}-kibana-dashboards-r{{ .Release.Revision }}
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: kibana-dashboards
+    component: observability
+spec:
+  backoffLimit: 5
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        {{- include "caatch.selectorLabels" . | nindent 8 }}
+        app: kibana-dashboards
+        component: observability
+    spec:
+      restartPolicy: OnFailure
+      containers:
+      - name: provision-dashboards
+        image: {{ .Values.observability.elk.kibana.dashboards.image | quote }}
+        imagePullPolicy: IfNotPresent
+        command: ["python", "/scripts/provision.py"]
+        env:
+        - name: ES_URL
+          value: "http://{{ $fullName }}-elasticsearch:9200"
+        - name: KIBANA_URL
+          value: "http://{{ $fullName }}-kibana:{{ .Values.observability.elk.kibana.port }}"
+        - name: ENVIRONMENT
+          value: {{ .Values.environment | quote }}
+        - name: INDEX_PREFIX
+          value: {{ .Values.observability.indexPrefix | quote }}
+        - name: RETENTION_DAYS
+          value: {{ .Values.observability.retentionDays | quote }}
+        volumeMounts:
+        - name: script
+          mountPath: /scripts
+          readOnly: true
+      volumes:
+      - name: script
+        configMap:
+          name: {{ $fullName }}-kibana-dashboards-script
+{{- end }}

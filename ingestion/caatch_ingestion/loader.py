@@ -78,6 +78,16 @@ async def _load_postgres_or_cockroach(
                 ext_ids = chunk["external_id"].to_list()
                 names = chunk["name"].to_list()
                 descs = chunk["description"].to_list()
+                urls = (
+                    chunk["url"].to_list()
+                    if "url" in chunk.columns
+                    else [None] * chunk.height
+                )
+                publishers = (
+                    chunk["publisher"].to_list()
+                    if "publisher" in chunk.columns
+                    else [None] * chunk.height
+                )
                 country_codes = chunk["country_code"].to_list()
                 country_names = chunk["country_name"].to_list()
                 regions = chunk["region"].to_list()
@@ -87,36 +97,53 @@ async def _load_postgres_or_cockroach(
                 place_kinds = chunk["place_kind"].to_list()
                 occurred = [_to_naive_utc(v) for v in chunk["occurred_at"].to_list()]
                 ended = [_to_naive_utc(v) for v in chunk["ended_at"].to_list()]
+                published = (
+                    [_to_naive_utc(v) for v in chunk["published_at"].to_list()]
+                    if "published_at" in chunk.columns
+                    else [None] * chunk.height
+                )
+                source_updated = (
+                    [_to_naive_utc(v) for v in chunk["source_updated_at"].to_list()]
+                    if "source_updated_at" in chunk.columns
+                    else [None] * chunk.height
+                )
                 ingested = [_to_naive_utc(v) for v in chunk["ingested_at"].to_list()]
 
                 await conn.execute(
                     """
                     INSERT INTO entity (
-                        id, type, external_id, name, description,
+                        id, type, external_id, name, description, url, publisher,
                         country_code, country_name, region, city,
                         latitude, longitude, place_kind,
-                        occurred_at, ended_at, ingested_at, origin
+                        occurred_at, ended_at, published_at, source_updated_at,
+                        ingested_at, origin
                     )
                     SELECT
-                        u.id, u.type, u.external_id, u.name, u.description,
+                        u.id, u.type, u.external_id, u.name, u.description, u.url, u.publisher,
                         u.country_code, u.country_name, u.region, u.city,
                         u.latitude, u.longitude, u.place_kind,
-                        u.occurred_at, u.ended_at, u.ingested_at, 'ingested'
+                        u.occurred_at, u.ended_at, u.published_at, u.source_updated_at,
+                        u.ingested_at, 'ingested'
                     FROM unnest(
                         $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[],
-                        $6::text[], $7::text[], $8::text[], $9::text[],
-                        $10::float8[], $11::float8[], $12::text[],
-                        $13::timestamp[], $14::timestamp[], $15::timestamp[]
+                        $6::text[], $7::text[],
+                        $8::text[], $9::text[], $10::text[], $11::text[],
+                        $12::float8[], $13::float8[], $14::text[],
+                        $15::timestamp[], $16::timestamp[], $17::timestamp[],
+                        $18::timestamp[], $19::timestamp[]
                     ) AS u(
-                        id, type, external_id, name, description,
+                        id, type, external_id, name, description, url, publisher,
                         country_code, country_name, region, city,
                         latitude, longitude, place_kind,
-                        occurred_at, ended_at, ingested_at
+                        occurred_at, ended_at, published_at, source_updated_at,
+                        ingested_at
                     )
                     ON CONFLICT (id) DO UPDATE SET
                         external_id = EXCLUDED.external_id,
                         name = EXCLUDED.name,
-                        description = EXCLUDED.description,
+                        description = COALESCE(EXCLUDED.description, entity.description),
+                        url = COALESCE(EXCLUDED.url, entity.url),
+                        publisher = COALESCE(EXCLUDED.publisher, entity.publisher),
                         country_code = COALESCE(EXCLUDED.country_code, entity.country_code),
                         country_name = COALESCE(EXCLUDED.country_name, entity.country_name),
                         region = COALESCE(EXCLUDED.region, entity.region),
@@ -124,9 +151,23 @@ async def _load_postgres_or_cockroach(
                         latitude = COALESCE(EXCLUDED.latitude, entity.latitude),
                         longitude = COALESCE(EXCLUDED.longitude, entity.longitude),
                         place_kind = COALESCE(EXCLUDED.place_kind, entity.place_kind),
-                        occurred_at = EXCLUDED.occurred_at,
-                        ended_at = EXCLUDED.ended_at,
-                        ingested_at = EXCLUDED.ingested_at
+                        occurred_at = COALESCE(EXCLUDED.occurred_at, entity.occurred_at),
+                        ended_at = COALESCE(EXCLUDED.ended_at, entity.ended_at),
+                        published_at = COALESCE(EXCLUDED.published_at, entity.published_at),
+                        source_updated_at = CASE
+                            WHEN EXCLUDED.source_updated_at IS NOT NULL
+                                AND (
+                                    entity.source_updated_at IS NULL
+                                    OR EXCLUDED.source_updated_at > entity.source_updated_at
+                                )
+                            THEN EXCLUDED.source_updated_at
+                            WHEN EXCLUDED.ingested_at IS NOT NULL
+                                AND entity.ingested_at IS NOT NULL
+                                AND EXCLUDED.ingested_at > entity.ingested_at
+                            THEN EXCLUDED.ingested_at
+                            ELSE entity.source_updated_at
+                        END,
+                        ingested_at = COALESCE(entity.ingested_at, EXCLUDED.ingested_at)
                     WHERE entity.origin != 'manual'
                     """,
                     ids,
@@ -134,6 +175,8 @@ async def _load_postgres_or_cockroach(
                     ext_ids,
                     names,
                     descs,
+                    urls,
+                    publishers,
                     country_codes,
                     country_names,
                     regions,
@@ -143,6 +186,8 @@ async def _load_postgres_or_cockroach(
                     place_kinds,
                     occurred,
                     ended,
+                    published,
+                    source_updated,
                     ingested,
                 )
 
@@ -169,6 +214,8 @@ async def _load_postgres_or_cockroach(
                         $1::uuid[], $2::uuid[], $3::uuid[], $4::text[],
                         $5::text[], $6::timestamp[], $7::timestamp[]
                     ) AS u(id, source_id, target_id, label, description, start_time, end_time)
+                    WHERE EXISTS (SELECT 1 FROM entity e WHERE e.id = u.source_id)
+                      AND EXISTS (SELECT 1 FROM entity e WHERE e.id = u.target_id)
                     ON CONFLICT (id) DO UPDATE SET
                         description = EXCLUDED.description,
                         start_time = EXCLUDED.start_time,
@@ -194,25 +241,53 @@ async def _load_postgres_or_cockroach(
                 urls = chunk["url"].to_list()
                 titles = chunk["title"].to_list()
                 revs = chunk["revision_id"].to_list()
+                published = (
+                    [_to_naive_utc(v) for v in chunk["published_at"].to_list()]
+                    if "published_at" in chunk.columns
+                    else [None] * chunk.height
+                )
+                source_updated = (
+                    [_to_naive_utc(v) for v in chunk["source_updated_at"].to_list()]
+                    if "source_updated_at" in chunk.columns
+                    else [None] * chunk.height
+                )
                 fetched = [_to_naive_utc(v) for v in chunk["fetched_at"].to_list()]
 
                 await conn.execute(
                     """
                     INSERT INTO source_reference (
                         id, target_type, target_id, source_name,
-                        external_id, url, title, revision_id, fetched_at
+                        external_id, url, title, revision_id,
+                        published_at, source_updated_at, fetched_at
                     )
                     SELECT
                         u.id, u.target_type, u.target_id, u.source_name,
-                        u.external_id, u.url, u.title, u.revision_id, u.fetched_at
+                        u.external_id, u.url, u.title, u.revision_id,
+                        u.published_at, u.source_updated_at, u.fetched_at
                     FROM unnest(
                         $1::uuid[], $2::text[], $3::uuid[], $4::text[],
-                        $5::text[], $6::text[], $7::text[], $8::text[], $9::timestamp[]
-                    ) AS u(id, target_type, target_id, source_name, external_id, url, title, revision_id, fetched_at)
+                        $5::text[], $6::text[], $7::text[], $8::text[],
+                        $9::timestamp[], $10::timestamp[], $11::timestamp[]
+                    ) AS u(
+                        id, target_type, target_id, source_name, external_id,
+                        url, title, revision_id, published_at, source_updated_at, fetched_at
+                    )
                     ON CONFLICT (id) DO UPDATE SET
                         title = EXCLUDED.title,
-                        revision_id = EXCLUDED.revision_id,
-                        fetched_at = EXCLUDED.fetched_at
+                        revision_id = COALESCE(EXCLUDED.revision_id, source_reference.revision_id),
+                        published_at = COALESCE(source_reference.published_at, EXCLUDED.published_at),
+                        source_updated_at = CASE
+                            WHEN EXCLUDED.source_updated_at IS NOT NULL
+                                AND (
+                                    source_reference.source_updated_at IS NULL
+                                    OR EXCLUDED.source_updated_at > source_reference.source_updated_at
+                                )
+                            THEN EXCLUDED.source_updated_at
+                            WHEN EXCLUDED.fetched_at > source_reference.fetched_at
+                            THEN EXCLUDED.fetched_at
+                            ELSE source_reference.source_updated_at
+                        END,
+                        fetched_at = source_reference.fetched_at
                     """,
                     ids,
                     target_types,
@@ -222,6 +297,8 @@ async def _load_postgres_or_cockroach(
                     urls,
                     titles,
                     revs,
+                    published,
+                    source_updated,
                     fetched,
                 )
     finally:
@@ -266,6 +343,8 @@ def _load_sqlite(
                     r["external_id"],
                     r["name"],
                     r["description"],
+                    r.get("url"),
+                    r.get("publisher"),
                     r["country_code"],
                     r["country_name"],
                     r["region"],
@@ -275,6 +354,8 @@ def _load_sqlite(
                     r["place_kind"],
                     _fmt_dt_sqlite(r["occurred_at"]),
                     _fmt_dt_sqlite(r["ended_at"]),
+                    _fmt_dt_sqlite(r.get("published_at")),
+                    _fmt_dt_sqlite(r.get("source_updated_at")),
                     _fmt_dt_sqlite(r["ingested_at"]),
                     "ingested",
                 )
@@ -283,15 +364,18 @@ def _load_sqlite(
             cur.executemany(
                 """
                 INSERT INTO entity (
-                    id, type, external_id, name, description,
+                    id, type, external_id, name, description, url, publisher,
                     country_code, country_name, region, city,
                     latitude, longitude, place_kind,
-                    occurred_at, ended_at, ingested_at, origin
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    occurred_at, ended_at, published_at, source_updated_at,
+                    ingested_at, origin
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     external_id = excluded.external_id,
                     name = excluded.name,
-                    description = excluded.description,
+                    description = COALESCE(excluded.description, entity.description),
+                    url = COALESCE(excluded.url, entity.url),
+                    publisher = COALESCE(excluded.publisher, entity.publisher),
                     country_code = COALESCE(excluded.country_code, entity.country_code),
                     country_name = COALESCE(excluded.country_name, entity.country_name),
                     region = COALESCE(excluded.region, entity.region),
@@ -299,9 +383,23 @@ def _load_sqlite(
                     latitude = COALESCE(excluded.latitude, entity.latitude),
                     longitude = COALESCE(excluded.longitude, entity.longitude),
                     place_kind = COALESCE(excluded.place_kind, entity.place_kind),
-                    occurred_at = excluded.occurred_at,
-                    ended_at = excluded.ended_at,
-                    ingested_at = excluded.ingested_at
+                    occurred_at = COALESCE(excluded.occurred_at, entity.occurred_at),
+                    ended_at = COALESCE(excluded.ended_at, entity.ended_at),
+                    published_at = COALESCE(excluded.published_at, entity.published_at),
+                    source_updated_at = CASE
+                        WHEN excluded.source_updated_at IS NOT NULL
+                            AND (
+                                entity.source_updated_at IS NULL
+                                OR excluded.source_updated_at > entity.source_updated_at
+                            )
+                        THEN excluded.source_updated_at
+                        WHEN excluded.ingested_at IS NOT NULL
+                            AND entity.ingested_at IS NOT NULL
+                            AND excluded.ingested_at > entity.ingested_at
+                        THEN excluded.ingested_at
+                        ELSE entity.source_updated_at
+                    END,
+                    ingested_at = COALESCE(entity.ingested_at, excluded.ingested_at)
                 WHERE entity.origin != 'manual'
                 """,
                 rows,
@@ -347,6 +445,8 @@ def _load_sqlite(
                     r["url"],
                     r["title"],
                     r["revision_id"],
+                    _fmt_dt_sqlite(r.get("published_at")),
+                    _fmt_dt_sqlite(r.get("source_updated_at")),
                     _fmt_dt_sqlite(r["fetched_at"]),
                 )
                 for r in chunk.iter_rows(named=True)
@@ -355,12 +455,25 @@ def _load_sqlite(
                 """
                 INSERT INTO source_reference (
                     id, target_type, target_id, source_name,
-                    external_id, url, title, revision_id, fetched_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    external_id, url, title, revision_id,
+                    published_at, source_updated_at, fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
-                    revision_id = excluded.revision_id,
-                    fetched_at = excluded.fetched_at
+                    revision_id = COALESCE(excluded.revision_id, source_reference.revision_id),
+                    published_at = COALESCE(source_reference.published_at, excluded.published_at),
+                    source_updated_at = CASE
+                        WHEN excluded.source_updated_at IS NOT NULL
+                            AND (
+                                source_reference.source_updated_at IS NULL
+                                OR excluded.source_updated_at > source_reference.source_updated_at
+                            )
+                        THEN excluded.source_updated_at
+                        WHEN excluded.fetched_at > source_reference.fetched_at
+                        THEN excluded.fetched_at
+                        ELSE source_reference.source_updated_at
+                    END,
+                    fetched_at = source_reference.fetched_at
                 """,
                 rows,
             )
@@ -374,6 +487,54 @@ def _load_sqlite(
         connections_loaded=connections_df.height,
         sources_loaded=sources_df.height,
     )
+
+
+async def fetch_existing_entity_name_index(
+    database_url: str,
+) -> dict[tuple[str, str], str]:
+    """Fetch (entity_type, normalized_name) -> canonical entity_id from DB for cross-source linking."""
+    from caatch_ingestion.sources.gdelt import normalize_entity_name
+
+    index: dict[tuple[str, str], str] = {}
+    if database_url.startswith(("sqlite:///", "sqlite+aiosqlite:///")):
+        db_path = _extract_sqlite_path(database_url)
+        conn_sq = sqlite3.connect(db_path)
+        try:
+            rows = conn_sq.execute(
+                "SELECT id, type, name FROM entity ORDER BY CASE WHEN external_id LIKE 'Q%' THEN 0 ELSE 1 END, id"
+            ).fetchall()
+            for eid_hex, etype, name in rows:
+                norm = normalize_entity_name(str(name))
+                if norm:
+                    index.setdefault((str(etype), norm), str(uuid.UUID(str(eid_hex))))
+        finally:
+            conn_sq.close()
+        return index
+
+    if database_url.startswith(
+        (
+            "cockroachdb+asyncpg://",
+            "cockroachdb://",
+            "postgresql+asyncpg://",
+            "postgresql://",
+            "postgres://",
+        )
+    ):
+        dsn = _normalize_asyncpg_dsn(database_url)
+        conn = await asyncpg.connect(dsn)
+        try:
+            records = await conn.fetch(
+                "SELECT id, type, name FROM entity ORDER BY CASE WHEN external_id LIKE 'Q%' THEN 0 ELSE 1 END, id"
+            )
+            for rec in records:
+                norm = normalize_entity_name(str(rec["name"]))
+                if norm:
+                    index.setdefault((str(rec["type"]), norm), str(rec["id"]))
+        finally:
+            await conn.close()
+        return index
+
+    return index
 
 
 async def load_dataset_to_database(

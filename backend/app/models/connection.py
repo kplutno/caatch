@@ -13,6 +13,7 @@ class ConnectionLabel(str, Enum):
     MEMBER_OF = "MEMBER_OF"
     LOCATED_IN = "LOCATED_IN"
     ATTENDED = "ATTENDED"
+    MENTIONS = "MENTIONS"
 
 
 ALLOWED_CONNECTIONS = {
@@ -28,6 +29,15 @@ ALLOWED_CONNECTIONS = {
         ConnectionLabel.LOCATED_IN: [EntityType.place],
     },
     EntityType.place: {
+        ConnectionLabel.LOCATED_IN: [EntityType.place],
+    },
+    EntityType.publication: {
+        ConnectionLabel.MENTIONS: [
+            EntityType.event,
+            EntityType.person,
+            EntityType.organization,
+            EntityType.place,
+        ],
         ConnectionLabel.LOCATED_IN: [EntityType.place],
     },
 }
@@ -49,6 +59,9 @@ class Connection(ConnectionBase, table=True):
     __table_args__ = (
         Index("ix_connection_source_target_label", "source_id", "target_id", "label"),
         Index("ix_connection_target_source_label", "target_id", "source_id", "label"),
+        Index("ix_connection_source_weight", "source_id", "weight", "id"),
+        Index("ix_connection_target_weight", "target_id", "weight", "id"),
+        Index("ix_connection_weight_updated_at", "weight_updated_at", "id"),
     )
 
     id: uuid.UUID = Field(
@@ -72,6 +85,9 @@ class Connection(ConnectionBase, table=True):
         )
     )
     origin: str = Field(default="manual", sa_type=AutoString)
+    freshness: float = Field(default=0.0)
+    weight: float = Field(default=0.0)
+    weight_updated_at: NaiveDatetime | None = Field(default=None, nullable=True)
 
 
 class ConnectionCreate(ConnectionBase):
@@ -81,6 +97,9 @@ class ConnectionCreate(ConnectionBase):
 class ConnectionRead(ConnectionBase):
     id: uuid.UUID
     origin: str = "manual"
+    freshness: float = 0.0
+    weight: float = 0.0
+    weight_updated_at: NaiveDatetime | None = None
 
 
 async def get_entity_by_id(

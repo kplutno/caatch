@@ -7,7 +7,6 @@ import {
   MagnifyingGlassIcon,
   ArrowUpRightIcon,
   XMarkIcon,
-  MapPinIcon,
 } from '@heroicons/react/24/outline';
 import {
   FeedPerson,
@@ -50,14 +49,6 @@ function formatLifespan(
   return `d. ${died}`;
 }
 
-function formatLocation(person: FeedPerson): string | null {
-  const parts: string[] = [];
-  if (person.city) parts.push(person.city);
-  if (person.country_name) parts.push(person.country_name);
-  else if (person.country_code) parts.push(person.country_code);
-  return parts.length > 0 ? parts.join(', ') : null;
-}
-
 function formatConnectionRange(conn: WeightedConnection): string | null {
   const start = parseDate(conn.start_time || conn.counterpart_occurred_at);
   const end = parseDate(conn.end_time || conn.counterpart_ended_at);
@@ -77,50 +68,11 @@ function formatConnectionRange(conn: WeightedConnection): string | null {
   return null;
 }
 
-function formatRelationPrefix(label: string): string {
-  switch (label) {
-    case 'ATTENDED':
-      return 'Event';
-    case 'MEMBER_OF':
-      return 'Org';
-    case 'LOCATED_IN':
-      return 'Place';
-    default:
-      return label;
-  }
-}
-
-function formatSourceLabel(sourceName: string, title?: string | null): string {
-  switch (sourceName.toLowerCase()) {
-    case 'wikipedia':
-      return 'Wikipedia';
-    case 'wikidata':
-      return 'Wikidata';
-    case 'wikidata_reference':
-      return 'Source';
-    case 'gdelt_news':
-      if (title && title.includes(':')) {
-        return title.split(':', 1)[0].trim() || 'News';
-      }
-      return 'News';
-    default:
-      return sourceName;
-  }
-}
-
-function formatBreakdown(breakdown?: Record<string, number>): string | null {
+function formatEventCount(breakdown?: Record<string, number>): string | null {
   if (!breakdown) return null;
-  const parts: string[] = [];
-  const order: [string, string, string][] = [
-    ['event', 'event', 'events'],
-    ['organization', 'org', 'orgs'],
-    ['place', 'place', 'places'],
-  ];
-  for (const [key, singular, plural] of order) {
-    const n = breakdown[key] || 0;
-    if (n > 0) parts.push(`${n} ${n === 1 ? singular : plural}`);
-  }
-  return parts.length > 0 ? parts.join(' · ') : null;
+  const n = breakdown.event || 0;
+  if (n <= 0) return null;
+  return `${n} ${n === 1 ? 'event' : 'events'}`;
 }
 
 function PeopleFeedContent() {
@@ -152,7 +104,6 @@ function PeopleFeedContent() {
     return () => clearTimeout(timer);
   }, [searchInput]);
 
-  // Keep feed URL query params in sync so filtered views are shareable
   useEffect(() => {
     const params = new URLSearchParams();
     if (activeScope) params.set('scope', activeScope);
@@ -170,6 +121,9 @@ function PeopleFeedContent() {
         sort: 'relevance',
         include_sources: 'true',
         include_connections: 'true',
+        connection_entity_type: 'event',
+        dynamic_connections: 'true',
+        max_connections_per_entity: '10',
         page: String(targetPage),
         page_size: String(PAGE_SIZE),
       });
@@ -194,7 +148,7 @@ function PeopleFeedContent() {
           signal: controller.signal,
         });
         if (!res.ok) {
-          throw new Error(`Unable to load people (${res.status})`);
+          throw new Error('Unable to load people right now. Please try again.');
         }
         const data: PaginatedPeopleResponse = await res.json();
         if (cancelled) return;
@@ -210,9 +164,7 @@ function PeopleFeedContent() {
         ) {
           return;
         }
-        const message =
-          err instanceof Error ? err.message : 'Failed to load people';
-        setError(message);
+        setError('Unable to load people right now. Please try again.');
       } finally {
         if (!cancelled) {
           setIsLoading(false);
@@ -234,17 +186,15 @@ function PeopleFeedContent() {
     try {
       const res = await fetch(buildUrl(page + 1, debouncedSearch, activeScope));
       if (!res.ok) {
-        throw new Error(`Unable to load people (${res.status})`);
+        throw new Error('Unable to load more people right now. Please try again.');
       }
       const data: PaginatedPeopleResponse = await res.json();
       setPeople((prev) => [...prev, ...data.items]);
       setTotal(data.total);
       setPage(data.page);
       setTotalPages(data.total_pages);
-    } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : 'Failed to load people';
-      setError(message);
+    } catch {
+      setError('Unable to load more people right now. Please try again.');
     } finally {
       setIsLoadingMore(false);
     }
@@ -260,87 +210,90 @@ function PeopleFeedContent() {
 
   return (
     <div className="min-h-screen bg-[#F7F6F3] text-[#141413] flex flex-col selection:bg-[#E54D2E]/15">
-      {/* Compact Modern Top Header */}
-      <header className="sticky top-0 z-20 border-b border-[#E5E3DD] bg-white/90 backdrop-blur-md">
-        <div className="max-w-3xl mx-auto px-4 py-2.5 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <h1 className="text-[17px] font-bold tracking-[-0.025em] text-[#141413] leading-none">
+      {/* Uniform Fixed-Height Top Header */}
+      <header className="sticky top-0 z-20 h-12 border-b border-[#E5E3DD] bg-white/90 backdrop-blur-md">
+        <div className="w-full max-w-3xl h-full mx-auto px-4 sm:px-6 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2 min-w-0">
+            <h1 className="text-[16px] font-bold tracking-[-0.025em] text-[#141413] leading-none">
               catch
             </h1>
-            <span className="text-[#D4D1C9] select-none">/</span>
-            <span className="text-xs font-medium text-[#6B6965]">People</span>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <span className="text-[11px] font-medium tabular-nums text-[#6B6965] bg-[#F3F2EE] border border-[#E5E3DD] px-2 py-0.5 rounded">
-              {total.toLocaleString()} {total === 1 ? 'person' : 'people'}
+            <span className="text-[#D4D1C9] text-xs leading-none select-none">
+              /
+            </span>
+            <span className="text-xs font-medium text-[#6B6965] leading-none">
+              People
             </span>
           </div>
+
+          <span className="inline-flex items-center h-6 px-2 rounded bg-[#F3F2EE] border border-[#E5E3DD] text-[11px] font-medium tabular-nums text-[#6B6965] leading-none shrink-0">
+            {total.toLocaleString()} {total === 1 ? 'person' : 'people'}
+          </span>
         </div>
       </header>
 
-      {/* Tight Single-Column People Feed */}
-      <main className="flex-1 max-w-3xl w-full mx-auto px-4 py-4 space-y-2.5">
-        {/* Compact Search Bar */}
-        <div className="relative">
-          <MagnifyingGlassIcon className="w-3.5 h-3.5 text-[#8A8780] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-            placeholder="Filter people..."
-            aria-label="Search people"
-            className="w-full bg-white border border-[#E5E3DD] rounded-md pl-8 pr-8 py-1.5 text-[13px] text-[#141413] placeholder:text-[#9C988F] focus:outline-none focus:border-[#E54D2E] focus:ring-2 focus:ring-[#E54D2E]/15 transition-all"
-          />
-          {searchInput && (
-            <button
-              type="button"
-              onClick={() => setSearchInput('')}
-              aria-label="Clear search"
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#8A8780] hover:text-[#141413] cursor-pointer"
-            >
-              <XMarkIcon className="w-3.5 h-3.5" />
-            </button>
-          )}
-        </div>
-
-        {/* Simple Scope Filter Pills */}
-        <div
-          role="group"
-          aria-label="Geographic scope filters"
-          className="flex flex-wrap items-center gap-1"
-        >
-          {SCOPE_OPTIONS.map((opt) => {
-            const isActive = activeScope === opt.id;
-            return (
+      {/* Aligned Single-Column People Feed */}
+      <main className="flex-1 w-full max-w-3xl mx-auto px-4 sm:px-6 py-5 space-y-4">
+        {/* Search + Scope Controls */}
+        <section className="space-y-2.5">
+          <div className="relative">
+            <MagnifyingGlassIcon className="w-4 h-4 text-[#8A8780] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              placeholder="Filter people..."
+              aria-label="Search people"
+              className="w-full h-9 bg-white border border-[#E5E3DD] rounded-md pl-9 pr-9 text-[13px] text-[#141413] placeholder:text-[#9C988F] focus:outline-none focus:border-[#E54D2E] focus:ring-2 focus:ring-[#E54D2E]/15 transition-all"
+            />
+            {searchInput && (
               <button
-                key={opt.id || 'world'}
                 type="button"
-                aria-pressed={isActive}
-                onClick={() => setActiveScope(opt.id)}
-                className={`px-2.5 py-0.5 rounded text-[11px] font-medium border transition-colors cursor-pointer ${
-                  isActive
-                    ? 'bg-[#141413] text-white border-[#141413]'
-                    : 'bg-white text-[#5E5C57] border-[#E5E3DD] hover:border-[#CFCBC2] hover:text-[#141413]'
-                }`}
+                onClick={() => setSearchInput('')}
+                aria-label="Clear search"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-[#8A8780] hover:text-[#141413] cursor-pointer"
               >
-                {opt.label}
+                <XMarkIcon className="w-4 h-4" />
               </button>
-            );
-          })}
-        </div>
+            )}
+          </div>
+
+          <div
+            role="group"
+            aria-label="Geographic scope filters"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            {SCOPE_OPTIONS.map((opt) => {
+              const isActive = activeScope === opt.id;
+              return (
+                <button
+                  key={opt.id || 'world'}
+                  type="button"
+                  aria-pressed={isActive}
+                  onClick={() => setActiveScope(opt.id)}
+                  className={`inline-flex items-center h-7 px-2.5 rounded-md text-xs font-medium leading-none border transition-colors cursor-pointer ${
+                    isActive
+                      ? 'bg-[#141413] text-white border-[#141413]'
+                      : 'bg-white text-[#5E5C57] border-[#E5E3DD] hover:border-[#CFCBC2] hover:text-[#141413]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </section>
 
         {/* Error Banner */}
         {error && (
           <div
             role="alert"
-            className="rounded-md border border-[#F2C6BC] bg-[#FFF5F2] px-3 py-2 text-xs text-[#A82B13] flex items-center justify-between gap-2"
+            className="rounded-md border border-[#F2C6BC] bg-[#FFF5F2] px-4 py-2.5 text-xs text-[#A82B13] flex items-center justify-between gap-3"
           >
             <span>{error}</span>
             <button
               type="button"
               onClick={handleRetry}
-              className="px-2.5 py-1 rounded bg-[#E54D2E] hover:bg-[#CF3E21] text-white text-[11px] font-semibold cursor-pointer transition-colors"
+              className="inline-flex items-center h-7 px-3 rounded bg-[#E54D2E] hover:bg-[#CF3E21] text-white text-[11px] font-semibold cursor-pointer transition-colors shrink-0"
             >
               Retry
             </button>
@@ -354,28 +307,28 @@ function PeopleFeedContent() {
             aria-label="Loading people"
           >
             {Array.from({ length: 6 }).map((_, idx) => (
-              <div key={idx} className="px-4 py-3 space-y-2 animate-pulse">
+              <div key={idx} className="px-4 py-3.5 space-y-2 animate-pulse">
                 <div className="flex items-center justify-between gap-4">
                   <div className="h-4 w-2/5 rounded bg-[#EFECE6]" />
-                  <div className="h-4 w-24 rounded bg-[#F3F2EE]" />
+                  <div className="h-5 w-24 rounded bg-[#F3F2EE]" />
                 </div>
-                <div className="h-3 w-full rounded bg-[#F5F4F0]" />
+                <div className="h-3.5 w-full rounded bg-[#F5F4F0]" />
                 <div className="flex gap-1.5">
-                  <div className="h-5 w-24 rounded bg-[#F5F4F0]" />
-                  <div className="h-5 w-28 rounded bg-[#F5F4F0]" />
+                  <div className="h-6 w-24 rounded bg-[#F5F4F0]" />
+                  <div className="h-6 w-28 rounded bg-[#F5F4F0]" />
                 </div>
               </div>
             ))}
           </div>
-        ) : people.length === 0 ? (
-          <div className="rounded-lg border border-[#E5E3DD] bg-white px-6 py-10 text-center space-y-1">
+        ) : error && people.length === 0 ? null : people.length === 0 ? (
+          <div className="rounded-lg border border-[#E5E3DD] bg-white px-4 py-10 text-center space-y-1">
             <p className="text-sm font-semibold text-[#141413]">
-              No people found
+              No matching people
             </p>
             <p className="text-xs text-[#6B6965]">
               {debouncedSearch || activeScope
-                ? 'Try another filter or search query.'
-                : 'Ingest data to populate people.'}
+                ? 'Try a different filter or search term.'
+                : 'Nothing to show right now. Please check back later.'}
             </p>
           </div>
         ) : (
@@ -385,52 +338,64 @@ function PeopleFeedContent() {
                 person.occurred_at,
                 person.ended_at
               );
-              const location = formatLocation(person);
-              const breakdown = formatBreakdown(person.connection_breakdown);
-              const topConnections = person.top_connections ?? [];
+              const eventCountLabel = formatEventCount(
+                person.connection_breakdown
+              );
+              const topConnections = (person.top_connections ?? []).filter(
+                (c) => c.counterpart_type === 'event'
+              );
+              const totalEvents =
+                person.connection_breakdown?.event ?? topConnections.length;
               const extraCount = Math.max(
                 0,
-                person.connection_count - topConnections.length
+                totalEvents - topConnections.length
               );
-              const sources = person.sources ?? [];
+              const wikipediaSource = (person.sources ?? []).find(
+                (s) => s.source_name.toLowerCase() === 'wikipedia'
+              );
               const personHref = `/person?id=${encodeURIComponent(person.id)}`;
 
               return (
                 <li
                   key={person.id}
-                  className="px-4 py-3 hover:bg-[#FAF9F7] transition-colors"
+                  className="px-4 py-3.5 hover:bg-[#FAF9F7] transition-colors space-y-2"
                 >
-                  {/* Top row: Clickable Name + lifespan + location on left, score on right */}
-                  <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-1 sm:gap-3">
-                    <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
+                  {/* Top row: strictly aligned left block & right score block */}
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0 flex-1">
                       <Link
                         href={personHref}
-                        className="text-[14px] font-semibold tracking-[-0.015em] text-[#141413] hover:text-[#E54D2E] leading-snug truncate transition-colors"
+                        className="text-[14px] font-semibold tracking-[-0.015em] text-[#141413] hover:text-[#E54D2E] leading-5 truncate transition-colors"
                       >
                         {person.name}
                       </Link>
                       {lifespan && (
-                        <span className="text-[11px] font-medium tabular-nums text-[#8A8780] shrink-0">
+                        <span className="text-[11px] font-medium tabular-nums text-[#8A8780] leading-5 shrink-0">
                           {lifespan}
                         </span>
                       )}
-                      {location && (
-                        <span className="inline-flex items-center gap-0.5 text-[11px] text-[#6B6965] shrink-0">
-                          <MapPinIcon className="w-3 h-3 text-[#9C988F]" />
-                          {location}
-                        </span>
+                      {wikipediaSource && (
+                        <a
+                          href={wikipediaSource.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center h-5 px-1.5 gap-0.5 rounded text-[11px] font-medium leading-none text-[#6B6965] hover:text-[#E54D2E] bg-[#F5F4F0] hover:bg-[#FFF1ED] border border-[#E5E3DD] hover:border-[#F2C6BC] transition-colors shrink-0"
+                        >
+                          <span>Wikipedia</span>
+                          <ArrowUpRightIcon className="w-2.5 h-2.5 shrink-0" />
+                        </a>
                       )}
                     </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0 self-start sm:self-auto">
-                      {breakdown && (
-                        <span className="text-[11px] text-[#6B6965] tabular-nums">
-                          {breakdown}
+                    <div className="flex items-center gap-2 shrink-0">
+                      {eventCountLabel && (
+                        <span className="hidden sm:inline text-[11px] text-[#6B6965] tabular-nums leading-5">
+                          {eventCountLabel}
                         </span>
                       )}
                       <span
                         title={`Freshness-weighted score across ${person.connection_count} links`}
-                        className="text-[11px] font-semibold tabular-nums text-[#C93B1E] bg-[#FFF1ED] border border-[#F2C6BC] px-1.5 py-0.5 rounded"
+                        className="inline-flex items-center h-5 px-1.5 rounded text-[11px] font-semibold tabular-nums leading-none text-[#C93B1E] bg-[#FFF1ED] border border-[#F2C6BC]"
                       >
                         {person.relevance_score.toFixed(1)}
                       </span>
@@ -438,30 +403,25 @@ function PeopleFeedContent() {
                   </div>
 
                   {person.description && (
-                    <Link
-                      href={personHref}
-                      className="mt-1 block text-[13px] text-[#5E5C57] hover:text-[#141413] leading-snug line-clamp-2 transition-colors"
-                    >
+                    <p className="text-[13px] text-[#5E5C57] leading-relaxed line-clamp-2">
                       {person.description}
-                    </Link>
+                    </p>
                   )}
 
-                  {/* Freshness-weighted attached connections */}
+                  {/* Dynamic freshest events preview (events only, no external links) */}
                   {topConnections.length > 0 && (
-                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       {topConnections.map((conn) => {
                         const range = formatConnectionRange(conn);
-                        const isFresh =
-                          conn.freshness >= 0.55 || conn.is_ongoing;
+                        const isFresh = conn.freshness >= 0.30;
                         return (
-                          <Link
+                          <span
                             key={conn.id}
-                            href={`${personHref}&tab=${encodeURIComponent(conn.counterpart_type)}`}
-                            title={`Weight ${conn.weight.toFixed(2)} · Freshness ${Math.round(conn.freshness * 100)}%`}
-                            className={`inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded border transition-colors ${
+                            title={`Freshness ${Math.round(conn.freshness * 100)}%`}
+                            className={`inline-flex items-center h-6 px-2 gap-1.5 rounded text-[11px] leading-none border ${
                               isFresh
-                                ? 'bg-[#FFF5F2] border-[#F0C8BD] hover:border-[#E54D2E] text-[#141413] font-medium'
-                                : 'bg-[#F5F4F0] border-[#E5E3DD] hover:border-[#CFCBC2] text-[#5E5C57]'
+                                ? 'bg-[#FFF5F2] border-[#F0C8BD] text-[#141413] font-medium'
+                                : 'bg-[#F5F4F0] border-[#E5E3DD] text-[#5E5C57]'
                             }`}
                           >
                             <span
@@ -469,10 +429,7 @@ function PeopleFeedContent() {
                                 isFresh ? 'bg-[#E54D2E]' : 'bg-[#B7B3AA]'
                               }`}
                             />
-                            <span className="text-[10px] uppercase tracking-wider text-[#8A8780]">
-                              {formatRelationPrefix(conn.label)}
-                            </span>
-                            <span className="truncate max-w-[180px]">
+                            <span className="truncate max-w-[220px]">
                               {conn.counterpart_name}
                             </span>
                             {range && (
@@ -480,37 +437,14 @@ function PeopleFeedContent() {
                                 {range}
                               </span>
                             )}
-                          </Link>
+                          </span>
                         );
                       })}
                       {extraCount > 0 && (
-                        <Link
-                          href={personHref}
-                          className="text-[11px] text-[#8A8780] hover:text-[#E54D2E] tabular-nums px-1 transition-colors"
-                        >
+                        <span className="inline-flex items-center h-6 px-1 text-[11px] text-[#8A8780] tabular-nums">
                           +{extraCount} more
-                        </Link>
+                        </span>
                       )}
-                    </div>
-                  )}
-
-                  {/* Provenance source links */}
-                  {sources.length > 0 && (
-                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                      {sources.map((src) => (
-                        <a
-                          key={src.id}
-                          href={src.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[#6B6965] hover:text-[#E54D2E] bg-[#F5F4F0] hover:bg-[#FFF1ED] border border-[#E5E3DD] hover:border-[#F2C6BC] px-1.5 py-0.5 rounded transition-colors"
-                        >
-                          <span>
-                            {formatSourceLabel(src.source_name, src.title)}
-                          </span>
-                          <ArrowUpRightIcon className="w-2.5 h-2.5" />
-                        </a>
-                      ))}
                     </div>
                   )}
                 </li>
@@ -519,14 +453,14 @@ function PeopleFeedContent() {
           </ol>
         )}
 
-        {/* Compact Load More */}
+        {/* Load More */}
         {!isLoading && hasMore && (
           <div className="pt-1 pb-4 flex justify-center">
             <button
               type="button"
               onClick={handleLoadMore}
               disabled={isLoadingMore}
-              className="px-4 py-1.5 rounded-md bg-white hover:bg-[#F3F2EE] disabled:opacity-50 border border-[#D8D5CD] text-[#141413] text-xs font-semibold shadow-2xs cursor-pointer transition-colors"
+              className="inline-flex items-center h-8 px-4 rounded-md bg-white hover:bg-[#F3F2EE] disabled:opacity-50 border border-[#D8D5CD] text-[#141413] text-xs font-semibold shadow-2xs cursor-pointer transition-colors"
             >
               {isLoadingMore
                 ? 'Loading...'

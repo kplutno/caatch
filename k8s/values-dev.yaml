@@ -23,3 +23,19 @@ ingestion:
   storage:
     enabled: true
     size: 2Gi
+
+# Dev-only full self-hosted ELK stack + pre-provisioned Kibana observability dashboard
+observability:
+  enabled: true
+  provider: self-hosted-elk
+  retentionDays: 7
+  logging:
+    format: json
+    level: INFO
+  elk:
+    enabled: true
+    kibana:
+      dashboards:
+        enabled: true
+    filebeat:
+      enabled: true

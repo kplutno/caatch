@@ -6,9 +6,15 @@ from datetime import UTC, datetime
 
 import pytest
 
-from caatch_ingestion.config import GdeltSourceConfig, SparqlDiscoveryConfig
+from caatch_ingestion.config import (
+    FetchConfig,
+    GdeltSourceConfig,
+    SparqlDiscoveryConfig,
+)
 from caatch_ingestion.filters import IngestionFilterConfig
+from caatch_ingestion.sources.base import WikipediaSummary
 from caatch_ingestion.sources.gdelt import (
+    enrich_gdelt_dataset_bios,
     generate_slice_timestamps,
     normalize_entity_name,
     parse_gdelt_export_csv,
@@ -199,10 +205,11 @@ def test_gdelt_parsing_and_cross_source_person_linking() -> None:
     assert df["geo_fips"][0] == "PL"
     assert df["num_mentions"][0] == 12
 
-    # Build matching GKG row (27 columns)
+    # Build matching GKG row (27 columns) including NER place false positives
     gkg_cols = [""] * 27
     gkg_cols[4] = "https://example.org/warsaw-nato-summit"
-    gkg_cols[12] = "Donald Tusk,45;Mark Rutte,110"
+    gkg_cols[10] = "2#Los Angeles, California, United States#US#USCA#34.05#-118.24#1"
+    gkg_cols[12] = "Donald Tusk,45;Los Angeles,70;Atlantic Ocean,95;Mark Rutte,110"
     gkg_cols[14] = "NATO,20;European Union,88"
     gkg_cols[26] = (
         "<PAGE_TITLE>NATO and Polish leaders meet in Warsaw on eastern flank defense</PAGE_TITLE>"
@@ -237,11 +244,19 @@ def test_gdelt_parsing_and_cross_source_person_linking() -> None:
     assert events[0]["country_code"] == "PL"
     assert events[0]["city"] == "Warsaw"
 
-    # Donald Tusk must NOT be duplicated as a new entity, but MUST be linked to the event!
+    # Donald Tusk must NOT be duplicated, and Los Angeles / Atlantic Ocean must be rejected as persons!
     person_names = set(ds.entities_of_type("person")["name"].to_list())
     assert "Donald Tusk" not in person_names
+    assert "Los Angeles" not in person_names
+    assert "Atlantic Ocean" not in person_names
     assert "Mark Rutte" in person_names
     assert existing_tusk_id in set(ds.connections["source_id"].to_list())
+
+    # No ugly GDELT placeholder boilerplate descriptions on people or organizations
+    for row in ds.entities_of_type("person").to_dicts():
+        assert row["description"] is None
+    for row in ds.entities_of_type("organization").to_dicts():
+        assert row["description"] is None
 
     # Slice timestamp generator respects watermark
     slices = generate_slice_timestamps(
@@ -251,3 +266,71 @@ def test_gdelt_parsing_and_cross_source_person_linking() -> None:
         after_ts="20261228174500",
     )
     assert slices == ["20261228181500", "20261228180000"]
+
+
+@pytest.mark.asyncio
+async def test_gdelt_wikipedia_bio_enrichment_populates_real_descriptions() -> None:
+    """Verify enrich_gdelt_dataset_bios populates Wikipedia bios & provenance on GDELT entities."""
+    now = datetime(2026, 12, 28, 18, 30, tzinfo=UTC)
+    row_dict: dict[str, object] = {
+        "event_id": "987654",
+        "sqldate": "20261228",
+        "dateadded": "20261228181500",
+        "actor1_name": "POLAND",
+        "actor2_name": "NATO",
+        "event_root_code": "04",
+        "num_mentions": 15,
+        "geo_lat": 52.23,
+        "geo_lon": 21.01,
+        "source_url": "https://reuters.com/world/europe/rutte-warsaw",
+        "slice_ts": "20261228181500",
+        "parsed_country_code": "PL",
+        "parsed_country_name": "Poland",
+        "parsed_region": "Mazowieckie",
+        "parsed_city": "Warsaw",
+    }
+    gkg_map = {
+        "https://reuters.com/world/europe/rutte-warsaw": {
+            "v2_locations": "",
+            "v2_persons": "Mark Rutte,10",
+            "v2_orgs": "NATO,40",
+            "extras": "<PAGE_TITLE>Mark Rutte visits Warsaw for NATO talks</PAGE_TITLE>",
+        }
+    }
+    ds = transform_gdelt_rows(
+        [row_dict],
+        gkg_by_url=gkg_map,
+        gdelt_cfg=GdeltSourceConfig(enabled=True),
+        fetched_at=now,
+    )
+
+    class _FakeWikiClient:
+        async def fetch_summaries(
+            self, titles: list[str]
+        ) -> dict[str, WikipediaSummary]:
+            out: dict[str, WikipediaSummary] = {}
+            if "Mark Rutte" in titles:
+                out["Mark Rutte"] = WikipediaSummary(
+                    title="Mark Rutte",
+                    extract="Mark Rutte is a Dutch politician who has served as Secretary General of NATO since October 2024.",
+                    url="https://en.wikipedia.org/wiki/Mark_Rutte",
+                    permalink_url="https://en.wikipedia.org/w/index.php?oldid=999111",
+                    revision_id="999111",
+                    fetched_at=now,
+                )
+            return out
+
+    enriched = await enrich_gdelt_dataset_bios(
+        ds,
+        FetchConfig(enrich_wikipedia=True),
+        wikipedia_client=_FakeWikiClient(),  # type: ignore[arg-type]
+        fetched_at=now,
+    )
+    rutte = enriched.entities_of_type("person").to_dicts()[0]
+    assert "Secretary General of NATO" in (rutte["description"] or "")
+    wiki_sources = enriched.sources.filter(
+        enriched.sources["source_name"] == "wikipedia"
+    ).to_dicts()
+    assert len(wiki_sources) == 1
+    assert wiki_sources[0]["target_id"] == rutte["id"]
+    assert "oldid=999111" in wiki_sources[0]["url"]

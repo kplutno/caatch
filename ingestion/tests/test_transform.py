@@ -169,6 +169,7 @@ def test_transform_extracts_entities_occurred_at_connections_and_provenance() ->
         "event": 1,
         "place": 2,
         "organization": 1,
+        "publication": 0,
     }
 
     event_row = ds.entities_of_type("event").to_dicts()[0]

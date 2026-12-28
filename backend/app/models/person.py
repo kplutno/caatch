@@ -14,11 +14,15 @@ class WeightedConnectionRead(BaseModel):
     counterpart_name: str
     counterpart_type: EntityType
     counterpart_description: str | None = None
+    counterpart_url: str | None = None
+    counterpart_publisher: str | None = None
     counterpart_country_code: str | None = None
     counterpart_country_name: str | None = None
     counterpart_city: str | None = None
     counterpart_occurred_at: NaiveDatetime | None = None
     counterpart_ended_at: NaiveDatetime | None = None
+    counterpart_published_at: NaiveDatetime | None = None
+    counterpart_source_updated_at: NaiveDatetime | None = None
     start_time: NaiveDatetime | None = None
     end_time: NaiveDatetime | None = None
     effective_at: NaiveDatetime | None = None

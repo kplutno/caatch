@@ -62,6 +62,25 @@ const PAGE_1_RESPONSE = {
           url: 'https://en.wikipedia.org/wiki/Winston_Churchill',
           fetched_at: '2026-12-28T12:00:00',
         },
+        {
+          id: 'src-2',
+          target_type: 'person',
+          target_id: 'p-1',
+          source_name: 'wikidata',
+          external_id: 'Q8016',
+          url: 'https://www.wikidata.org/wiki/Q8016',
+          fetched_at: '2026-12-28T12:00:00',
+        },
+        {
+          id: 'src-3',
+          target_type: 'person',
+          target_id: 'p-1',
+          source_name: 'gdelt_news',
+          external_id: 'g-1',
+          url: 'https://reuters.com/world/churchill',
+          title: 'reuters.com: Historical retrospective',
+          fetched_at: '2026-12-28T12:00:00',
+        },
       ],
     },
     {
@@ -140,11 +159,22 @@ describe('catch PeopleFeedPage', () => {
     expect(personLink).toHaveAttribute('href', '/person?id=p-1');
 
     expect(screen.getByText('1874–1965')).toBeInTheDocument();
-    expect(screen.getByText('London, United Kingdom')).toBeInTheDocument();
+    expect(screen.queryByText('London, United Kingdom')).not.toBeInTheDocument();
     expect(screen.getByText('3.4')).toBeInTheDocument();
     expect(screen.getByText('Yalta Conference')).toBeInTheDocument();
-    expect(screen.getByText('Conservative Party')).toBeInTheDocument();
-    expect(screen.getByText('2 events · 1 org · 1 place')).toBeInTheDocument();
+    expect(screen.queryByText('Conservative Party')).not.toBeInTheDocument();
+    expect(screen.getByText('2 events')).toBeInTheDocument();
+
+    // First page shows ONLY the Wikipedia link (if available) and NO Wikidata/News/event links
+    const wikiLinks = screen.getAllByRole('link', { name: /wikipedia/i });
+    expect(wikiLinks).toHaveLength(1);
+    expect(wikiLinks[0]).toHaveAttribute(
+      'href',
+      'https://en.wikipedia.org/wiki/Winston_Churchill'
+    );
+    expect(screen.queryByRole('link', { name: /wikidata/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /reuters/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /yalta conference/i })).not.toBeInTheDocument();
   });
 
   it('loads the next page when Load more is clicked', async () => {
@@ -188,5 +218,27 @@ describe('catch PeopleFeedPage', () => {
         scroll: false,
       });
     });
+  });
+
+  it('shows only a user-friendly error (no empty-state or developer message) when API fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 500,
+      })
+    );
+
+    render(<PeopleFeedPage />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        /unable to load people right now/i
+      );
+    });
+    expect(screen.getByRole('button', { name: /retry/i })).toBeInTheDocument();
+    expect(screen.queryByText(/no matching people/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/no people found/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/ingest data/i)).not.toBeInTheDocument();
   });
 });

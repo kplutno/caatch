@@ -32,6 +32,22 @@ class GdeltSourceConfig(BaseModel):
     max_orgs_per_event: int = Field(default=3, ge=0, le=20)
 
 
+class PublicationEngineConfig(BaseModel):
+    """Configuration for the Publication Engine (RSS/Atom feeds & article extraction)."""
+
+    enabled: bool = True
+    rss_feeds: list[str] = Field(default_factory=list)
+    max_items_per_feed: int = Field(default=30, ge=1, le=200)
+
+
+class SejmSourceConfig(BaseModel):
+    """Configuration for the official Sejm RP Open Data API (Polish Parliament)."""
+
+    enabled: bool = False
+    term: int = Field(default=10, ge=1, le=30)
+    max_proceedings: int = Field(default=12, ge=1, le=100)
+
+
 class FetchConfig(BaseModel):
     max_neighbor_entities: int = Field(default=250, ge=0, le=50000)
     hydrate_person_memberships: bool = True
@@ -58,6 +74,10 @@ class SeedConfig(BaseModel):
         default_factory=SparqlDiscoveryConfig
     )
     gdelt: GdeltSourceConfig = Field(default_factory=GdeltSourceConfig)
+    publications: PublicationEngineConfig = Field(
+        default_factory=PublicationEngineConfig
+    )
+    sejm: SejmSourceConfig = Field(default_factory=SejmSourceConfig)
     fetch: FetchConfig = Field(default_factory=FetchConfig)
 
     @classmethod

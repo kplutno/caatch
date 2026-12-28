@@ -16,26 +16,18 @@ const PERSON_DETAIL = {
   name: 'Donald Tusk',
   type: 'person',
   external_id: 'Q44761',
-  description: 'Prime Minister of Poland and former President of the European Council.',
+  description:
+    'Prime Minister of Poland and former President of the European Council.',
   country_code: 'PL',
   country_name: 'Poland',
   city: 'Gdańsk',
   occurred_at: '1957-04-22T00:00:00',
-  connection_count: 2,
+  connection_count: 18,
   relevance_score: 6.8,
-  connection_breakdown: { event: 1, organization: 1 },
-  sources: [
-    {
-      id: 's-1',
-      target_type: 'person',
-      target_id: 'p-1',
-      source_name: 'wikipedia',
-      external_id: 'Donald Tusk',
-      url: 'https://en.wikipedia.org/wiki/Donald_Tusk',
-      fetched_at: '2026-12-28T12:00:00',
-    },
-  ],
-  top_connections: [
+};
+
+const CONNECTIONS_PAGE_1 = {
+  items: [
     {
       id: 'c-1',
       label: 'ATTENDED',
@@ -43,6 +35,7 @@ const PERSON_DETAIL = {
       counterpart_id: 'e-1',
       counterpart_name: 'European Council Summit 2025',
       counterpart_type: 'event',
+      counterpart_description: 'Meeting of EU heads of state.',
       counterpart_country_name: 'Belgium',
       counterpart_city: 'Brussels',
       counterpart_occurred_at: '2025-10-20T00:00:00',
@@ -51,20 +44,11 @@ const PERSON_DETAIL = {
       is_ongoing: false,
       sources: [],
     },
-    {
-      id: 'c-2',
-      label: 'MEMBER_OF',
-      description: 'Member of',
-      counterpart_id: 'o-1',
-      counterpart_name: 'European Union',
-      counterpart_type: 'organization',
-      start_time: '2014-12-01T00:00:00',
-      freshness: 1.0,
-      weight: 1.25,
-      is_ongoing: true,
-      sources: [],
-    },
   ],
+  total: 18,
+  page: 1,
+  page_size: 15,
+  total_pages: 2,
 };
 
 describe('PersonDetailPage', () => {
@@ -73,15 +57,24 @@ describe('PersonDetailPage', () => {
     mockSearchParams = new URLSearchParams('id=p-1');
     vi.stubGlobal(
       'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: () => Promise.resolve(PERSON_DETAIL),
+      vi.fn().mockImplementation((url) => {
+        if (String(url).includes('/connections')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve(CONNECTIONS_PAGE_1),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve(PERSON_DETAIL),
+        });
       })
     );
   });
 
-  it('loads person from ?id= query param and filters connections via ?tab=', async () => {
+  it('shows only name and description (no location, IDs, link count, weight, or share button) and paginates via API', async () => {
     const user = userEvent.setup();
     render(<PersonDetailPage />);
 
@@ -89,26 +82,127 @@ describe('PersonDetailPage', () => {
       expect(
         screen.getByRole('heading', { name: 'Donald Tusk' })
       ).toBeInTheDocument();
+      expect(
+        screen.getByText('European Council Summit 2025')
+      ).toBeInTheDocument();
     });
 
-    expect(screen.getByText('Gdańsk, Poland')).toBeInTheDocument();
+    // Profile card shows description
     expect(
-      screen.getByText('European Council Summit 2025')
+      screen.getByText(/Prime Minister of Poland/i)
     ).toBeInTheDocument();
-    expect(screen.getByText('European Union')).toBeInTheDocument();
 
-    await user.click(screen.getByRole('tab', { name: /events/i }));
+    // Hidden fields must NOT be rendered
+    expect(screen.queryByText(/Gdańsk/i)).not.toBeInTheDocument();
+    expect(screen.queryByText('Q44761')).not.toBeInTheDocument();
+    expect(screen.queryByText(/18 links/i)).not.toBeInTheDocument();
+    expect(screen.queryByText('6.8')).not.toBeInTheDocument();
+    expect(screen.queryByText('1.28')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /share/i })
+    ).not.toBeInTheDocument();
+
+    // Verify backend DB-paginated connections endpoint was called
+    expect(global.fetch).toHaveBeenCalledWith(
+      expect.stringContaining('/api/persons/p-1/connections?page=1&page_size=15'),
+      expect.any(Object)
+    );
+
+    // On "All" tab, the entity type badge is visible
+    expect(screen.getByText('Event')).toBeInTheDocument();
+
+    // Pagination controls present & navigate to ?page=2
+    expect(screen.getByText('Page 1 of 2')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /next/i }));
+    expect(mockReplace).toHaveBeenCalledWith('/person?id=p-1&page=2', {
+      scroll: false,
+    });
+
+    // Category tab resets to page 1 and sets ?tab=event
+    await user.click(screen.getByRole('tab', { name: 'Events' }));
     expect(mockReplace).toHaveBeenCalledWith('/person?id=p-1&tab=event', {
       scroll: false,
     });
   });
 
-  it('shows clear message when ?id= is missing', async () => {
+  it('hides the entity type badge on tiles when a specific category tab is active', async () => {
+    mockSearchParams = new URLSearchParams('id=p-1&tab=event');
+    render(<PersonDetailPage />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText('European Council Summit 2025')
+      ).toBeInTheDocument();
+    });
+
+    expect(screen.queryByText('Event')).not.toBeInTheDocument();
+  });
+
+  it('shows user-friendly message when ?id= is missing', async () => {
     mockSearchParams = new URLSearchParams();
     render(<PersonDetailPage />);
 
     expect(
-      screen.getByText(/missing person id in url/i)
+      screen.getByText(/this person could not be found/i)
     ).toBeInTheDocument();
+  });
+
+  it('displays separate publication creation date and post-ingestion updated date on Publications tab', async () => {
+    mockSearchParams = new URLSearchParams('id=p-1&tab=publication');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((url) => {
+        if (String(url).includes('/connections')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () =>
+              Promise.resolve({
+                items: [
+                  {
+                    id: 'c-pub-1',
+                    label: 'MENTIONS',
+                    counterpart_id: 'pub-1',
+                    counterpart_name: 'EU leaders agree on defense package',
+                    counterpart_type: 'publication',
+                    counterpart_url:
+                      'https://reuters.com/world/eu-defense-package',
+                    counterpart_publisher: 'Reuters',
+                    counterpart_published_at: '2026-12-27T10:00:00',
+                    counterpart_source_updated_at: '2026-12-28T18:00:00',
+                    freshness: 0.9,
+                    weight: 0.99,
+                    is_ongoing: false,
+                    sources: [],
+                  },
+                ],
+                total: 1,
+                page: 1,
+                page_size: 15,
+                total_pages: 1,
+              }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve(PERSON_DETAIL),
+        });
+      })
+    );
+
+    render(<PersonDetailPage />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('link', { name: /eu leaders agree on defense package/i })
+      ).toBeInTheDocument();
+    });
+
+    expect(screen.getByText('Reuters')).toBeInTheDocument();
+    expect(screen.getByText(/published dec 27, 2026/i)).toBeInTheDocument();
+    expect(screen.getByText(/updated dec 28, 2026/i)).toBeInTheDocument();
+    // Entity type badge remains hidden when filtered to Publications tab
+    expect(screen.queryByText('Publication')).not.toBeInTheDocument();
   });
 });

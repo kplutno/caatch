@@ -13,8 +13,15 @@ from caatch_ingestion.geo import BUILTIN_SCOPES, COUNTRIES
 from caatch_ingestion.loader import load_parquet_to_database
 from caatch_ingestion.pipeline import run_ingest, run_refresh, run_transform
 from caatch_ingestion.retry import RetryPolicy
-from caatch_ingestion.runner import run_backfill, run_stream_cycle, run_watch_daemon
+from caatch_ingestion.runner import (
+    run_backfill,
+    run_stream_cycle,
+    run_watch_daemon,
+    trigger_backend_pipeline,
+    trigger_weight_refresh,
+)
 from caatch_ingestion.schemas import ENTITY_TYPES
+from caatch_ingestion.sources.wiki_current_events import WikiCurrentEventsClient
 from caatch_ingestion.storage import ParquetStore
 
 DEFAULT_CONFIG_PATH = (
@@ -261,7 +268,36 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-slices",
         type=int,
         default=48,
-        help="Max 15-min slices processed per backfill run (default: 48 = 12 hours).",
+        help="Max GDELT slices processed per backfill run (default: 48).",
+    )
+    p_backfill.add_argument(
+        "--step-hours",
+        type=float,
+        default=0.25,
+        help="Hours between sampled GDELT slices (0.25=15min, 12=twice daily, 24=daily).",
+    )
+    p_backfill.add_argument(
+        "--concurrency",
+        type=int,
+        default=1,
+        help="Concurrent slice downloads during explicit range backfill (default: 1).",
+    )
+    p_backfill.add_argument(
+        "--no-wikipedia",
+        action="store_true",
+        help="Skip inline Wikipedia bio lookups during large historical GDELT backfills.",
+    )
+    p_backfill.add_argument(
+        "--gdelt-max-events",
+        type=int,
+        default=None,
+        help="Override max GDELT events kept per slice.",
+    )
+    p_backfill.add_argument(
+        "--gdelt-min-mentions",
+        type=int,
+        default=None,
+        help="Override min GDELT news mentions per event.",
     )
     p_backfill.add_argument("--sink", action="append", dest="sinks", default=None)
     p_backfill.add_argument("--auto-load", action="store_true")
@@ -280,6 +316,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_backfill.add_argument("--max-retries", type=int, default=5)
     p_backfill.add_argument("--backoff-base", type=float, default=1.0)
     p_backfill.add_argument("--backoff-max", type=float, default=60.0)
+
+    # wiki-events (Wikipedia Current Events Portal multi-month/1-year curated backfill)
+    p_wiki_ev = subparsers.add_parser(
+        "wiki-events",
+        help="Ingest curated daily geopolitical/world events from Wikipedia Current Events Portal.",
+    )
+    p_wiki_ev.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    p_wiki_ev.add_argument(
+        "--days",
+        type=int,
+        default=365,
+        help="Number of past days to ingest (default: 365 = full year).",
+    )
+    p_wiki_ev.add_argument("--scope", action="append", dest="scopes", default=None)
 
     # scopes
     subparsers.add_parser(
@@ -331,6 +381,102 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip Wikipedia REST summary enrichment during refresh.",
     )
+
+    # refresh-weights (batched link weight calculation pipeline trigger with backoff)
+    p_weights = subparsers.add_parser(
+        "refresh-weights",
+        help="Trigger the batched link weight calculation pipeline with exponential backoff retries.",
+    )
+    p_weights.add_argument(
+        "--url",
+        type=str,
+        default=os.getenv(
+            "WEIGHT_REFRESH_URL", "http://localhost:8000/api/system/refresh-weights"
+        ),
+        help="Backend link weight pipeline endpoint URL.",
+    )
+    p_weights.add_argument(
+        "--stale-after-hours",
+        type=float,
+        default=None,
+        help="Only refresh links older than N hours (omit for full refresh).",
+    )
+    p_weights.add_argument("--batch-size", type=int, default=5000)
+    p_weights.add_argument("--max-retries", type=int, default=5)
+    p_weights.add_argument("--backoff-base", type=float, default=2.0)
+    p_weights.add_argument("--backoff-max", type=float, default=60.0)
+
+    # deduplicate (smart context-aware entity deduplication pipeline trigger)
+    p_dedup = subparsers.add_parser(
+        "deduplicate",
+        help="Trigger the smart context-aware entity deduplication pipeline with backoff retries.",
+    )
+    p_dedup.add_argument(
+        "--url",
+        type=str,
+        default=os.getenv("DEDUP_URL", "http://localhost:8000/api/system/deduplicate"),
+    )
+    p_dedup.add_argument("--entity-type", type=str, default=None)
+    p_dedup.add_argument("--min-similarity", type=float, default=0.84)
+    p_dedup.add_argument("--dry-run", action="store_true")
+    p_dedup.add_argument("--max-merges", type=int, default=500)
+    p_dedup.add_argument("--max-retries", type=int, default=5)
+    p_dedup.add_argument("--backoff-base", type=float, default=2.0)
+    p_dedup.add_argument("--backoff-max", type=float, default=60.0)
+
+    # compute-similarities (hybrid 128-dim people vector & Top-K similarity pipeline)
+    p_sim = subparsers.add_parser(
+        "compute-similarities",
+        help="Trigger the hybrid people vector & Top-K similarity pipeline with backoff retries.",
+    )
+    p_sim.add_argument(
+        "--url",
+        type=str,
+        default=os.getenv(
+            "SIMILARITY_URL", "http://localhost:8000/api/system/compute-similarities"
+        ),
+    )
+    p_sim.add_argument("--top-k", type=int, default=15)
+    p_sim.add_argument("--min-score", type=float, default=0.10)
+    p_sim.add_argument("--max-retries", type=int, default=5)
+    p_sim.add_argument("--backoff-base", type=float, default=2.0)
+    p_sim.add_argument("--backoff-max", type=float, default=60.0)
+
+    # enrich-descriptions (Wikipedia bio enrichment pipeline for missing/placeholder bios)
+    p_enrich = subparsers.add_parser(
+        "enrich-descriptions",
+        help="Trigger the Wikipedia bio enrichment pipeline to replace missing/placeholder descriptions.",
+    )
+    p_enrich.add_argument(
+        "--url",
+        type=str,
+        default=os.getenv(
+            "ENRICH_URL", "http://localhost:8000/api/system/enrich-descriptions"
+        ),
+    )
+    p_enrich.add_argument("--entity-type", type=str, default=None)
+    p_enrich.add_argument("--limit", type=int, default=400)
+    p_enrich.add_argument("--keep-placeholders", action="store_true")
+    p_enrich.add_argument("--max-retries", type=int, default=5)
+    p_enrich.add_argument("--backoff-base", type=float, default=2.0)
+    p_enrich.add_argument("--backoff-max", type=float, default=60.0)
+
+    # promote-publications (promote news sources into Publication entities + MENTIONS links)
+    p_pub = subparsers.add_parser(
+        "promote-publications",
+        help="Trigger promotion of existing news source references into Publication entities + MENTIONS.",
+    )
+    p_pub.add_argument(
+        "--url",
+        type=str,
+        default=os.getenv(
+            "PROMOTE_PUBS_URL", "http://localhost:8000/api/system/promote-publications"
+        ),
+    )
+    p_pub.add_argument("--limit", type=int, default=5000)
+    p_pub.add_argument("--max-retries", type=int, default=5)
+    p_pub.add_argument("--backoff-base", type=float, default=2.0)
+    p_pub.add_argument("--backoff-max", type=float, default=60.0)
 
     # compact
     p_compact = subparsers.add_parser(
@@ -589,12 +735,48 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Watch daemon stopped cleanly after {cycles} cycle(s).")
         return 0
 
+    if args.command == "wiki-events":
+        from caatch_ingestion.pipeline import _known_entities_by_name
+
+        cfg = SeedConfig.from_yaml(args.config)
+        if args.scopes is not None:
+            cfg.filter.scopes = args.scopes
+        resolved = cfg.filter.resolve()
+        known_by_name = _known_entities_by_name(store)
+
+        async def _run_wiki_ev():
+            async with WikiCurrentEventsClient(cfg.fetch) as client:
+                return await client.fetch_range(
+                    days=args.days,
+                    known_by_name=known_by_name,
+                    allowed_countries=(
+                        None if resolved.is_worldwide else resolved.country_iso2
+                    ),
+                )
+
+        we_res = asyncio.run(_run_wiki_ev())
+        if we_res.dataset.entities.height > 0:
+            store.append_batch(we_res.dataset, run_id=f"wiki_events_{args.days}d")
+        print(f"Active filter      : {resolved.summary()}")
+        print(f"Portal days scanned: {we_res.days_fetched}")
+        print(f"Curated events     : {we_res.events_extracted}")
+        print(f"Cited publications : {we_res.publications_extracted}")
+        print(f"Connections        : {we_res.dataset.connections.height}")
+        print(f"Provenance links   : {we_res.dataset.sources.height}")
+        return 0
+
     if args.command == "backfill":
         cfg = SeedConfig.from_yaml(args.config)
         if args.scopes is not None:
             cfg.filter.scopes = args.scopes
         if args.countries is not None:
             cfg.filter.countries = args.countries
+        if args.no_wikipedia:
+            cfg.fetch.enrich_wikipedia = False
+        if args.gdelt_max_events is not None:
+            cfg.gdelt.max_events = args.gdelt_max_events
+        if args.gdelt_min_mentions is not None:
+            cfg.gdelt.min_mentions = args.gdelt_min_mentions
         sinks = list(args.sinks or ["parquet"])
         if args.auto_load and args.database_url and args.database_url not in sinks:
             sinks.append(args.database_url)
@@ -611,6 +793,8 @@ def main(argv: list[str] | None = None) -> int:
                 from_ts=args.from_ts,
                 to_ts=args.to_ts,
                 max_slices=args.max_slices,
+                step_minutes=max(15, round(args.step_hours * 60)),
+                concurrency=max(1, args.concurrency),
                 retry_policy=policy,
                 recompute_url=args.recompute_url,
             )
@@ -660,6 +844,117 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Total entities       : {refresh_result.dataset.entity_counts()}")
         print(f"Total connections    : {refresh_result.dataset.connections.height}")
         print(f"Total sources        : {refresh_result.dataset.sources.height}")
+        return 0
+
+    if args.command == "refresh-weights":
+        policy = RetryPolicy(
+            max_attempts=args.max_retries,
+            base_delay_seconds=args.backoff_base,
+            max_delay_seconds=args.backoff_max,
+        )
+        stats_dict = asyncio.run(
+            trigger_weight_refresh(
+                args.url,
+                retry_policy=policy,
+                stale_after_hours=args.stale_after_hours,
+                batch_size=args.batch_size,
+            )
+        )
+        print(f"Weight pipeline mode : {stats_dict.get('mode')}")
+        print(f"Links processed      : {stats_dict.get('links_processed')}")
+        print(f"Links updated        : {stats_dict.get('links_updated')}")
+        print(f"Entities updated     : {stats_dict.get('entities_updated')}")
+        print(f"Batches              : {stats_dict.get('batches')}")
+        print(f"Duration (ms)        : {stats_dict.get('duration_ms')}")
+        return 0
+
+    if args.command == "deduplicate":
+        policy = RetryPolicy(
+            max_attempts=args.max_retries,
+            base_delay_seconds=args.backoff_base,
+            max_delay_seconds=args.backoff_max,
+        )
+        params: dict[str, str] = {
+            "min_similarity": str(args.min_similarity),
+            "dry_run": "true" if args.dry_run else "false",
+            "max_merges": str(args.max_merges),
+        }
+        if args.entity_type:
+            params["entity_type"] = args.entity_type
+        dstats = asyncio.run(
+            trigger_backend_pipeline(args.url, params=params, retry_policy=policy)
+        )
+        print(f"Dedup dry_run        : {dstats.get('dry_run')}")
+        print(f"Candidates evaluated : {dstats.get('candidates_evaluated')}")
+        print(f"Clusters found       : {dstats.get('clusters_found')}")
+        print(f"Entities merged      : {dstats.get('entities_merged')}")
+        print(f"Connections relinked : {dstats.get('connections_relinked')}")
+        print(f"Sources relinked     : {dstats.get('sources_relinked')}")
+        print(f"Duration (ms)        : {dstats.get('duration_ms')}")
+        return 0
+
+    if args.command == "compute-similarities":
+        policy = RetryPolicy(
+            max_attempts=args.max_retries,
+            base_delay_seconds=args.backoff_base,
+            max_delay_seconds=args.backoff_max,
+        )
+        sstats = asyncio.run(
+            trigger_backend_pipeline(
+                args.url,
+                params={"top_k": str(args.top_k), "min_score": str(args.min_score)},
+                retry_policy=policy,
+            )
+        )
+        print(f"People processed     : {sstats.get('people_processed')}")
+        print(f"Vectors stored       : {sstats.get('vectors_stored')}")
+        print(f"Similarity pairs     : {sstats.get('similarity_pairs_stored')}")
+        print(
+            f"Vector version/dim   : {sstats.get('vector_version')} ({sstats.get('vector_dim')}d)"
+        )
+        print(f"Duration (ms)        : {sstats.get('duration_ms')}")
+        return 0
+
+    if args.command == "enrich-descriptions":
+        policy = RetryPolicy(
+            max_attempts=args.max_retries,
+            base_delay_seconds=args.backoff_base,
+            max_delay_seconds=args.backoff_max,
+        )
+        eparams: dict[str, str] = {
+            "limit": str(args.limit),
+            "clear_placeholders": "false" if args.keep_placeholders else "true",
+        }
+        if args.entity_type:
+            eparams["entity_type"] = args.entity_type
+        estats = asyncio.run(
+            trigger_backend_pipeline(args.url, params=eparams, retry_policy=policy)
+        )
+        print(f"Candidates scanned   : {estats.get('candidates_scanned')}")
+        print(f"Enriched with bios   : {estats.get('enriched_count')}")
+        print(f"Placeholders cleared : {estats.get('placeholders_cleared')}")
+        print(f"Wikipedia sources    : {estats.get('sources_added')}")
+        print(f"Duration (ms)        : {estats.get('duration_ms')}")
+        return 0
+
+    if args.command == "promote-publications":
+        policy = RetryPolicy(
+            max_attempts=args.max_retries,
+            base_delay_seconds=args.backoff_base,
+            max_delay_seconds=args.backoff_max,
+        )
+        pstats = asyncio.run(
+            trigger_backend_pipeline(
+                args.url,
+                params={"limit": str(args.limit)},
+                retry_policy=policy,
+            )
+        )
+        print(f"Sources scanned      : {pstats.get('sources_scanned')}")
+        print(f"Publications created : {pstats.get('publications_created')}")
+        print(f"Publications reused  : {pstats.get('publications_reused')}")
+        print(f"MENTIONS created     : {pstats.get('mentions_created')}")
+        print(f"Duration (ms)        : {pstats.get('duration_ms')}")
         return 0
 
     if args.command == "compact":

@@ -25,8 +25,10 @@ EVENT_NEIGHBOR_PROPS: tuple[str, ...] = (
 )
 
 PERSON_NEIGHBOR_PROPS: tuple[str, ...] = (
+    "P1344",  # participant in (events!)
     "P463",  # member of
     "P102",  # member of political party
+    "P108",  # employer / institution
     "P27",  # country of citizenship
     "P19",  # place of birth
     "P551",  # residence
@@ -300,6 +302,120 @@ class WikidataClient:
             )
             await _run_query(org_query)
 
+        return qids
+
+    async def discover_leaders_sparql(
+        self,
+        *,
+        resolved_filter: ResolvedFilter | None = None,
+        limit: int = 500,
+    ) -> list[str]:
+        """Discover current & recent heads of state/gov, MEPs, EU Commissioners, and national leaders."""
+        country_qids = (
+            sorted(resolved_filter.country_qids)
+            if resolved_filter
+            and not resolved_filter.is_worldwide
+            and resolved_filter.country_qids
+            else []
+        )
+        org_qids = set(resolved_filter.organization_qids) if resolved_filter else set()
+        iso2_set = set(resolved_filter.country_iso2) if resolved_filter else set()
+        include_eu = bool(
+            (resolved_filter and resolved_filter.is_worldwide)
+            or "Q458" in org_qids
+            or "Q8889" in org_qids
+            or "Q8880" in org_qids
+            or bool(iso2_set & {"PL", "DE", "FR", "IT", "ES", "BE", "NL"})
+        )
+        include_pl = bool(
+            (resolved_filter and resolved_filter.is_worldwide) or "PL" in iso2_set
+        )
+
+        queries: list[str] = []
+
+        # 1. Current heads of state (P35) & heads of government (P6) of scoped countries
+        if country_qids:
+            c_vals = " ".join(f"wd:{q}" for q in country_qids)
+            queries.append(
+                f"""
+SELECT DISTINCT ?person WHERE {{
+  VALUES ?country {{ {c_vals} }}
+  ?country wdt:P35|wdt:P6 ?person .
+  ?person wdt:P31 wd:Q5 .
+}}
+LIMIT {min(limit, 200)}
+""".strip()
+            )
+
+        # 2. Current European Union leaders: 10th-term MEPs, EU Commissioners, EU Council/Parliament leaders
+        if include_eu:
+            queries.append(
+                f"""
+SELECT DISTINCT ?person WHERE {{
+  ?person wdt:P31 wd:Q5 .
+  {{
+    ?person p:P39 ?stmt .
+    ?stmt ps:P39 wd:Q27169 .
+    ?stmt pq:P2937 wd:Q126956761 .
+  }} UNION {{
+    ?person wdt:P39 wd:Q651203 .
+    ?person p:P39 ?stmt2 .
+    ?stmt2 ps:P39 wd:Q651203 .
+    FILTER NOT EXISTS {{ ?stmt2 pq:P582 ?end . FILTER(YEAR(?end) < 2019) }}
+  }} UNION {{
+    VALUES ?euPos {{ wd:Q740126 wd:Q8882 wd:Q14212 wd:Q3409159 }}
+    ?person p:P39 ?stmt3 .
+    ?stmt3 ps:P39 ?euPos .
+    FILTER NOT EXISTS {{ ?stmt3 pq:P582 ?end3 . FILTER(YEAR(?end3) < 2019) }}
+  }}
+}}
+LIMIT {min(limit, 300)}
+""".strip()
+            )
+
+        # 3. Polish cabinet ministers, Prime Ministers, Presidents & Marshals (2015+)
+        if include_pl:
+            queries.append(
+                f"""
+SELECT DISTINCT ?person WHERE {{
+  ?person wdt:P31 wd:Q5 .
+  ?person wdt:P27 wd:Q36 .
+  ?person p:P39 ?stmt .
+  ?stmt ps:P39 ?pos .
+  VALUES ?pos {{
+    wd:Q1054799 wd:Q213293 wd:Q18231344 wd:Q610212
+    wd:Q1786371 wd:Q20105579 wd:Q20066847
+  }}
+  OPTIONAL {{ ?stmt pq:P582 ?end . }}
+  FILTER(!BOUND(?end) || YEAR(?end) >= 2015)
+}}
+LIMIT {min(limit, 200)}
+""".strip()
+            )
+
+        qids: list[str] = []
+        seen: set[str] = set()
+        for idx, query in enumerate(queries):
+            if len(qids) >= limit:
+                break
+            if idx > 0 and self._cfg.request_delay_seconds > 0:
+                await asyncio.sleep(self._cfg.request_delay_seconds)
+            try:
+                payload = await self._get_json(
+                    self._sparql_url,
+                    params={"query": query, "format": "json"},
+                    extra_headers={"Accept": "application/sparql-results+json"},
+                )
+            except (httpx.HTTPError, httpx.TimeoutException):
+                continue
+            for row in payload.get("results", {}).get("bindings", []):
+                uri = row.get("person", {}).get("value", "")
+                qid = uri.rsplit("/", 1)[-1]
+                if qid.startswith("Q") and qid not in seen:
+                    seen.add(qid)
+                    qids.append(qid)
+                    if len(qids) >= limit:
+                        break
         return qids
 
     async def fetch_entities(

@@ -7,6 +7,8 @@ export interface SourceLink {
   url: string;
   title?: string | null;
   revision_id?: string | null;
+  published_at?: string | null;
+  source_updated_at?: string | null;
   fetched_at: string;
 }
 
@@ -18,11 +20,15 @@ export interface WeightedConnection {
   counterpart_name: string;
   counterpart_type: 'person' | 'event' | 'place' | 'organization' | string;
   counterpart_description?: string | null;
+  counterpart_url?: string | null;
+  counterpart_publisher?: string | null;
   counterpart_country_code?: string | null;
   counterpart_country_name?: string | null;
   counterpart_city?: string | null;
   counterpart_occurred_at?: string | null;
   counterpart_ended_at?: string | null;
+  counterpart_published_at?: string | null;
+  counterpart_source_updated_at?: string | null;
   start_time?: string | null;
   end_time?: string | null;
   effective_at?: string | null;
@@ -46,6 +52,8 @@ export interface FeedPerson {
   place_kind?: string | null;
   occurred_at?: string | null;
   ended_at?: string | null;
+  published_at?: string | null;
+  source_updated_at?: string | null;
   external_id?: string | null;
   origin?: string;
   connection_count: number;
@@ -57,6 +65,15 @@ export interface FeedPerson {
 
 export interface PaginatedPeopleResponse {
   items: FeedPerson[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  next_cursor?: string | null;
+}
+
+export interface PaginatedConnectionsResponse {
+  items: WeightedConnection[];
   total: number;
   page: number;
   page_size: number;

@@ -2,11 +2,19 @@
 
 import polars as pl
 
-ENTITY_TYPES: tuple[str, ...] = ("person", "event", "place", "organization")
+ENTITY_TYPES: tuple[str, ...] = (
+    "person",
+    "event",
+    "place",
+    "organization",
+    "publication",
+)
 
 ENTITY_TYPE_ENUM = pl.Enum(list(ENTITY_TYPES))
-CONNECTION_LABEL_ENUM = pl.Enum(["MEMBER_OF", "LOCATED_IN", "ATTENDED"])
-TARGET_TYPE_ENUM = pl.Enum(["person", "event", "place", "organization", "connection"])
+CONNECTION_LABEL_ENUM = pl.Enum(["MEMBER_OF", "LOCATED_IN", "ATTENDED", "MENTIONS"])
+TARGET_TYPE_ENUM = pl.Enum(
+    ["person", "event", "place", "organization", "publication", "connection"]
+)
 CATALOG_STATUS_ENUM = pl.Enum(["active", "missing", "redirected"])
 
 # Mirrors backend/app/models/connection.py ALLOWED_CONNECTIONS
@@ -25,6 +33,10 @@ ALLOWED_CONNECTIONS: dict[str, dict[str, set[str]]] = {
     "place": {
         "LOCATED_IN": {"place"},
     },
+    "publication": {
+        "MENTIONS": {"event", "person", "organization", "place"},
+        "LOCATED_IN": {"place"},
+    },
 }
 
 # Mirrors backend/app/api/connection.py temporal_labels
@@ -36,6 +48,8 @@ ENTITY_SCHEMA: dict[str, pl.DataType] = {
     "external_id": pl.Utf8(),
     "name": pl.Utf8(),
     "description": pl.Utf8(),
+    "url": pl.Utf8(),
+    "publisher": pl.Utf8(),
     "country_code": pl.Utf8(),
     "country_name": pl.Utf8(),
     "region": pl.Utf8(),
@@ -45,6 +59,8 @@ ENTITY_SCHEMA: dict[str, pl.DataType] = {
     "place_kind": pl.Utf8(),
     "occurred_at": pl.Datetime("us"),
     "ended_at": pl.Datetime("us"),
+    "published_at": pl.Datetime("us"),
+    "source_updated_at": pl.Datetime("us"),
     "ingested_at": pl.Datetime("us"),
     "updated_at": pl.Datetime("us", time_zone="UTC"),
     "ingest_date": pl.Date(),
@@ -71,6 +87,8 @@ SOURCE_SCHEMA: dict[str, pl.DataType] = {
     "url": pl.Utf8(),
     "title": pl.Utf8(),
     "revision_id": pl.Utf8(),
+    "published_at": pl.Datetime("us"),
+    "source_updated_at": pl.Datetime("us"),
     "fetched_at": pl.Datetime("us", time_zone="UTC"),
     "ingest_date": pl.Date(),
 }

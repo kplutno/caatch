@@ -11,11 +11,14 @@ class EntityType(str, Enum):
     event = "event"
     place = "place"
     organization = "organization"
+    publication = "publication"
 
 
 class EntityBase(SQLModel):
     name: str = Field(index=True)
     description: str | None = None
+    url: str | None = Field(default=None, nullable=True)
+    publisher: str | None = Field(default=None, nullable=True)
     country_code: str | None = Field(default=None, nullable=True, max_length=8)
     country_name: str | None = Field(default=None, nullable=True)
     region: str | None = Field(default=None, nullable=True)
@@ -25,6 +28,8 @@ class EntityBase(SQLModel):
     place_kind: str | None = Field(default=None, nullable=True)
     occurred_at: NaiveDatetime | None = Field(default=None, nullable=True)
     ended_at: NaiveDatetime | None = Field(default=None, nullable=True)
+    published_at: NaiveDatetime | None = Field(default=None, nullable=True)
+    source_updated_at: NaiveDatetime | None = Field(default=None, nullable=True)
     external_id: str | None = Field(default=None, nullable=True)
 
 
@@ -62,6 +67,8 @@ class Entity(EntityBase, table=True):
             "id",
         ),
         Index("ix_entity_external_id", "external_id"),
+        Index("ix_entity_url", "url"),
+        Index("ix_entity_published_at", "published_at"),
     )
 
     id: uuid.UUID = Field(

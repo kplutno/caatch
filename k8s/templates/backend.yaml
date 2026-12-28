@@ -57,6 +57,14 @@ spec:
           value: {{ .Values.environment | quote }}
         - name: IMAGE_TAG
           value: {{ .Values.backend.image.tag | quote }}
+        - name: LOG_FORMAT
+          value: {{ .Values.observability.logging.format | default "json" | quote }}
+        - name: LOG_LEVEL
+          value: {{ .Values.observability.logging.level | default "INFO" | quote }}
+        {{- if and .Values.observability.enabled .Values.observability.elk.enabled }}
+        - name: LOGSTASH_HTTP_URL
+          value: {{ printf "http://%s-logstash:8080" (include "caatch.fullname" .) | quote }}
+        {{- end }}
         - name: DATABASE_URL
           value: "cockroachdb+asyncpg://{{ .Values.cockroach.user }}{{ if .Values.cockroach.password }}:{{ .Values.cockroach.password }}{{ end }}@{{ default (printf "%s-cockroach" (include "caatch.fullname" .)) .Values.cockroach.host }}:{{ .Values.cockroach.port }}/{{ .Values.cockroach.database }}"
         readinessProbe:

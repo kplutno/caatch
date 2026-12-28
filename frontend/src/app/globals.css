@@ -10,6 +10,10 @@
   --color-muted: #6b6965;
 }
 
+html {
+  scrollbar-gutter: stable;
+}
+
 body {
   background-color: var(--color-canvas);
   color: var(--color-ink);
@@ -17,6 +21,7 @@ body {
     Oxygen, Ubuntu, Cantarell, 'Helvetica Neue', sans-serif;
   font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
   overflow-x: hidden;
+  margin: 0;
 }
 
 ::-webkit-scrollbar {

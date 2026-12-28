@@ -1,0 +1,93 @@
+{{- if and .Values.observability.enabled .Values.observability.elk.enabled }}
+{{- $fullName := include "caatch.fullname" . -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullName }}-elasticsearch
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: elasticsearch
+    component: observability
+spec:
+  serviceName: {{ $fullName }}-elasticsearch
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "caatch.selectorLabels" . | nindent 6 }}
+      app: elasticsearch
+  template:
+    metadata:
+      labels:
+        {{- include "caatch.selectorLabels" . | nindent 8 }}
+        app: elasticsearch
+        component: observability
+    spec:
+      containers:
+      - name: elasticsearch
+        image: {{ .Values.observability.elk.elasticsearch.image | quote }}
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: http
+          containerPort: 9200
+        - name: transport
+          containerPort: 9300
+        env:
+        - name: discovery.type
+          value: "single-node"
+        - name: xpack.security.enabled
+          value: "false"
+        - name: xpack.ml.enabled
+          value: "false"
+        - name: cluster.routing.allocation.disk.threshold_enabled
+          value: "false"
+        - name: ES_JAVA_OPTS
+          value: {{ .Values.observability.elk.elasticsearch.javaOpts | quote }}
+        resources:
+          {{- toYaml .Values.observability.elk.elasticsearch.resources | nindent 10 }}
+        readinessProbe:
+          httpGet:
+            path: /_cluster/health?local=true
+            port: 9200
+          initialDelaySeconds: 20
+          periodSeconds: 10
+          timeoutSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /_cluster/health?local=true
+            port: 9200
+          initialDelaySeconds: 45
+          periodSeconds: 20
+          timeoutSeconds: 5
+        volumeMounts:
+        - name: es-data
+          mountPath: /usr/share/elasticsearch/data
+  volumeClaimTemplates:
+  - metadata:
+      name: es-data
+    spec:
+      accessModes: [ "ReadWriteOnce" ]
+      resources:
+        requests:
+          storage: {{ .Values.observability.elk.elasticsearch.storageSize | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullName }}-elasticsearch
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: elasticsearch
+    component: observability
+spec:
+  type: ClusterIP
+  ports:
+  - name: http
+    port: 9200
+    targetPort: 9200
+  - name: transport
+    port: 9300
+    targetPort: 9300
+  selector:
+    {{- include "caatch.selectorLabels" . | nindent 4 }}
+    app: elasticsearch
+{{- end }}

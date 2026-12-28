@@ -5,10 +5,10 @@ import json
 import math
 import uuid
 from datetime import datetime
-from typing import Literal, TypeVar
+from typing import Any, Literal, TypeVar
 
 from fastapi import HTTPException
-from sqlalchemy import and_, delete, func, or_, tuple_
+from sqlalchemy import and_, delete, func, or_, tuple_, union_all
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -53,6 +53,8 @@ async def create_typed_entity(
         type=entity_type,
         name=data.name,
         description=data.description,
+        url=data.url,
+        publisher=data.publisher,
         country_code=data.country_code.upper() if data.country_code else None,
         country_name=data.country_name,
         region=data.region,
@@ -62,6 +64,8 @@ async def create_typed_entity(
         place_kind=data.place_kind,
         occurred_at=data.occurred_at,
         ended_at=data.ended_at,
+        published_at=data.published_at,
+        source_updated_at=data.source_updated_at,
         external_id=data.external_id,
         origin="manual",
     )
@@ -86,7 +90,9 @@ async def list_typed_entities(
     sort: SortOrder = "name",
     include_sources: bool = False,
     include_connections: bool = False,
-    max_connections_per_entity: int = 6,
+    connection_entity_type: EntityType | None = None,
+    dynamic_connections: bool = False,
+    max_connections_per_entity: int = 10,
     page: int = 1,
     page_size: int = 20,
     cursor: str | None = None,
@@ -132,7 +138,9 @@ async def list_typed_entities(
     else:
         if sort == "freshness":
             stmt = stmt.order_by(
-                col(Entity.occurred_at).desc().nulls_last(),
+                func.coalesce(col(Entity.published_at), col(Entity.occurred_at))
+                .desc()
+                .nulls_last(),
                 col(Entity.ingested_at).desc().nulls_last(),
                 col(Entity.id).asc(),
             )
@@ -217,6 +225,11 @@ async def list_typed_entities(
                 bd = breakdown_by_id.setdefault(anchor_id, {})
                 cp_type_key = str(getattr(cp_ent.type, "value", cp_ent.type))
                 bd[cp_type_key] = bd.get(cp_type_key, 0) + 1
+                if (
+                    connection_entity_type is not None
+                    and cp_type_key != connection_entity_type.value
+                ):
+                    continue
                 scored_by_anchor[anchor_id].append(
                     WeightedConnectionRead(
                         id=c.id,
@@ -226,11 +239,15 @@ async def list_typed_entities(
                         counterpart_name=cp_ent.name,
                         counterpart_type=EntityType(cp_type_key),
                         counterpart_description=cp_ent.description,
+                        counterpart_url=cp_ent.url,
+                        counterpart_publisher=cp_ent.publisher,
                         counterpart_country_code=cp_ent.country_code,
                         counterpart_country_name=cp_ent.country_name,
                         counterpart_city=cp_ent.city,
                         counterpart_occurred_at=cp_ent.occurred_at,
                         counterpart_ended_at=cp_ent.ended_at,
+                        counterpart_published_at=cp_ent.published_at,
+                        counterpart_source_updated_at=cp_ent.source_updated_at,
                         start_time=c.start_time,
                         end_time=c.end_time,
                         effective_at=score.effective_at,
@@ -241,11 +258,30 @@ async def list_typed_entities(
                 )
 
         for eid, items_list in scored_by_anchor.items():
-            items_list.sort(
-                key=lambda x: (x.weight, x.freshness, x.counterpart_name),
-                reverse=True,
-            )
-            top_conns_by_id[eid] = items_list[:max_connections_per_entity]
+            if dynamic_connections:
+                items_list.sort(
+                    key=lambda x: (
+                        x.freshness,
+                        x.weight,
+                        x.effective_at or datetime.min,
+                        x.counterpart_name,
+                    ),
+                    reverse=True,
+                )
+                # Dynamic cap: people with many recent/fresh events get up to max_connections (10);
+                # rarely-mentioned or purely historical figures get a tight 1–2 event preview.
+                fresh_items = [x for x in items_list if x.freshness >= 0.15]
+                if fresh_items:
+                    top_conns_by_id[eid] = fresh_items[:max_connections_per_entity]
+                else:
+                    fallback_cap = min(2, max_connections_per_entity, len(items_list))
+                    top_conns_by_id[eid] = items_list[:fallback_cap]
+            else:
+                items_list.sort(
+                    key=lambda x: (x.weight, x.freshness, x.counterpart_name),
+                    reverse=True,
+                )
+                top_conns_by_id[eid] = items_list[:max_connections_per_entity]
 
     items: list[TRead] = []
     for obj in sliced:
@@ -383,6 +419,8 @@ async def get_typed_entity_detail(
                     counterpart_name=cp_ent.name,
                     counterpart_type=EntityType(cp_type_key),
                     counterpart_description=cp_ent.description,
+                    counterpart_url=cp_ent.url,
+                    counterpart_publisher=cp_ent.publisher,
                     counterpart_country_code=cp_ent.country_code,
                     counterpart_country_name=cp_ent.country_name,
                     counterpart_city=cp_ent.city,
@@ -409,6 +447,149 @@ async def get_typed_entity_detail(
     return item
 
 
+async def list_entity_connections_paginated(
+    session: AsyncSession,
+    entity_type: EntityType,
+    entity_id: uuid.UUID,
+    label: str,
+    *,
+    counterpart_type: EntityType | None = None,
+    include_sources: bool = False,
+    page: int = 1,
+    page_size: int = 20,
+) -> PaginatedResponse[WeightedConnectionRead]:
+    """Database-paginated (SQL LIMIT/OFFSET + COUNT) listing of an entity's connections.
+
+    Uses two index-backed branches (outgoing `source_id` + incoming `target_id`) joined
+    to counterpart `Entity` rows so filtering, ordering, counting, and paging execute
+    entirely in SQL rather than loading all connections into memory.
+    """
+    db_obj = await get_typed_entity(session, entity_type, entity_id, label)
+
+    outgoing: Any = select(
+        col(Connection.id).label("conn_id"),
+        col(Connection.target_id).label("cp_id"),
+    ).where(col(Connection.source_id) == entity_id)
+
+    incoming: Any = select(
+        col(Connection.id).label("conn_id"),
+        col(Connection.source_id).label("cp_id"),
+    ).where(col(Connection.target_id) == entity_id)
+
+    edge_subq = union_all(outgoing, incoming).subquery()
+
+    base_filters = []
+    if counterpart_type is not None:
+        base_filters.append(col(Entity.type) == counterpart_type)
+
+    count_stmt = (
+        select(func.count())
+        .select_from(edge_subq)
+        .join(Entity, col(Entity.id) == edge_subq.c.cp_id)
+    )
+    if base_filters:
+        count_stmt = count_stmt.where(and_(*base_filters))
+    total = (await session.exec(count_stmt)).one()
+    total_pages = max(1, math.ceil(total / page_size))
+
+    recency_expr = func.coalesce(
+        col(Connection.end_time),
+        col(Connection.start_time),
+        col(Entity.ended_at),
+        col(Entity.published_at),
+        col(Entity.occurred_at),
+    )
+
+    page_stmt = (
+        select(Connection, Entity)
+        .select_from(edge_subq)
+        .join(Connection, col(Connection.id) == edge_subq.c.conn_id)
+        .join(Entity, col(Entity.id) == edge_subq.c.cp_id)
+    )
+    if base_filters:
+        page_stmt = page_stmt.where(and_(*base_filters))
+
+    page_stmt = (
+        page_stmt.order_by(
+            col(Connection.weight).desc(),
+            col(Connection.freshness).desc(),
+            recency_expr.desc().nulls_last(),
+            col(Entity.name).asc(),
+            col(Connection.id).asc(),
+        )
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
+    page_rows = list((await session.exec(page_stmt)).all())
+
+    sources_by_target: dict[uuid.UUID, list[SourceReferenceRead]] = {}
+    if include_sources and page_rows:
+        target_ids = list({c.id for c, _ in page_rows} | {cp.id for _, cp in page_rows})
+        rel_srcs = (
+            await session.exec(
+                select(SourceReference)
+                .where(col(SourceReference.target_id).in_(target_ids))
+                .order_by(col(SourceReference.source_name), col(SourceReference.url))
+            )
+        ).all()
+        for src in rel_srcs:
+            sources_by_target.setdefault(src.target_id, []).append(
+                SourceReferenceRead.model_validate(src)
+            )
+
+    items: list[WeightedConnectionRead] = []
+    for c, cp_ent in page_rows:
+        score = evaluate_connection_freshness(db_obj, c, cp_ent)
+        cp_type_key = str(getattr(cp_ent.type, "value", cp_ent.type))
+
+        merged_sources: list[SourceReferenceRead] = []
+        if include_sources:
+            seen_urls: set[str] = set()
+            for src_read in (
+                *sources_by_target.get(c.id, []),
+                *sources_by_target.get(cp_ent.id, []),
+            ):
+                if src_read.url not in seen_urls:
+                    seen_urls.add(src_read.url)
+                    merged_sources.append(src_read)
+
+        items.append(
+            WeightedConnectionRead(
+                id=c.id,
+                label=str(getattr(c.label, "value", c.label)),
+                description=c.description,
+                counterpart_id=cp_ent.id,
+                counterpart_name=cp_ent.name,
+                counterpart_type=EntityType(cp_type_key),
+                counterpart_description=cp_ent.description,
+                counterpart_url=cp_ent.url,
+                counterpart_publisher=cp_ent.publisher,
+                counterpart_country_code=cp_ent.country_code,
+                counterpart_country_name=cp_ent.country_name,
+                counterpart_city=cp_ent.city,
+                counterpart_occurred_at=cp_ent.occurred_at,
+                counterpart_ended_at=cp_ent.ended_at,
+                counterpart_published_at=cp_ent.published_at,
+                counterpart_source_updated_at=cp_ent.source_updated_at,
+                start_time=c.start_time,
+                end_time=c.end_time,
+                effective_at=score.effective_at,
+                freshness=score.freshness,
+                weight=score.weight,
+                is_ongoing=score.is_ongoing,
+                sources=merged_sources[:6],
+            )
+        )
+
+    return PaginatedResponse(
+        items=items,
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
+
+
 async def update_typed_entity(
     session: AsyncSession,
     entity_type: EntityType,
@@ -419,6 +600,10 @@ async def update_typed_entity(
     db_obj = await get_typed_entity(session, entity_type, entity_id, label)
     db_obj.name = data.name
     db_obj.description = data.description
+    if data.url is not None:
+        db_obj.url = data.url
+    if data.publisher is not None:
+        db_obj.publisher = data.publisher
     if data.country_code is not None:
         db_obj.country_code = data.country_code.upper()
     if data.country_name is not None:
@@ -437,6 +622,10 @@ async def update_typed_entity(
         db_obj.occurred_at = data.occurred_at
     if data.ended_at is not None:
         db_obj.ended_at = data.ended_at
+    if data.published_at is not None:
+        db_obj.published_at = data.published_at
+    if data.source_updated_at is not None:
+        db_obj.source_updated_at = data.source_updated_at
     if data.external_id is not None:
         db_obj.external_id = data.external_id
     # Mark as manual so future automated ingestion refreshes preserve user edits

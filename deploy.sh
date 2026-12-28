@@ -41,6 +41,8 @@ if [ "$CLEAN" = true ]; then
   echo "Stopping any running port-forward processes..."
   pgrep -f "port-forward svc/caatch-frontend" | xargs kill -9 2>/dev/null || true
   pgrep -f "port-forward svc/caatch-backend" | xargs kill -9 2>/dev/null || true
+  pgrep -f "port-forward svc/caatch-kibana" | xargs kill -9 2>/dev/null || true
+  pgrep -f "port-forward svc/caatch-elasticsearch" | xargs kill -9 2>/dev/null || true
 
   # Remove finalizers to prevent getting stuck in Terminating state (common in local Kind clusters)
   if command -v kubectl >/dev/null 2>&1; then
@@ -114,10 +116,16 @@ if [ "$ENV" = "dev" ] && [ -z "$CI" ]; then
   # Terminate any existing port-forwarding to prevent port conflicts
   pgrep -f "port-forward svc/caatch-frontend" | xargs kill -9 2>/dev/null || true
   pgrep -f "port-forward svc/caatch-backend" | xargs kill -9 2>/dev/null || true
+  pgrep -f "port-forward svc/caatch-kibana" | xargs kill -9 2>/dev/null || true
+  pgrep -f "port-forward svc/caatch-elasticsearch" | xargs kill -9 2>/dev/null || true
 
   # Start port forwarding in the background with nohup to survive shell session exit
   nohup kubectl port-forward svc/caatch-frontend 3000:3000 --address 0.0.0.0 >/dev/null 2>&1 &
   nohup kubectl port-forward svc/caatch-backend 8000:8000 --address 0.0.0.0 >/dev/null 2>&1 &
+  if kubectl get svc caatch-kibana >/dev/null 2>&1; then
+    nohup kubectl port-forward svc/caatch-kibana 5601:5601 --address 0.0.0.0 >/dev/null 2>&1 &
+    nohup kubectl port-forward svc/caatch-elasticsearch 9200:9200 --address 0.0.0.0 >/dev/null 2>&1 &
+  fi
 
   # Wait until backend finishes Alembic migrations and serves /api/health
   for _ in $(seq 1 30); do
@@ -147,11 +155,15 @@ if [ "$ENV" = "dev" ] && [ -z "$CI" ]; then
     (cd ingestion && poetry run caatch-ingest load --database-url "cockroachdb+asyncpg://root@localhost:26257/caatch" $LOAD_FLAGS)
     kill "$CRDB_PF_PID" 2>/dev/null || true
 
-    echo "Recomputing freshness-weighted relevance scores..."
-    curl -sf -X POST http://localhost:8000/api/system/recompute-scores >/dev/null || true
+    echo "Running link weight calculation pipeline..."
+    curl -sf -X POST http://localhost:8000/api/system/refresh-weights >/dev/null || true
   fi
 
-  echo "Services mapped: Frontend at http://localhost:3000 and Backend at http://localhost:8000"
+  if kubectl get svc caatch-kibana >/dev/null 2>&1; then
+    echo "Services mapped: Frontend at http://localhost:3000, Backend at http://localhost:8000, Kibana at http://localhost:5601 (Dashboard: http://localhost:5601/app/dashboards#/view/caatch-observability-$ENV)"
+  else
+    echo "Services mapped: Frontend at http://localhost:3000 and Backend at http://localhost:8000"
+  fi
 fi
 
 echo "Deployment complete! Run 'kubectl get pods' and 'kubectl get svc' to see the status."

@@ -47,7 +47,12 @@ EVENT_P31: set[str] = {
     "Q10931",  # revolution
     "Q124734",  # rebellion
     "Q40231",  # election
+    "Q15283424",  # parliamentary election
+    "Q858439",  # presidential election
+    "Q1128324",  # European Parliament election
+    "Q43109",  # referendum
     "Q1656682",  # event
+    "Q273120",  # protest
     "Q645883",  # military operation
     "Q13427116",  # international agreement
     "Q766875",  # international treaty
@@ -130,6 +135,7 @@ RELATION_MAPPINGS: tuple[tuple[str, str, str, str], ...] = (
     ("P1344", "ATTENDED", "forward", "Participant in"),
     ("P463", "MEMBER_OF", "forward", "Member of"),
     ("P102", "MEMBER_OF", "forward", "Member of political party"),
+    ("P108", "MEMBER_OF", "forward", "Affiliated institution"),
     ("P276", "LOCATED_IN", "forward", "Location"),
     ("P159", "LOCATED_IN", "forward", "Headquarters location"),
     ("P17", "LOCATED_IN", "forward", "Country"),
@@ -244,9 +250,11 @@ def _extract_qualifier_time(claim: dict[str, Any], prop_id: str) -> datetime | N
     return None
 
 
-def _extract_claim_references(claim: dict[str, Any]) -> list[tuple[str, str | None]]:
-    """Extract (url, title) pairs from Wikidata statement references (P854 / P1476)."""
-    refs: list[tuple[str, str | None]] = []
+def _extract_claim_references(
+    claim: dict[str, Any],
+) -> list[tuple[str, str | None, datetime | None]]:
+    """Extract (url, title, published_at) tuples from Wikidata statement references (P854 / P1476 / P577)."""
+    refs: list[tuple[str, str | None, datetime | None]] = []
     seen_urls: set[str] = set()
     for ref in claim.get("references", []):
         snaks = ref.get("snaks", {})
@@ -263,11 +271,31 @@ def _extract_claim_references(claim: dict[str, Any]) -> list[tuple[str, str | No
                 if isinstance(val, dict) and isinstance(val.get("text"), str):
                     title = val["text"].strip() or None
                     break
+        pub_dt: datetime | None = None
+        for snak in snaks.get("P577", []):
+            if snak.get("snaktype") == "value":
+                val = snak.get("datavalue", {}).get("value", {})
+                if isinstance(val, dict) and isinstance(val.get("time"), str):
+                    pub_dt = parse_wikidata_time(val["time"])
+                    if pub_dt is not None:
+                        break
         for url in urls:
             if url not in seen_urls:
                 seen_urls.add(url)
-                refs.append((url, title))
+                refs.append((url, title, pub_dt))
     return refs
+
+
+def _parse_iso_naive(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip())
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(UTC).replace(tzinfo=None)
+        return dt
+    except ValueError:
+        return None
 
 
 def classify_entity(
@@ -442,6 +470,7 @@ def transform_wikidata_snapshot(
         rev_id = str(rev_raw) if rev_raw is not None else None
         modified = entity.get("modified")
         modified_str = str(modified) if modified is not None else None
+        modified_dt = _parse_iso_naive(modified_str)
 
         lat, lon = _extract_coordinates(entity)
         place_kind = (
@@ -482,6 +511,8 @@ def transform_wikidata_snapshot(
             "external_id": canonical_qid,
             "name": name,
             "description": description,
+            "url": None,
+            "publisher": None,
             "country_code": country_code,
             "country_name": country_name,
             "region": region,
@@ -491,6 +522,8 @@ def transform_wikidata_snapshot(
             "place_kind": place_kind,
             "occurred_at": occurred_at,
             "ended_at": ended_at,
+            "published_at": None,
+            "source_updated_at": modified_dt,
             "ingested_at": now_naive,
             "updated_at": now,
             "ingest_date": ingest_date,
@@ -509,6 +542,8 @@ def transform_wikidata_snapshot(
                 "url": wd_url,
                 "title": f"Wikidata: {name} ({canonical_qid})",
                 "revision_id": rev_id,
+                "published_at": None,
+                "source_updated_at": modified_dt,
                 "fetched_at": now,
                 "ingest_date": ingest_date,
             }
@@ -534,6 +569,8 @@ def transform_wikidata_snapshot(
                     "url": wiki_url,
                     "title": f"Wikipedia: {wiki_title}",
                     "revision_id": wiki_rev,
+                    "published_at": None,
+                    "source_updated_at": None,
                     "fetched_at": wiki_fetched,
                     "ingest_date": ingest_date,
                 }
@@ -694,12 +731,18 @@ def transform_wikidata_snapshot(
                         "url": claim_url,
                         "title": f"Wikidata {prop_id} ({rel_desc}) on {origin_name}",
                         "revision_id": origin_rev,
+                        "published_at": None,
+                        "source_updated_at": _parse_iso_naive(
+                            str(origin_entity.get("modified"))
+                            if origin_entity.get("modified") is not None
+                            else None
+                        ),
                         "fetched_at": now,
                         "ingest_date": ingest_date,
                     }
                 )
 
-                for ref_url, ref_title in _extract_claim_references(claim):
+                for ref_url, ref_title, ref_pub_dt in _extract_claim_references(claim):
                     source_rows.append(
                         {
                             "id": source_uuid(
@@ -713,6 +756,8 @@ def transform_wikidata_snapshot(
                             "title": ref_title
                             or f"Reference for {origin_name} ({prop_id})",
                             "revision_id": origin_rev,
+                            "published_at": ref_pub_dt,
+                            "source_updated_at": None,
                             "fetched_at": now,
                             "ingest_date": ingest_date,
                         }

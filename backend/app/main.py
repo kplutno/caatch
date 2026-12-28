@@ -10,16 +10,23 @@ from app.api import (
     organization,
     person,
     place,
+    publication,
     source,
     system,
     user,
 )
+from app.observability import ObservabilityMiddleware, configure_logging
+
+configure_logging("backend")
 
 app = FastAPI(
     title="Caatch API",
     description="Contact and network relationship management API",
     version=os.getenv("IMAGE_TAG", "local-dev"),
 )
+
+# --- Structured Observability & Request Tracing ---
+app.add_middleware(ObservabilityMiddleware)
 
 # --- CORS ---
 origins = os.getenv("ALLOWED_ORIGINS", "*").split(",")
@@ -41,4 +48,5 @@ app.include_router(person.router)
 app.include_router(event.router)
 app.include_router(place.router)
 app.include_router(organization.router)
+app.include_router(publication.router)
 app.include_router(source.router)
