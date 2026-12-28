@@ -38,25 +38,24 @@ def _make_mock_transport(
                     resp_entities[qid] = {"id": qid, "missing": ""}
             return httpx.Response(200, json={"entities": resp_entities})
 
-        if "wikipedia.org/api/rest_v1/page/summary/" in str(request.url):
-            title_slug = str(request.url).rsplit("/", 1)[-1]
-            title = title_slug.replace("_", " ").replace("%20", " ")
-            if title in wiki_extracts:
-                extract, rev = wiki_extracts[title]
-                return httpx.Response(
-                    200,
-                    json={
-                        "title": title,
-                        "extract": extract,
-                        "revision": rev,
-                        "content_urls": {
-                            "desktop": {
-                                "page": f"https://en.wikipedia.org/wiki/{title_slug}"
-                            }
-                        },
-                    },
-                )
-            return httpx.Response(404, json={"detail": "Not found"})
+        if "wikipedia.org/w/api.php" in str(request.url):
+            titles = request.url.params.get("titles", "").split("|")
+            pages: list[dict[str, Any]] = []
+            for title in titles:
+                if title in wiki_extracts:
+                    extract, rev = wiki_extracts[title]
+                    slug = title.replace(" ", "_")
+                    pages.append(
+                        {
+                            "title": title,
+                            "extract": extract,
+                            "fullurl": f"https://en.wikipedia.org/wiki/{slug}",
+                            "revisions": [{"revid": int(rev)}],
+                        }
+                    )
+                else:
+                    pages.append({"title": title, "missing": True})
+            return httpx.Response(200, json={"query": {"pages": pages}})
 
         return httpx.Response(404)
 
@@ -123,3 +122,23 @@ async def test_ingest_transform_and_incremental_refresh(tmp_path: Path) -> None:
         assert refresh_res.dataset.connections.height == 5
         urls = set(refresh_res.dataset.sources["url"].to_list())
         assert "https://en.wikipedia.org/w/index.php?oldid=223" in urls
+
+        # 5. Re-running incremental ingest skips already-cataloged seeds (0 fetches!)
+        second_ingest = await run_ingest(
+            seed_cfg, store, wikidata_client=wd, wikipedia_client=wp, incremental=True
+        )
+        assert second_ingest.fetched_entity_count == 0
+        assert second_ingest.skipped_cached_count == 1
+        assert second_ingest.raw_snapshot_dir is None
+
+        # 6. TTL-aware refresh skips recently fetched entities without calling API
+        ttl_refresh = await run_refresh(
+            fetch_cfg,
+            store,
+            stale_after_days=30.0,
+            wikidata_client=wd,
+            wikipedia_client=wp,
+        )
+        assert ttl_refresh.checked_count == 0
+        assert ttl_refresh.skipped_fresh_count == 5
+        assert ttl_refresh.changed_count == 0

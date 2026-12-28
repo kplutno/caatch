@@ -1,60 +1,59 @@
-export interface Entity {
+export interface SourceLink {
+  id: string;
+  target_type: string;
+  target_id: string;
+  source_name: string;
+  external_id: string;
+  url: string;
+  title?: string | null;
+  revision_id?: string | null;
+  fetched_at: string;
+}
+
+export interface WeightedConnection {
+  id: string;
+  label: string;
+  counterpart_id: string;
+  counterpart_name: string;
+  counterpart_type: 'person' | 'event' | 'place' | 'organization' | string;
+  counterpart_occurred_at?: string | null;
+  counterpart_ended_at?: string | null;
+  start_time?: string | null;
+  end_time?: string | null;
+  effective_at?: string | null;
+  freshness: number;
+  weight: number;
+  is_ongoing: boolean;
+}
+
+export interface FeedPerson {
   id: string;
   name: string;
   type: string;
   description?: string | null;
+  country_code?: string | null;
+  country_name?: string | null;
+  region?: string | null;
+  city?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  place_kind?: string | null;
+  occurred_at?: string | null;
+  ended_at?: string | null;
+  external_id?: string | null;
+  origin?: string;
+  connection_count: number;
+  relevance_score: number;
+  connection_breakdown?: Record<string, number>;
+  top_connections?: WeightedConnection[];
+  sources?: SourceLink[];
 }
 
-export interface EntityCreate {
-  name: string;
-  type: string;
-  description?: string | null;
-}
-
-export interface Connection {
-  id: string;
-  source_id: string;
-  target_id: string;
-  label: string;
-  description?: string | null;
-  start_time?: string | null;
-  end_time?: string | null;
-}
-
-export interface ConnectionCreate {
-  source_id: string;
-  target_id: string;
-  label: string;
-  description?: string | null;
-  start_time?: string | null;
-  end_time?: string | null;
-}
-
-export interface NetworkNode {
-  id: string;
-  name: string;
-  type: string;
-  description?: string | null;
-  degree?: number;
-  x?: number;
-  y?: number;
-  isCenter?: boolean;
-}
-
-export interface NetworkEdge {
-  id: string;
-  source_id: string;
-  target_id: string;
-  label: string;
-  start_time?: string | null;
-  end_time?: string | null;
-  x1?: number;
-  y1?: number;
-  x2?: number;
-  y2?: number;
-}
-
-export interface Network {
-  nodes: NetworkNode[];
-  edges: NetworkEdge[];
+export interface PaginatedPeopleResponse {
+  items: FeedPerson[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  next_cursor?: string | null;
 }

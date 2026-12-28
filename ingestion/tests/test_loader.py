@@ -25,7 +25,15 @@ def _init_sqlite_schema(db_path: Path) -> None:
                 external_id TEXT,
                 name TEXT NOT NULL,
                 description TEXT,
+                country_code TEXT,
+                country_name TEXT,
+                region TEXT,
+                city TEXT,
+                latitude REAL,
+                longitude REAL,
+                place_kind TEXT,
                 occurred_at TEXT,
+                ended_at TEXT,
                 ingested_at TEXT,
                 origin TEXT NOT NULL DEFAULT 'manual'
             );
@@ -108,3 +116,10 @@ async def test_bulk_load_to_sqlite_and_preserve_manual_edits(tmp_path: Path) -> 
     assert yalta_origin == "manual"
     assert churchill_desc == "Updated upstream Churchill bio"
     assert churchill_origin == "ingested"
+
+    # Running incremental load again with no newer Parquet updates loads 0 rows
+    noop_stats = await load_parquet_to_database(store, db_url, incremental=True)
+    assert noop_stats.incremental is True
+    assert noop_stats.entities_loaded == 0
+    assert noop_stats.connections_loaded == 0
+    assert noop_stats.sources_loaded == 0

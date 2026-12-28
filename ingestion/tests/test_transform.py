@@ -77,6 +77,7 @@ def _sample_raw_entities() -> dict[str, dict[str, Any]]:
             "claims": {
                 "P31": [_claim_entity("Q1072326")],
                 "P580": [_claim_time("+1945-02-04T00:00:00Z")],
+                "P582": [_claim_time("+1945-02-11T00:00:00Z")],
                 "P710": [
                     _claim_entity(
                         "Q8016",
@@ -173,6 +174,7 @@ def test_transform_extracts_entities_occurred_at_connections_and_provenance() ->
     event_row = ds.entities_of_type("event").to_dicts()[0]
     assert event_row["name"] == "Yalta Conference"
     assert event_row["occurred_at"] == datetime(1945, 2, 4, 0, 0)
+    assert event_row["ended_at"] == datetime(1945, 2, 11, 0, 0)
     assert "Allied leaders" in event_row["description"]
 
     person_row = ds.entities_of_type("person").to_dicts()[0]

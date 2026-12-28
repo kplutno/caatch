@@ -1,9 +1,9 @@
-"""Wikipedia REST API summary client for descriptions and permalink citations."""
+"""Wikipedia batched Action API summary client (20 titles/req) for extracts & permalinks."""
 
 import asyncio
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import Self
+from typing import Any, Self
 from urllib.parse import quote
 
 import httpx
@@ -11,9 +11,12 @@ import httpx
 from caatch_ingestion.config import FetchConfig
 from caatch_ingestion.sources.base import WikipediaSummary
 
+# MediaWiki `extracts` caps `exlimit` at 20 pages per request
+WIKIPEDIA_BATCH_SIZE = 20
+
 
 class WikipediaClient:
-    """Async client for fetching Wikipedia article summaries and revision permalinks."""
+    """Async batched client for Wikipedia lead extracts and revision permalinks."""
 
     def __init__(
         self,
@@ -23,8 +26,8 @@ class WikipediaClient:
         concurrency: int = 4,
     ) -> None:
         self._cfg = fetch_config
-        self._base_url = f"https://{fetch_config.language}.wikipedia.org/api/rest_v1"
         self._wiki_base = f"https://{fetch_config.language}.wikipedia.org"
+        self._api_url = f"{self._wiki_base}/w/api.php"
         self._owns_client = http_client is None
         self._semaphore = asyncio.Semaphore(max(1, concurrency))
         self._client = http_client or httpx.AsyncClient(
@@ -43,69 +46,112 @@ class WikipediaClient:
         if self._owns_client:
             await self._client.aclose()
 
-    async def fetch_summary(self, title: str) -> WikipediaSummary | None:
-        """Fetch summary and revision permalink for a single Wikipedia title."""
-        encoded = quote(title.replace(" ", "_"), safe="")
-        url = f"{self._base_url}/page/summary/{encoded}"
-        headers = {
-            "User-Agent": self._cfg.user_agent,
-            "Accept": "application/json",
+    async def _fetch_batch(self, titles: list[str]) -> dict[str, WikipediaSummary]:
+        params = {
+            "action": "query",
+            "format": "json",
+            "formatversion": "2",
+            "prop": "extracts|revisions|info",
+            "exintro": "1",
+            "explaintext": "1",
+            "exsentences": "2",
+            "exlimit": str(len(titles)),
+            "rvprop": "ids",
+            "inprop": "url",
+            "redirects": "1",
+            "titles": "|".join(titles),
         }
+        headers = {"User-Agent": self._cfg.user_agent}
         async with self._semaphore:
             if self._cfg.request_delay_seconds > 0:
                 await asyncio.sleep(self._cfg.request_delay_seconds)
-            for attempt in range(3):
+            for attempt in range(4):
                 try:
-                    resp = await self._client.get(url, headers=headers)
-                    if resp.status_code == 404:
-                        return None
+                    resp = await self._client.get(
+                        self._api_url, params=params, headers=headers
+                    )
                     if resp.status_code == 429 or resp.status_code >= 500:
-                        if attempt < 2:
-                            await asyncio.sleep(min(2.0**attempt, 8.0))
+                        if attempt < 3:
+                            await asyncio.sleep(min(2.0**attempt, 10.0))
                             continue
-                        return None
+                        return {}
                     resp.raise_for_status()
-                    data = resp.json()
-                    page_url = (
-                        data.get("content_urls", {}).get("desktop", {}).get("page")
-                        or f"{self._wiki_base}/wiki/{encoded}"
-                    )
-                    revision = data.get("revision")
-                    rev_str = str(revision) if revision is not None else None
-                    permalink = (
-                        f"{self._wiki_base}/w/index.php?oldid={rev_str}"
-                        if rev_str
-                        else None
-                    )
-                    extract = data.get("extract")
-                    if isinstance(extract, str):
-                        extract = extract.strip() or None
-                    else:
-                        extract = None
-                    return WikipediaSummary(
-                        title=data.get("title", title),
-                        extract=extract,
-                        url=page_url,
-                        permalink_url=permalink,
-                        revision_id=rev_str,
-                        fetched_at=datetime.now(UTC),
-                    )
+                    data: dict[str, Any] = resp.json()
+                    return self._parse_batch_response(titles, data)
                 except (httpx.TimeoutException, httpx.TransportError):
-                    if attempt < 2:
-                        await asyncio.sleep(min(2.0**attempt, 8.0))
+                    if attempt < 3:
+                        await asyncio.sleep(min(2.0**attempt, 10.0))
                         continue
-                    return None
-        return None
+                    return {}
+        return {}
+
+    def _parse_batch_response(
+        self, requested_titles: list[str], data: dict[str, Any]
+    ) -> dict[str, WikipediaSummary]:
+        query = data.get("query", {})
+        now = datetime.now(UTC)
+
+        # Resolve MediaWiki title normalization + redirects back to requested titles
+        normalized = {
+            item["from"]: item["to"]
+            for item in query.get("normalized", [])
+            if isinstance(item, dict) and "from" in item and "to" in item
+        }
+        redirects = {
+            item["from"]: item["to"]
+            for item in query.get("redirects", [])
+            if isinstance(item, dict) and "from" in item and "to" in item
+        }
+
+        pages_by_title: dict[str, dict[str, Any]] = {}
+        for page in query.get("pages", []):
+            if not isinstance(page, dict) or page.get("missing"):
+                continue
+            title = page.get("title")
+            if isinstance(title, str):
+                pages_by_title[title] = page
+
+        results: dict[str, WikipediaSummary] = {}
+        for orig_title in requested_titles:
+            resolved = normalized.get(orig_title, orig_title)
+            resolved = redirects.get(resolved, resolved)
+            page = pages_by_title.get(resolved)
+            if not page:
+                continue
+            revs = page.get("revisions", [])
+            rev_id: str | None = None
+            if revs and isinstance(revs[0], dict) and revs[0].get("revid") is not None:
+                rev_id = str(revs[0]["revid"])
+            encoded = quote(resolved.replace(" ", "_"), safe="")
+            page_url = page.get("fullurl") or f"{self._wiki_base}/wiki/{encoded}"
+            permalink = (
+                f"{self._wiki_base}/w/index.php?oldid={rev_id}" if rev_id else None
+            )
+            extract = page.get("extract")
+            clean_extract = extract.strip() if isinstance(extract, str) else None
+            results[orig_title] = WikipediaSummary(
+                title=resolved,
+                extract=clean_extract or None,
+                url=page_url,
+                permalink_url=permalink,
+                revision_id=rev_id,
+                fetched_at=now,
+            )
+        return results
 
     async def fetch_summaries(
         self, titles: Sequence[str]
     ) -> dict[str, WikipediaSummary]:
-        """Fetch summaries concurrently for a collection of unique Wikipedia titles."""
+        """Fetch summaries in batches of 20 titles concurrently via MediaWiki Action API."""
         unique_titles = list(dict.fromkeys(t.strip() for t in titles if t.strip()))
-        tasks = [self.fetch_summary(title) for title in unique_titles]
-        fetched = await asyncio.gather(*tasks)
-        result: dict[str, WikipediaSummary] = {}
-        for title, summary in zip(unique_titles, fetched, strict=True):
-            if summary is not None:
-                result[title] = summary
-        return result
+        batches = [
+            unique_titles[i : i + WIKIPEDIA_BATCH_SIZE]
+            for i in range(0, len(unique_titles), WIKIPEDIA_BATCH_SIZE)
+        ]
+        if not batches:
+            return {}
+        parts = await asyncio.gather(*(self._fetch_batch(b) for b in batches))
+        merged: dict[str, WikipediaSummary] = {}
+        for part in parts:
+            merged.update(part)
+        return merged

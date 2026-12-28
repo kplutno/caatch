@@ -3,12 +3,13 @@
 import sqlite3
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import asyncpg
 import polars as pl
 
+from caatch_ingestion.state import SyncStateStore
 from caatch_ingestion.storage import ParquetStore
 
 
@@ -19,6 +20,7 @@ class LoadStats:
     entities_loaded: int
     connections_loaded: int
     sources_loaded: int
+    incremental: bool = False
 
 
 def _normalize_asyncpg_dsn(database_url: str) -> str:
@@ -55,114 +57,104 @@ async def _load_postgres_or_cockroach(
     sources_df: pl.DataFrame,
     database_url: str,
     batch_size: int,
+    *,
+    clear: bool = False,
 ) -> LoadStats:
-    """Bulk-load via asyncpg binary COPY into temp staging tables + set-based UPSERT."""
+    """Bulk-load via single-round-trip UNNEST array UPSERTs (CockroachDB & Postgres)."""
     dsn = _normalize_asyncpg_dsn(database_url)
     conn = await asyncpg.connect(dsn)
     try:
         async with conn.transaction():
+            if clear:
+                await conn.execute("DELETE FROM source_reference")
+                await conn.execute("DELETE FROM connection")
+                await conn.execute("DELETE FROM entity")
+
             # 1. Entities
-            if entities_df.height > 0:
-                await conn.execute(
-                    """
-                    CREATE TEMP TABLE _stage_entity (
-                        id UUID NOT NULL,
-                        type TEXT NOT NULL,
-                        external_id TEXT,
-                        name TEXT NOT NULL,
-                        description TEXT,
-                        occurred_at TIMESTAMP,
-                        ingested_at TIMESTAMP
-                    ) ON COMMIT DROP
-                    """
-                )
-                for chunk in _iter_slices(entities_df, batch_size):
-                    entity_records = [
-                        (
-                            uuid.UUID(r["id"]),
-                            str(r["entity_type"]),
-                            r["external_id"],
-                            r["name"],
-                            r["description"],
-                            _to_naive_utc(r["occurred_at"]),
-                            _to_naive_utc(r["ingested_at"]),
-                        )
-                        for r in chunk.iter_rows(named=True)
-                    ]
-                    await conn.copy_records_to_table(
-                        "_stage_entity",
-                        records=entity_records,
-                        columns=[
-                            "id",
-                            "type",
-                            "external_id",
-                            "name",
-                            "description",
-                            "occurred_at",
-                            "ingested_at",
-                        ],
-                    )
+            for chunk in _iter_slices(entities_df, batch_size):
+                ids = [uuid.UUID(v) for v in chunk["id"].to_list()]
+                types = [str(v) for v in chunk["entity_type"].to_list()]
+                ext_ids = chunk["external_id"].to_list()
+                names = chunk["name"].to_list()
+                descs = chunk["description"].to_list()
+                country_codes = chunk["country_code"].to_list()
+                country_names = chunk["country_name"].to_list()
+                regions = chunk["region"].to_list()
+                cities = chunk["city"].to_list()
+                latitudes = chunk["latitude"].to_list()
+                longitudes = chunk["longitude"].to_list()
+                place_kinds = chunk["place_kind"].to_list()
+                occurred = [_to_naive_utc(v) for v in chunk["occurred_at"].to_list()]
+                ended = [_to_naive_utc(v) for v in chunk["ended_at"].to_list()]
+                ingested = [_to_naive_utc(v) for v in chunk["ingested_at"].to_list()]
+
                 await conn.execute(
                     """
                     INSERT INTO entity (
                         id, type, external_id, name, description,
-                        occurred_at, ingested_at, origin
+                        country_code, country_name, region, city,
+                        latitude, longitude, place_kind,
+                        occurred_at, ended_at, ingested_at, origin
                     )
                     SELECT
+                        u.id, u.type, u.external_id, u.name, u.description,
+                        u.country_code, u.country_name, u.region, u.city,
+                        u.latitude, u.longitude, u.place_kind,
+                        u.occurred_at, u.ended_at, u.ingested_at, 'ingested'
+                    FROM unnest(
+                        $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[],
+                        $6::text[], $7::text[], $8::text[], $9::text[],
+                        $10::float8[], $11::float8[], $12::text[],
+                        $13::timestamp[], $14::timestamp[], $15::timestamp[]
+                    ) AS u(
                         id, type, external_id, name, description,
-                        occurred_at, ingested_at, 'ingested'
-                    FROM _stage_entity
+                        country_code, country_name, region, city,
+                        latitude, longitude, place_kind,
+                        occurred_at, ended_at, ingested_at
+                    )
                     ON CONFLICT (id) DO UPDATE SET
                         external_id = EXCLUDED.external_id,
                         name = EXCLUDED.name,
                         description = EXCLUDED.description,
+                        country_code = COALESCE(EXCLUDED.country_code, entity.country_code),
+                        country_name = COALESCE(EXCLUDED.country_name, entity.country_name),
+                        region = COALESCE(EXCLUDED.region, entity.region),
+                        city = COALESCE(EXCLUDED.city, entity.city),
+                        latitude = COALESCE(EXCLUDED.latitude, entity.latitude),
+                        longitude = COALESCE(EXCLUDED.longitude, entity.longitude),
+                        place_kind = COALESCE(EXCLUDED.place_kind, entity.place_kind),
                         occurred_at = EXCLUDED.occurred_at,
+                        ended_at = EXCLUDED.ended_at,
                         ingested_at = EXCLUDED.ingested_at
                     WHERE entity.origin != 'manual'
-                    """
+                    """,
+                    ids,
+                    types,
+                    ext_ids,
+                    names,
+                    descs,
+                    country_codes,
+                    country_names,
+                    regions,
+                    cities,
+                    latitudes,
+                    longitudes,
+                    place_kinds,
+                    occurred,
+                    ended,
+                    ingested,
                 )
 
             # 2. Connections
-            if connections_df.height > 0:
-                await conn.execute(
-                    """
-                    CREATE TEMP TABLE _stage_connection (
-                        id UUID NOT NULL,
-                        source_id UUID NOT NULL,
-                        target_id UUID NOT NULL,
-                        label TEXT NOT NULL,
-                        description TEXT,
-                        start_time TIMESTAMP,
-                        end_time TIMESTAMP
-                    ) ON COMMIT DROP
-                    """
-                )
-                for chunk in _iter_slices(connections_df, batch_size):
-                    conn_records = [
-                        (
-                            uuid.UUID(r["id"]),
-                            uuid.UUID(r["source_id"]),
-                            uuid.UUID(r["target_id"]),
-                            str(r["label"]),
-                            r["description"],
-                            _to_naive_utc(r["start_time"]),
-                            _to_naive_utc(r["end_time"]),
-                        )
-                        for r in chunk.iter_rows(named=True)
-                    ]
-                    await conn.copy_records_to_table(
-                        "_stage_connection",
-                        records=conn_records,
-                        columns=[
-                            "id",
-                            "source_id",
-                            "target_id",
-                            "label",
-                            "description",
-                            "start_time",
-                            "end_time",
-                        ],
-                    )
+            for chunk in _iter_slices(connections_df, batch_size):
+                ids = [uuid.UUID(v) for v in chunk["id"].to_list()]
+                src_ids = [uuid.UUID(v) for v in chunk["source_id"].to_list()]
+                dst_ids = [uuid.UUID(v) for v in chunk["target_id"].to_list()]
+                labels = [str(v) for v in chunk["label"].to_list()]
+                descs = chunk["description"].to_list()
+                starts = [_to_naive_utc(v) for v in chunk["start_time"].to_list()]
+                ends = [_to_naive_utc(v) for v in chunk["end_time"].to_list()]
+
                 await conn.execute(
                     """
                     INSERT INTO connection (
@@ -170,64 +162,39 @@ async def _load_postgres_or_cockroach(
                         start_time, end_time, origin
                     )
                     SELECT
-                        id, source_id, target_id, label, description,
-                        start_time, end_time, 'ingested'
-                    FROM _stage_connection
+                        u.id, u.source_id, u.target_id, u.label, u.description,
+                        u.start_time, u.end_time, 'ingested'
+                    FROM unnest(
+                        $1::uuid[], $2::uuid[], $3::uuid[], $4::text[],
+                        $5::text[], $6::timestamp[], $7::timestamp[]
+                    ) AS u(id, source_id, target_id, label, description, start_time, end_time)
                     ON CONFLICT (id) DO UPDATE SET
                         description = EXCLUDED.description,
                         start_time = EXCLUDED.start_time,
                         end_time = EXCLUDED.end_time
                     WHERE connection.origin != 'manual'
-                    """
+                    """,
+                    ids,
+                    src_ids,
+                    dst_ids,
+                    labels,
+                    descs,
+                    starts,
+                    ends,
                 )
 
             # 3. Source references (provenance)
-            if sources_df.height > 0:
-                await conn.execute(
-                    """
-                    CREATE TEMP TABLE _stage_source (
-                        id UUID NOT NULL,
-                        target_type TEXT NOT NULL,
-                        target_id UUID NOT NULL,
-                        source_name TEXT NOT NULL,
-                        external_id TEXT NOT NULL,
-                        url TEXT NOT NULL,
-                        title TEXT,
-                        revision_id TEXT,
-                        fetched_at TIMESTAMP NOT NULL
-                    ) ON COMMIT DROP
-                    """
-                )
-                for chunk in _iter_slices(sources_df, batch_size):
-                    source_records = [
-                        (
-                            uuid.UUID(r["id"]),
-                            str(r["target_type"]),
-                            uuid.UUID(r["target_id"]),
-                            str(r["source_name"]),
-                            r["external_id"],
-                            r["url"],
-                            r["title"],
-                            r["revision_id"],
-                            _to_naive_utc(r["fetched_at"]),
-                        )
-                        for r in chunk.iter_rows(named=True)
-                    ]
-                    await conn.copy_records_to_table(
-                        "_stage_source",
-                        records=source_records,
-                        columns=[
-                            "id",
-                            "target_type",
-                            "target_id",
-                            "source_name",
-                            "external_id",
-                            "url",
-                            "title",
-                            "revision_id",
-                            "fetched_at",
-                        ],
-                    )
+            for chunk in _iter_slices(sources_df, batch_size):
+                ids = [uuid.UUID(v) for v in chunk["id"].to_list()]
+                target_types = [str(v) for v in chunk["target_type"].to_list()]
+                target_ids = [uuid.UUID(v) for v in chunk["target_id"].to_list()]
+                source_names = [str(v) for v in chunk["source_name"].to_list()]
+                ext_ids = chunk["external_id"].to_list()
+                urls = chunk["url"].to_list()
+                titles = chunk["title"].to_list()
+                revs = chunk["revision_id"].to_list()
+                fetched = [_to_naive_utc(v) for v in chunk["fetched_at"].to_list()]
+
                 await conn.execute(
                     """
                     INSERT INTO source_reference (
@@ -235,14 +202,26 @@ async def _load_postgres_or_cockroach(
                         external_id, url, title, revision_id, fetched_at
                     )
                     SELECT
-                        id, target_type, target_id, source_name,
-                        external_id, url, title, revision_id, fetched_at
-                    FROM _stage_source
+                        u.id, u.target_type, u.target_id, u.source_name,
+                        u.external_id, u.url, u.title, u.revision_id, u.fetched_at
+                    FROM unnest(
+                        $1::uuid[], $2::text[], $3::uuid[], $4::text[],
+                        $5::text[], $6::text[], $7::text[], $8::text[], $9::timestamp[]
+                    ) AS u(id, target_type, target_id, source_name, external_id, url, title, revision_id, fetched_at)
                     ON CONFLICT (id) DO UPDATE SET
                         title = EXCLUDED.title,
                         revision_id = EXCLUDED.revision_id,
                         fetched_at = EXCLUDED.fetched_at
-                    """
+                    """,
+                    ids,
+                    target_types,
+                    target_ids,
+                    source_names,
+                    ext_ids,
+                    urls,
+                    titles,
+                    revs,
+                    fetched,
                 )
     finally:
         await conn.close()
@@ -266,12 +245,18 @@ def _load_sqlite(
     sources_df: pl.DataFrame,
     database_url: str,
     batch_size: int,
+    *,
+    clear: bool = False,
 ) -> LoadStats:
     """Batched SQLite upsert compatible with SQLAlchemy's 32-char hex UUID storage."""
     db_path = _extract_sqlite_path(database_url)
     conn = sqlite3.connect(db_path)
     try:
         cur = conn.cursor()
+        if clear:
+            cur.execute("DELETE FROM source_reference")
+            cur.execute("DELETE FROM connection")
+            cur.execute("DELETE FROM entity")
         for chunk in _iter_slices(entities_df, batch_size):
             rows: list[tuple[Any, ...]] = [
                 (
@@ -280,7 +265,15 @@ def _load_sqlite(
                     r["external_id"],
                     r["name"],
                     r["description"],
+                    r["country_code"],
+                    r["country_name"],
+                    r["region"],
+                    r["city"],
+                    r["latitude"],
+                    r["longitude"],
+                    r["place_kind"],
                     _fmt_dt_sqlite(r["occurred_at"]),
+                    _fmt_dt_sqlite(r["ended_at"]),
                     _fmt_dt_sqlite(r["ingested_at"]),
                     "ingested",
                 )
@@ -290,13 +283,23 @@ def _load_sqlite(
                 """
                 INSERT INTO entity (
                     id, type, external_id, name, description,
-                    occurred_at, ingested_at, origin
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    country_code, country_name, region, city,
+                    latitude, longitude, place_kind,
+                    occurred_at, ended_at, ingested_at, origin
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     external_id = excluded.external_id,
                     name = excluded.name,
                     description = excluded.description,
+                    country_code = COALESCE(excluded.country_code, entity.country_code),
+                    country_name = COALESCE(excluded.country_name, entity.country_name),
+                    region = COALESCE(excluded.region, entity.region),
+                    city = COALESCE(excluded.city, entity.city),
+                    latitude = COALESCE(excluded.latitude, entity.latitude),
+                    longitude = COALESCE(excluded.longitude, entity.longitude),
+                    place_kind = COALESCE(excluded.place_kind, entity.place_kind),
                     occurred_at = excluded.occurred_at,
+                    ended_at = excluded.ended_at,
                     ingested_at = excluded.ingested_at
                 WHERE entity.origin != 'manual'
                 """,
@@ -377,18 +380,66 @@ async def load_parquet_to_database(
     database_url: str,
     *,
     batch_size: int = 5000,
+    incremental: bool = True,
+    clear: bool = False,
 ) -> LoadStats:
-    """Lazily scan deduplicated Parquet tables and bulk-upsert into Caatch's database."""
-    entities_df = store.scan_entities().collect()
-    connections_df = store.scan_connections().collect()
-    sources_df = store.scan_sources().collect()
+    """Lazily scan Parquet tables and bulk-upsert into Caatch's database.
 
-    if database_url.startswith(("sqlite:///", "sqlite+aiosqlite:///")):
-        return _load_sqlite(
-            entities_df, connections_df, sources_df, database_url, batch_size
+    When `incremental=True` and `clear=False`, uses the persisted DB load watermark
+    with Polars partition pruning (`ingest_date >= watermark.date()`) to upsert only
+    rows added or updated since the previous load.
+    """
+    sync_state = SyncStateStore(store.state_dir)
+    watermark = (
+        None
+        if (clear or not incremental)
+        else sync_state.get_db_load_watermark(database_url)
+    )
+    load_started_at = datetime.now(UTC)
+
+    entities_lf = store.scan_entities()
+    connections_lf = store.scan_connections()
+    sources_lf = store.scan_sources()
+
+    if watermark is not None:
+        wm_date = watermark.date()
+        entities_lf = entities_lf.filter(
+            (pl.col("ingest_date") >= wm_date) & (pl.col("updated_at") > watermark)
+        )
+        connections_lf = connections_lf.filter(
+            (pl.col("ingest_date") >= wm_date) & (pl.col("updated_at") > watermark)
+        )
+        sources_lf = sources_lf.filter(
+            (pl.col("ingest_date") >= wm_date) & (pl.col("fetched_at") > watermark)
         )
 
-    if database_url.startswith(
+    entities_df = entities_lf.collect()
+    connections_df = connections_lf.collect()
+    sources_df = sources_lf.collect()
+
+    if (
+        not clear
+        and entities_df.height == 0
+        and connections_df.height == 0
+        and sources_df.height == 0
+    ):
+        return LoadStats(
+            entities_loaded=0,
+            connections_loaded=0,
+            sources_loaded=0,
+            incremental=watermark is not None,
+        )
+
+    if database_url.startswith(("sqlite:///", "sqlite+aiosqlite:///")):
+        stats = _load_sqlite(
+            entities_df,
+            connections_df,
+            sources_df,
+            database_url,
+            batch_size,
+            clear=clear,
+        )
+    elif database_url.startswith(
         (
             "cockroachdb+asyncpg://",
             "cockroachdb://",
@@ -397,8 +448,36 @@ async def load_parquet_to_database(
             "postgres://",
         )
     ):
-        return await _load_postgres_or_cockroach(
-            entities_df, connections_df, sources_df, database_url, batch_size
+        stats = await _load_postgres_or_cockroach(
+            entities_df,
+            connections_df,
+            sources_df,
+            database_url,
+            batch_size,
+            clear=clear,
         )
+    else:
+        raise ValueError(f"Unsupported database URL scheme: {database_url}")
 
-    raise ValueError(f"Unsupported database URL scheme: {database_url}")
+    timestamps: list[datetime] = []
+    if entities_df.height > 0:
+        max_e = entities_df["updated_at"].max()
+        if isinstance(max_e, datetime):
+            timestamps.append(max_e)
+    if connections_df.height > 0:
+        max_c = connections_df["updated_at"].max()
+        if isinstance(max_c, datetime):
+            timestamps.append(max_c)
+    if sources_df.height > 0:
+        max_s = sources_df["fetched_at"].max()
+        if isinstance(max_s, datetime):
+            timestamps.append(max_s)
+
+    new_watermark = max(timestamps) if timestamps else load_started_at
+    sync_state.set_db_load_watermark(database_url, new_watermark)
+    return LoadStats(
+        entities_loaded=stats.entities_loaded,
+        connections_loaded=stats.connections_loaded,
+        sources_loaded=stats.sources_loaded,
+        incremental=watermark is not None,
+    )

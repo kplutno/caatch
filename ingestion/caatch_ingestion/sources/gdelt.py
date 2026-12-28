@@ -1,0 +1,896 @@
+"""GDELT 2.0 15-minute global news Events + Global Knowledge Graph (GKG) adapter.
+
+Supports any `ResolvedFilter` (WORLD, EU, NATO, US, EUROPE, explicit countries,
+regions, or cities), parses compressed CSVs in-memory with Polars, resolves named
+people/organizations/places against existing catalog entities to avoid duplicates,
+and produces Caatch Parquet-ready entities, connections, and news provenance links.
+"""
+
+import asyncio
+import io
+import re
+import unicodedata
+import zipfile
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Self
+from urllib.parse import urlparse
+
+import httpx
+import polars as pl
+
+from caatch_ingestion.config import FetchConfig, GdeltSourceConfig
+from caatch_ingestion.filters import ResolvedFilter
+from caatch_ingestion.geo import resolve_country_by_fips
+from caatch_ingestion.ids import connection_uuid, content_hash, entity_uuid, source_uuid
+from caatch_ingestion.schemas import (
+    CATALOG_SCHEMA,
+    CONNECTION_SCHEMA,
+    ENTITY_SCHEMA,
+    SOURCE_SCHEMA,
+    empty_frame,
+)
+from caatch_ingestion.transform import TransformedDataset
+
+GDELT_LASTUPDATE_URL = "http://data.gdeltproject.org/gdeltv2/lastupdate.txt"
+GDELT_BASE_URL = "http://data.gdeltproject.org/gdeltv2"
+
+_TIMESTAMP_RE = re.compile(r"(\d{14})\.export\.CSV\.zip")
+_PAGE_TITLE_RE = re.compile(
+    r"<PAGE_TITLE>(.*?)</PAGE_TITLE>", re.IGNORECASE | re.DOTALL
+)
+_WHITESPACE_RE = re.compile(r"\s+")
+_BAD_NAME_TOKENS = {
+    "reuters",
+    "associated press",
+    "bloomberg",
+    "getty images",
+    "shutterstock",
+    "ap photo",
+    "afp",
+    "cnn",
+    "bbc",
+    "fox news",
+    "new york times",
+    "washington post",
+    "the guardian",
+}
+
+CAMEO_ROOT_LABELS: dict[str, str] = {
+    "01": "Public statement",
+    "02": "Diplomatic appeal",
+    "03": "Cooperation intent",
+    "04": "Diplomatic consultation",
+    "05": "Diplomatic cooperation",
+    "06": "Material cooperation",
+    "07": "Aid & support",
+    "08": "Policy concession",
+    "09": "Investigation",
+    "10": "Formal demand",
+    "11": "Political disapproval",
+    "12": "Policy rejection",
+    "13": "Strategic warning",
+    "14": "Public protest",
+    "15": "Military posture",
+    "16": "Sanctions & reduced relations",
+    "17": "Coercive action",
+    "18": "Security incident",
+    "19": "Military clash",
+    "20": "Major security event",
+}
+
+
+@dataclass(frozen=True)
+class GdeltFetchResult:
+    dataset: TransformedDataset
+    slices_fetched: int
+    latest_slice_ts: str | None
+    matched_events: int
+
+
+def normalize_entity_name(name: str) -> str:
+    """Fold diacritics, punctuation, and whitespace for cross-source name matching."""
+    nfkd = unicodedata.normalize("NFKD", name)
+    ascii_str = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    cleaned = re.sub(r"[^a-z0-9]+", " ", ascii_str.lower()).strip()
+    return cleaned
+
+
+def _clean_text(text: str | None, max_len: int = 220) -> str:
+    if not text:
+        return ""
+    cleaned = _WHITESPACE_RE.sub(" ", text).strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 1].rstrip() + "…"
+    return cleaned
+
+
+def _parse_gdelt_geo(
+    full_name: str | None, fips_code: str | None
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Parse GDELT ActionGeo_FullName into (country_code, country_name, region, city)."""
+    c_info = resolve_country_by_fips(fips_code)
+    country_code = c_info.iso2 if c_info else None
+    country_name = c_info.name if c_info else None
+
+    if not full_name:
+        return country_code, country_name, None, None
+
+    parts = [p.strip() for p in full_name.split(",") if p.strip()]
+    if not parts:
+        return country_code, country_name, None, None
+
+    if len(parts) == 1:
+        # Usually just the country name
+        if not country_name:
+            country_name = parts[0]
+        return country_code, country_name, None, None
+    if len(parts) == 2:
+        # Region/State, Country (or City, Country)
+        return country_code, country_name or parts[1], parts[0], None
+
+    # 3+ parts: City, Region, Country
+    city = parts[0]
+    region = parts[1]
+    return country_code, country_name or parts[-1], region, city
+
+
+def _extract_page_title(extras_xml: str | None) -> str | None:
+    if not extras_xml:
+        return None
+    m = _PAGE_TITLE_RE.search(extras_xml)
+    if not m:
+        return None
+    title = _clean_text(m.group(1), max_len=200)
+    return title if len(title) >= 12 else None
+
+
+def _parse_v2_names(raw: str | None, *, max_items: int, is_person: bool) -> list[str]:
+    """Extract deduplicated clean names from GDELT GKG V2Persons or V2Organizations."""
+    if not raw or max_items <= 0:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for token in raw.split(";"):
+        name_part = token.split(",", 1)[0].strip()
+        if not name_part or len(name_part) < 4 or len(name_part) > 70:
+            continue
+        if any(ch.isdigit() for ch in name_part):
+            continue
+        words = name_part.split()
+        if is_person and (len(words) < 2 or len(words) > 4):
+            continue
+        norm = normalize_entity_name(name_part)
+        if not norm or norm in seen or norm in _BAD_NAME_TOKENS:
+            continue
+        seen.add(norm)
+        # Preserve original capitalization if mixed, otherwise Title Case
+        display = (
+            name_part if any(c.isupper() for c in name_part) else name_part.title()
+        )
+        out.append(display)
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def _domain_label(url: str) -> str:
+    try:
+        host = urlparse(url).netloc.lower()
+        return host.removeprefix("www.") or "news"
+    except ValueError:
+        return "news"
+
+
+def _parse_gdelt_datetime(
+    dateadded: str | None, sqldate: str | None
+) -> datetime | None:
+    for raw, fmt in ((dateadded, "%Y%m%d%H%M%S"), (sqldate, "%Y%m%d")):
+        if raw and len(raw.strip()) >= len(fmt.replace("%", "")):
+            try:
+                return datetime.strptime(raw.strip()[:14], fmt)
+            except ValueError:
+                continue
+    return None
+
+
+def _read_zip_tsv_bytes(raw_zip: bytes) -> bytes | None:
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+            names = zf.namelist()
+            if not names:
+                return None
+            return zf.read(names[0])
+    except zipfile.BadZipFile:
+        return None
+
+
+def parse_gdelt_export_csv(raw_zip: bytes) -> pl.DataFrame:
+    """Parse a GDELT 2.0 `.export.CSV.zip` slice into a typed Polars DataFrame."""
+    tsv_bytes = _read_zip_tsv_bytes(raw_zip)
+    if not tsv_bytes:
+        return pl.DataFrame()
+
+    # Select only needed columns by 0-based index for minimal memory footprint
+    cols = [0, 1, 6, 7, 16, 17, 28, 31, 52, 53, 56, 57, 59, 60]
+    names = [
+        "event_id",
+        "sqldate",
+        "actor1_name",
+        "actor1_country",
+        "actor2_name",
+        "actor2_country",
+        "event_root_code",
+        "num_mentions",
+        "geo_fullname",
+        "geo_fips",
+        "geo_lat",
+        "geo_lon",
+        "dateadded",
+        "source_url",
+    ]
+    try:
+        df = pl.read_csv(
+            io.BytesIO(tsv_bytes),
+            separator="\t",
+            has_header=False,
+            columns=cols,
+            new_columns=names,
+            schema_overrides={
+                "event_id": pl.Utf8,
+                "sqldate": pl.Utf8,
+                "actor1_name": pl.Utf8,
+                "actor1_country": pl.Utf8,
+                "actor2_name": pl.Utf8,
+                "actor2_country": pl.Utf8,
+                "event_root_code": pl.Utf8,
+                "num_mentions": pl.Int64,
+                "geo_fullname": pl.Utf8,
+                "geo_fips": pl.Utf8,
+                "geo_lat": pl.Float64,
+                "geo_lon": pl.Float64,
+                "dateadded": pl.Utf8,
+                "source_url": pl.Utf8,
+            },
+            ignore_errors=True,
+            truncate_ragged_lines=True,
+            quote_char=None,
+        )
+        return df
+    except (pl.exceptions.PolarsError, ValueError, OSError):
+        return pl.DataFrame()
+
+
+def parse_gdelt_gkg_csv(
+    raw_zip: bytes, target_urls: set[str]
+) -> dict[str, dict[str, str]]:
+    """Extract headline, V2Persons, and V2Organizations for matching article URLs."""
+    if not target_urls:
+        return {}
+    tsv_bytes = _read_zip_tsv_bytes(raw_zip)
+    if not tsv_bytes:
+        return {}
+
+    metadata: dict[str, dict[str, str]] = {}
+    # Stream line-by-line so only matching URLs are parsed (~10x faster and tiny RAM)
+    text = tsv_bytes.decode("utf-8", errors="replace")
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 15:
+            continue
+        url = parts[4].strip()
+        if url not in target_urls:
+            continue
+        if url in metadata:
+            continue
+        v2_persons = parts[12] if len(parts) > 12 else ""
+        v2_orgs = parts[14] if len(parts) > 14 else ""
+        extras = parts[26] if len(parts) > 26 else ""
+        metadata[url] = {
+            "v2_persons": v2_persons,
+            "v2_orgs": v2_orgs,
+            "extras": extras,
+        }
+    return metadata
+
+
+def generate_slice_timestamps(
+    latest_ts: str,
+    *,
+    lookback_hours: float,
+    max_slices: int,
+    after_ts: str | None = None,
+) -> list[str]:
+    """Generate deterministic 15-minute GDELT slice timestamps newest-first."""
+    latest_dt = datetime.strptime(latest_ts, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
+    cutoff_dt = latest_dt - timedelta(hours=lookback_hours)
+    if after_ts:
+        try:
+            wm_dt = datetime.strptime(after_ts, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
+            cutoff_dt = max(cutoff_dt, wm_dt)
+        except ValueError:
+            pass
+
+    slices: list[str] = []
+    cursor = latest_dt
+    while cursor > cutoff_dt and len(slices) < max_slices:
+        ts_str = cursor.strftime("%Y%m%d%H%M%S")
+        if after_ts and ts_str <= after_ts:
+            break
+        slices.append(ts_str)
+        cursor -= timedelta(minutes=15)
+    return slices
+
+
+class GdeltClient:
+    """Async client for GDELT 2.0 15-minute Events and GKG feeds."""
+
+    def __init__(
+        self,
+        fetch_config: FetchConfig,
+        *,
+        http_client: httpx.AsyncClient | None = None,
+        lastupdate_url: str = GDELT_LASTUPDATE_URL,
+        base_url: str = GDELT_BASE_URL,
+    ) -> None:
+        self._cfg = fetch_config
+        self._lastupdate_url = lastupdate_url
+        self._base_url = base_url.rstrip("/")
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.AsyncClient(
+            timeout=fetch_config.timeout_seconds,
+            headers={"User-Agent": fetch_config.user_agent},
+            follow_redirects=True,
+        )
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+    async def fetch_latest_timestamp(self) -> str | None:
+        resp = await self._client.get(self._lastupdate_url)
+        resp.raise_for_status()
+        match = _TIMESTAMP_RE.search(resp.text)
+        return match.group(1) if match else None
+
+    async def _download_bytes(self, url: str) -> bytes | None:
+        try:
+            resp = await self._client.get(url)
+            if resp.status_code == 404:
+                return None
+            resp.raise_for_status()
+            return resp.content
+        except (httpx.HTTPError, httpx.TimeoutException):
+            return None
+
+    async def fetch_filtered_dataset(
+        self,
+        gdelt_cfg: GdeltSourceConfig,
+        resolved_filter: ResolvedFilter,
+        *,
+        after_ts: str | None = None,
+        known_by_name: dict[tuple[str, str], str] | None = None,
+        fetched_at: datetime | None = None,
+    ) -> GdeltFetchResult:
+        """Fetch, filter, cluster, and transform GDELT 2.0 slices into Caatch tables."""
+        now = fetched_at or datetime.now(UTC)
+        latest_ts = await self.fetch_latest_timestamp()
+        if not latest_ts:
+            return GdeltFetchResult(
+                dataset=TransformedDataset(
+                    entities=empty_frame(ENTITY_SCHEMA),
+                    connections=empty_frame(CONNECTION_SCHEMA),
+                    sources=empty_frame(SOURCE_SCHEMA),
+                    catalog=empty_frame(CATALOG_SCHEMA),
+                ),
+                slices_fetched=0,
+                latest_slice_ts=None,
+                matched_events=0,
+            )
+
+        slice_ts_list = generate_slice_timestamps(
+            latest_ts,
+            lookback_hours=gdelt_cfg.lookback_hours,
+            max_slices=gdelt_cfg.max_slices,
+            after_ts=after_ts,
+        )
+        if not slice_ts_list:
+            return GdeltFetchResult(
+                dataset=TransformedDataset(
+                    entities=empty_frame(ENTITY_SCHEMA),
+                    connections=empty_frame(CONNECTION_SCHEMA),
+                    sources=empty_frame(SOURCE_SCHEMA),
+                    catalog=empty_frame(CATALOG_SCHEMA),
+                ),
+                slices_fetched=0,
+                latest_slice_ts=latest_ts,
+                matched_events=0,
+            )
+
+        sem = asyncio.Semaphore(4)
+
+        async def _fetch_export(ts: str) -> tuple[str, pl.DataFrame]:
+            async with sem:
+                raw = await self._download_bytes(
+                    f"{self._base_url}/{ts}.export.CSV.zip"
+                )
+                if not raw:
+                    return ts, pl.DataFrame()
+                return ts, parse_gdelt_export_csv(raw)
+
+        export_results = await asyncio.gather(
+            *(_fetch_export(ts) for ts in slice_ts_list)
+        )
+        non_empty_slices: list[tuple[str, pl.DataFrame]] = [
+            (ts, df) for ts, df in export_results if df.height > 0
+        ]
+        if not non_empty_slices:
+            return GdeltFetchResult(
+                dataset=TransformedDataset(
+                    entities=empty_frame(ENTITY_SCHEMA),
+                    connections=empty_frame(CONNECTION_SCHEMA),
+                    sources=empty_frame(SOURCE_SCHEMA),
+                    catalog=empty_frame(CATALOG_SCHEMA),
+                ),
+                slices_fetched=0,
+                latest_slice_ts=latest_ts,
+                matched_events=0,
+            )
+
+        # Combine export slices and filter natively in Polars
+        frames: list[pl.DataFrame] = []
+        for ts, df in non_empty_slices:
+            frames.append(df.with_columns(pl.lit(ts).alias("slice_ts")))
+        combined = pl.concat(frames, how="vertical_relaxed")
+
+        filtered = combined.filter(
+            pl.col("source_url").is_not_null()
+            & pl.col("source_url").str.starts_with("http")
+            & (pl.col("num_mentions").fill_null(0) >= gdelt_cfg.min_mentions)
+        )
+
+        if not resolved_filter.is_worldwide:
+            fips_list = list(resolved_filter.country_fips)
+            iso3_list = list(resolved_filter.country_iso3)
+            filtered = filtered.filter(
+                pl.col("geo_fips").is_in(fips_list)
+                | pl.col("actor1_country").is_in(iso3_list)
+                | pl.col("actor2_country").is_in(iso3_list)
+            )
+
+        # Sort by mentions descending and deduplicate per source_url so each news story is one event
+        filtered = (
+            filtered.sort(["num_mentions", "dateadded"], descending=True)
+            .unique(subset=["source_url"], keep="first")
+            .head(gdelt_cfg.max_events * 2)
+        )
+
+        # Apply fine-grained region/city filters if configured
+        selected_rows: list[dict[str, object]] = []
+        urls_by_slice: dict[str, set[str]] = {}
+        for row in filtered.iter_rows(named=True):
+            c_code, c_name, region, city = _parse_gdelt_geo(
+                row["geo_fullname"], row["geo_fips"]
+            )
+            if not resolved_filter.matches_location(
+                country_code=c_code, region=region, city=city
+            ):
+                continue
+            row["parsed_country_code"] = c_code
+            row["parsed_country_name"] = c_name
+            row["parsed_region"] = region
+            row["parsed_city"] = city
+            selected_rows.append(row)
+            urls_by_slice.setdefault(str(row["slice_ts"]), set()).add(
+                str(row["source_url"])
+            )
+            if len(selected_rows) >= gdelt_cfg.max_events:
+                break
+
+        # Fetch matching GKG slices for headlines, people, and organizations
+        gkg_by_url: dict[str, dict[str, str]] = {}
+        if gdelt_cfg.include_gkg_entities and urls_by_slice:
+
+            async def _fetch_gkg(ts: str, urls: set[str]) -> dict[str, dict[str, str]]:
+                async with sem:
+                    raw = await self._download_bytes(
+                        f"{self._base_url}/{ts}.gkg.csv.zip"
+                    )
+                    if not raw:
+                        return {}
+                    return parse_gdelt_gkg_csv(raw, urls)
+
+            gkg_parts = await asyncio.gather(
+                *(_fetch_gkg(ts, urls) for ts, urls in urls_by_slice.items())
+            )
+            for part in gkg_parts:
+                gkg_by_url.update(part)
+
+        dataset = transform_gdelt_rows(
+            selected_rows,
+            gkg_by_url=gkg_by_url,
+            gdelt_cfg=gdelt_cfg,
+            known_by_name=known_by_name,
+            fetched_at=now,
+        )
+        return GdeltFetchResult(
+            dataset=dataset,
+            slices_fetched=len(non_empty_slices),
+            latest_slice_ts=latest_ts,
+            matched_events=len(selected_rows),
+        )
+
+
+def transform_gdelt_rows(
+    event_rows: list[dict[str, object]],
+    *,
+    gkg_by_url: dict[str, dict[str, str]],
+    gdelt_cfg: GdeltSourceConfig,
+    known_by_name: dict[tuple[str, str], str] | None = None,
+    fetched_at: datetime | None = None,
+) -> TransformedDataset:
+    """Normalize filtered GDELT events + GKG people/orgs/places into Caatch Parquet tables."""
+    now = fetched_at or datetime.now(UTC)
+    now_naive = now.replace(tzinfo=None)
+    ingest_date = now.date()
+    name_index = dict(known_by_name or {})
+
+    entity_records: list[dict[str, object]] = []
+    connection_records: list[dict[str, object]] = []
+    source_records: list[dict[str, object]] = []
+    catalog_records: list[dict[str, object]] = []
+    seen_event_clusters: dict[str, str] = {}
+
+    def _resolve_or_create_entity(
+        *,
+        entity_type: str,
+        name: str,
+        source_prefix: str,
+        external_key: str,
+        description: str | None = None,
+        country_code: str | None = None,
+        country_name: str | None = None,
+        region: str | None = None,
+        city: str | None = None,
+        latitude: float | None = None,
+        longitude: float | None = None,
+        place_kind: str | None = None,
+        occurred_at: datetime | None = None,
+    ) -> tuple[str, bool]:
+        """Return (entity_id, is_existing_catalog_match)."""
+        norm = normalize_entity_name(name)
+        existing_id = name_index.get((entity_type, norm))
+        if existing_id is not None:
+            return existing_id, True
+
+        eid = entity_uuid(source_prefix, external_key)
+        name_index[(entity_type, norm)] = eid
+        entity_records.append(
+            {
+                "id": eid,
+                "entity_type": entity_type,
+                "external_id": f"{source_prefix}:{external_key}",
+                "name": name,
+                "description": description,
+                "country_code": country_code,
+                "country_name": country_name,
+                "region": region,
+                "city": city,
+                "latitude": latitude,
+                "longitude": longitude,
+                "place_kind": place_kind,
+                "occurred_at": occurred_at,
+                "ended_at": None,
+                "ingested_at": now_naive,
+                "updated_at": now,
+                "ingest_date": ingest_date,
+            }
+        )
+        return eid, False
+
+    for row in event_rows:
+        source_url = str(row["source_url"])
+        event_ext_id = str(row["event_id"])
+        occurred_at = _parse_gdelt_datetime(
+            str(row["dateadded"]) if row.get("dateadded") else None,
+            str(row["sqldate"]) if row.get("sqldate") else None,
+        )
+        c_code = (
+            str(row["parsed_country_code"]) if row.get("parsed_country_code") else None
+        )
+        c_name = (
+            str(row["parsed_country_name"]) if row.get("parsed_country_name") else None
+        )
+        region = str(row["parsed_region"]) if row.get("parsed_region") else None
+        city = str(row["parsed_city"]) if row.get("parsed_city") else None
+        raw_lat = row.get("geo_lat")
+        raw_lon = row.get("geo_lon")
+        lat = float(raw_lat) if isinstance(raw_lat, (int, float)) else None
+        lon = float(raw_lon) if isinstance(raw_lon, (int, float)) else None
+
+        gkg = gkg_by_url.get(source_url, {})
+        headline = _extract_page_title(gkg.get("extras"))
+        root_code = str(row.get("event_root_code") or "")[:2]
+        action_label = CAMEO_ROOT_LABELS.get(root_code, "Political event")
+
+        actor1 = _clean_text(str(row.get("actor1_name") or ""), max_len=60)
+        actor2 = _clean_text(str(row.get("actor2_name") or ""), max_len=60)
+        loc_display = ", ".join(p for p in (city, c_name) if p)
+
+        if headline:
+            event_name = headline
+        elif actor1 and actor2:
+            event_name = _clean_text(
+                f"{action_label}: {actor1} & {actor2}"
+                + (f" ({loc_display})" if loc_display else "")
+            )
+        elif actor1:
+            event_name = _clean_text(
+                f"{action_label} involving {actor1}"
+                + (f" ({loc_display})" if loc_display else "")
+            )
+        else:
+            event_name = _clean_text(
+                f"{action_label}" + (f" in {loc_display}" if loc_display else "")
+            )
+
+        # Cluster identical headlines on the same day + country into one Event with multiple sources
+        day_str = occurred_at.strftime("%Y-%m-%d") if occurred_at else "unknown"
+        cluster_key = (
+            f"{day_str}|{c_code or ''}|{normalize_entity_name(event_name)[:80]}"
+        )
+        if cluster_key in seen_event_clusters:
+            event_id = seen_event_clusters[cluster_key]
+        else:
+            event_id = entity_uuid("gdelt_event", cluster_key)
+            seen_event_clusters[cluster_key] = event_id
+            desc_parts = [action_label]
+            if loc_display:
+                desc_parts.append(loc_display)
+            mentions = row.get("num_mentions")
+            if isinstance(mentions, int) and mentions > 0:
+                desc_parts.append(f"{mentions} news mentions")
+            event_desc = " · ".join(desc_parts)
+
+            entity_records.append(
+                {
+                    "id": event_id,
+                    "entity_type": "event",
+                    "external_id": f"gdelt:{event_ext_id}",
+                    "name": event_name,
+                    "description": event_desc,
+                    "country_code": c_code,
+                    "country_name": c_name,
+                    "region": region,
+                    "city": city,
+                    "latitude": lat,
+                    "longitude": lon,
+                    "place_kind": None,
+                    "occurred_at": occurred_at,
+                    "ended_at": None,
+                    "ingested_at": now_naive,
+                    "updated_at": now,
+                    "ingest_date": ingest_date,
+                }
+            )
+            catalog_records.append(
+                {
+                    "source_name": "gdelt",
+                    "external_id": f"gdelt:{event_ext_id}",
+                    "entity_id": event_id,
+                    "entity_type": "event",
+                    "revision_id": str(row.get("slice_ts") or ""),
+                    "upstream_modified": day_str,
+                    "content_hash": content_hash(
+                        {
+                            "id": event_id,
+                            "name": event_name,
+                            "country": c_code,
+                            "city": city,
+                        }
+                    ),
+                    "last_fetched_at": now,
+                    "status": "active",
+                }
+            )
+
+        # News article provenance link on the event
+        domain = _domain_label(source_url)
+        source_records.append(
+            {
+                "id": source_uuid("event", event_id, "gdelt_news", source_url),
+                "target_type": "event",
+                "target_id": event_id,
+                "source_name": "gdelt_news",
+                "external_id": event_ext_id,
+                "url": source_url,
+                "title": f"{domain}: {event_name[:120]}",
+                "revision_id": str(row.get("slice_ts") or ""),
+                "fetched_at": now,
+                "ingest_date": ingest_date,
+            }
+        )
+
+        # Link canonical Place entity (city or country)
+        place_name = city or region or c_name
+        if place_name:
+            p_kind = "city" if city else ("region" if region else "country")
+            place_key = f"{c_code or 'XX'}:{p_kind}:{normalize_entity_name(place_name)}"
+            place_id, _ = _resolve_or_create_entity(
+                entity_type="place",
+                name=place_name,
+                source_prefix="gdelt_place",
+                external_key=place_key,
+                description=f"{p_kind.title()} in {c_name}"
+                if c_name and place_name != c_name
+                else c_name,
+                country_code=c_code,
+                country_name=c_name,
+                region=region,
+                city=city,
+                latitude=lat,
+                longitude=lon,
+                place_kind=p_kind,
+            )
+            cid = connection_uuid(event_id, place_id, "LOCATED_IN", None, None)
+            connection_records.append(
+                {
+                    "id": cid,
+                    "source_id": event_id,
+                    "target_id": place_id,
+                    "label": "LOCATED_IN",
+                    "description": "Event location",
+                    "start_time": None,
+                    "end_time": None,
+                    "updated_at": now,
+                    "ingest_date": ingest_date,
+                }
+            )
+
+        # Link named people from GKG to this fresh event (preferring existing Wikidata people!)
+        people_names = _parse_v2_names(
+            gkg.get("v2_persons"),
+            max_items=gdelt_cfg.max_people_per_event,
+            is_person=True,
+        )
+        org_names = _parse_v2_names(
+            gkg.get("v2_orgs"),
+            max_items=gdelt_cfg.max_orgs_per_event,
+            is_person=False,
+        )
+
+        # Create/link organizations mentioned alongside the event
+        org_ids: list[str] = []
+        for org_name in org_names:
+            norm_org = normalize_entity_name(org_name)
+            org_id, matched_existing = _resolve_or_create_entity(
+                entity_type="organization",
+                name=org_name,
+                source_prefix="gdelt_org",
+                external_key=norm_org,
+                description=f"Organization mentioned in {domain} coverage",
+                country_code=c_code,
+                country_name=c_name,
+                region=region,
+                city=city,
+            )
+            org_ids.append(org_id)
+            if not matched_existing:
+                source_records.append(
+                    {
+                        "id": source_uuid(
+                            "organization", org_id, "gdelt_news", source_url
+                        ),
+                        "target_type": "organization",
+                        "target_id": org_id,
+                        "source_name": "gdelt_news",
+                        "external_id": event_ext_id,
+                        "url": source_url,
+                        "title": f"{domain}: {event_name[:120]}",
+                        "revision_id": str(row.get("slice_ts") or ""),
+                        "fetched_at": now,
+                        "ingest_date": ingest_date,
+                    }
+                )
+
+        for person_name in people_names:
+            norm_person = normalize_entity_name(person_name)
+            person_id, matched_existing = _resolve_or_create_entity(
+                entity_type="person",
+                name=person_name,
+                source_prefix="gdelt_person",
+                external_key=norm_person,
+                description=f"Public figure mentioned in {loc_display or 'recent news'} coverage",
+                country_code=c_code,
+                country_name=c_name,
+                region=region,
+                city=city,
+            )
+            # Person ATTENDED / involved in recent Event
+            cid = connection_uuid(person_id, event_id, "ATTENDED", None, None)
+            connection_records.append(
+                {
+                    "id": cid,
+                    "source_id": person_id,
+                    "target_id": event_id,
+                    "label": "ATTENDED",
+                    "description": f"News coverage ({action_label})",
+                    "start_time": None,
+                    "end_time": None,
+                    "updated_at": now,
+                    "ingest_date": ingest_date,
+                }
+            )
+            source_records.append(
+                {
+                    "id": source_uuid("connection", cid, "gdelt_news", source_url),
+                    "target_type": "connection",
+                    "target_id": cid,
+                    "source_name": "gdelt_news",
+                    "external_id": event_ext_id,
+                    "url": source_url,
+                    "title": f"{domain}: {event_name[:120]}",
+                    "revision_id": str(row.get("slice_ts") or ""),
+                    "fetched_at": now,
+                    "ingest_date": ingest_date,
+                }
+            )
+            if not matched_existing:
+                source_records.append(
+                    {
+                        "id": source_uuid(
+                            "person", person_id, "gdelt_news", source_url
+                        ),
+                        "target_type": "person",
+                        "target_id": person_id,
+                        "source_name": "gdelt_news",
+                        "external_id": event_ext_id,
+                        "url": source_url,
+                        "title": f"{domain}: {event_name[:120]}",
+                        "revision_id": str(row.get("slice_ts") or ""),
+                        "fetched_at": now,
+                        "ingest_date": ingest_date,
+                    }
+                )
+
+    entities_df = (
+        pl.DataFrame(entity_records, schema=ENTITY_SCHEMA)
+        .sort("updated_at")
+        .unique(subset=["id"], keep="last")
+        if entity_records
+        else empty_frame(ENTITY_SCHEMA)
+    )
+    connections_df = (
+        pl.DataFrame(connection_records, schema=CONNECTION_SCHEMA)
+        .sort("updated_at")
+        .unique(subset=["id"], keep="last")
+        if connection_records
+        else empty_frame(CONNECTION_SCHEMA)
+    )
+    sources_df = (
+        pl.DataFrame(source_records, schema=SOURCE_SCHEMA)
+        .sort("fetched_at")
+        .unique(subset=["id"], keep="last")
+        if source_records
+        else empty_frame(SOURCE_SCHEMA)
+    )
+    catalog_df = (
+        pl.DataFrame(catalog_records, schema=CATALOG_SCHEMA)
+        .sort("last_fetched_at")
+        .unique(subset=["source_name", "external_id"], keep="last")
+        if catalog_records
+        else empty_frame(CATALOG_SCHEMA)
+    )
+
+    return TransformedDataset(
+        entities=entities_df,
+        connections=connections_df,
+        sources=sources_df,
+        catalog=catalog_df,
+    )

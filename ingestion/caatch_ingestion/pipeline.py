@@ -1,7 +1,7 @@
-"""End-to-end ingestion, offline re-transformation, and incremental refresh workflows."""
+"""Smart incremental ingestion, offline re-transformation, and TTL-aware refresh."""
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +9,7 @@ import polars as pl
 
 from caatch_ingestion.config import FetchConfig, SeedConfig
 from caatch_ingestion.sources.base import WikipediaSummary
+from caatch_ingestion.sources.gdelt import GdeltClient, normalize_entity_name
 from caatch_ingestion.sources.wikidata import (
     EVENT_NEIGHBOR_PROPS,
     ORG_NEIGHBOR_PROPS,
@@ -18,6 +19,7 @@ from caatch_ingestion.sources.wikidata import (
     extract_claim_qids,
 )
 from caatch_ingestion.sources.wikipedia import WikipediaClient
+from caatch_ingestion.state import SyncStateStore
 from caatch_ingestion.storage import ParquetStore
 from caatch_ingestion.transform import (
     PERSON_P31,
@@ -28,15 +30,20 @@ from caatch_ingestion.transform import (
 
 @dataclass
 class IngestResult:
-    raw_snapshot_dir: Path
+    raw_snapshot_dir: Path | None
     dataset: TransformedDataset
     fetched_entity_count: int
+    skipped_cached_count: int
     wikipedia_summary_count: int
+    filter_summary: str = "WORLD"
+    gdelt_slices_fetched: int = 0
+    gdelt_events_count: int = 0
 
 
 @dataclass
 class RefreshResult:
     checked_count: int
+    skipped_fresh_count: int
     changed_count: int
     missing_count: int
     raw_snapshot_dir: Path | None
@@ -89,132 +96,280 @@ def _collect_wiki_titles(
     return titles
 
 
+def _catalog_index(
+    store: ParquetStore,
+) -> tuple[dict[str, str | None], dict[str, tuple[str, str]]]:
+    """Return (qid -> revision_id, qid -> (entity_id, entity_type)) from catalog."""
+    catalog = store.read_catalog()
+    if catalog.height == 0:
+        return {}, {}
+    active = catalog.filter(
+        (pl.col("source_name") == "wikidata") & (pl.col("status") != "missing")
+    )
+    stored_revs: dict[str, str | None] = {}
+    known_entities: dict[str, tuple[str, str]] = {}
+    for row in active.iter_rows(named=True):
+        qid = row["external_id"]
+        stored_revs[qid] = row["revision_id"]
+        known_entities[qid] = (row["entity_id"], row["entity_type"])
+    return stored_revs, known_entities
+
+
+def _known_entities_by_name(store: ParquetStore) -> dict[tuple[str, str], str]:
+    """Build (entity_type, normalized_name) -> entity_id lookup for cross-source linking."""
+    df = store.scan_entities().select("id", "entity_type", "name").collect()
+    lookup: dict[tuple[str, str], str] = {}
+    for row in df.iter_rows(named=True):
+        norm = normalize_entity_name(str(row["name"]))
+        if norm:
+            lookup.setdefault((str(row["entity_type"]), norm), str(row["id"]))
+    return lookup
+
+
 async def run_ingest(
     seed_config: SeedConfig,
     store: ParquetStore,
     *,
+    incremental: bool = True,
+    check_updates: bool = False,
     wikidata_client: WikidataClient | None = None,
     wikipedia_client: WikipediaClient | None = None,
+    gdelt_client: GdeltClient | None = None,
     run_id: str | None = None,
 ) -> IngestResult:
-    """Fetch seed + neighbor entities from Wikidata/Wikipedia and write Parquet tables."""
+    """Fetch new (or full) entities using configured filters into partitioned Parquet.
+
+    Supports composable geographic/temporal filters (`seed_config.filter`) across
+    Wikidata SPARQL discovery and GDELT 2.0 live news feeds, with per-filter
+    watermarks so expanding filters later never loses track of earlier slices.
+    """
     owns_wd = wikidata_client is None
     owns_wp = wikipedia_client is None
+    owns_gdelt = gdelt_client is None
     wd = wikidata_client or WikidataClient(seed_config.fetch)
     wp = wikipedia_client or WikipediaClient(seed_config.fetch)
+    gd = gdelt_client or GdeltClient(seed_config.fetch)
+    sync_state = SyncStateStore(store.state_dir)
+    resolved_filter = seed_config.filter.resolve()
+    sparql_wm_key = f"{seed_config.name}:{resolved_filter.fingerprint()}"
+    gdelt_wm_key = f"gdelt:{resolved_filter.fingerprint()}"
 
     try:
-        # 1. Build seed list and explicit type hints
+        stored_revs, known_entities = _catalog_index(store) if incremental else ({}, {})
+        run_started_at = datetime.now(UTC)
+
+        # 1. Build seed list and explicit type hints (filter + watermark-aware SPARQL)
         seed_types: dict[str, str] = {}
+        sparql_since = (
+            sync_state.get_sparql_watermark(sparql_wm_key) if incremental else None
+        )
         discovered_events = await wd.discover_events_sparql(
-            seed_config.sparql_discovery
+            seed_config.sparql_discovery,
+            modified_since=sparql_since,
+            resolved_filter=resolved_filter,
         )
         for qid in [*seed_config.seed_events, *discovered_events]:
             seed_types[qid] = "event"
         for qid in seed_config.seed_persons:
             seed_types[qid] = "person"
-        for qid in seed_config.seed_organizations:
+        for qid in [
+            *seed_config.seed_organizations,
+            *sorted(resolved_filter.organization_qids),
+        ]:
             seed_types[qid] = "organization"
         for qid in seed_config.seed_places:
             seed_types[qid] = "place"
 
         seed_qids = list(seed_types.keys())
-        if not seed_qids:
+        if not seed_qids and not seed_config.gdelt.enabled:
+            if incremental and known_entities:
+                if seed_config.sparql_discovery.enabled:
+                    sync_state.set_sparql_watermark(sparql_wm_key, run_started_at)
+                return IngestResult(
+                    raw_snapshot_dir=None,
+                    dataset=store.read_dataset(),
+                    fetched_entity_count=0,
+                    skipped_cached_count=len(known_entities),
+                    wikipedia_summary_count=0,
+                    filter_summary=resolved_filter.summary(),
+                )
             raise ValueError("Seed configuration produced zero QIDs to ingest.")
 
-        # 2. Fetch seed entities
-        raw_entities = await wd.fetch_entities(seed_qids)
-        seen_qids: set[str] = set(raw_entities.keys()) | {
-            str(e.get("id")) for e in raw_entities.values() if e.get("id")
-        }
-        role_hints: dict[str, str] = {}
-        remaining_budget = seed_config.fetch.max_neighbor_entities
+        snapshot_dir: Path | None = None
+        fetched_wd_count = 0
+        wikipedia_summary_count = 0
+        skipped_cached = 0
 
-        # 3. Hop 1: hydrate neighbors referenced by seed events / orgs / places
-        if remaining_budget > 0:
-            hop1_props = tuple(
-                dict.fromkeys(
-                    (*EVENT_NEIGHBOR_PROPS, *ORG_NEIGHBOR_PROPS, *PLACE_NEIGHBOR_PROPS)
+        # 2. Separate unseen seeds from already-cataloged seeds
+        if seed_qids:
+            if incremental:
+                new_seed_qids = [q for q in seed_qids if q not in stored_revs]
+                cached_seed_qids = [q for q in seed_qids if q in stored_revs]
+                stale_seed_qids: list[str] = []
+                if check_updates and cached_seed_qids:
+                    revs = await wd.fetch_revisions(cached_seed_qids)
+                    for qid in cached_seed_qids:
+                        info = revs.get(qid)
+                        if info and (
+                            info.missing
+                            or info.redirected_to is not None
+                            or info.revision_id != stored_revs.get(qid)
+                        ):
+                            stale_seed_qids.append(qid)
+                qids_to_fetch = [*new_seed_qids, *stale_seed_qids]
+                skipped_cached = len(cached_seed_qids) - len(stale_seed_qids)
+            else:
+                qids_to_fetch = seed_qids
+                skipped_cached = 0
+
+            if qids_to_fetch:
+                # 3. Fetch only new/stale seed entities
+                raw_entities = await wd.fetch_entities(qids_to_fetch)
+                seen_qids: set[str] = (
+                    set(stored_revs.keys())
+                    | set(raw_entities.keys())
+                    | {str(e.get("id")) for e in raw_entities.values() if e.get("id")}
                 )
-            )
-            hop1_qids = _collect_role_hints_and_neighbors(
-                raw_entities,
-                props=hop1_props,
-                seen=seen_qids,
-                role_hints=role_hints,
-                limit=remaining_budget,
-            )
-            if hop1_qids:
-                hop1_entities = await wd.fetch_entities(hop1_qids)
-                raw_entities.update(hop1_entities)
-                remaining_budget = max(0, remaining_budget - len(hop1_qids))
+                role_hints: dict[str, str] = {}
+                remaining_budget = seed_config.fetch.max_neighbor_entities
 
-        # 4. Hop 2: optionally hydrate memberships & locations of discovered people
-        if seed_config.fetch.hydrate_person_memberships and remaining_budget > 0:
-            person_entities = {
-                qid: ent
-                for qid, ent in raw_entities.items()
-                if "missing" not in ent
-                and (
-                    seed_types.get(qid) == "person"
-                    or bool(set(extract_claim_qids(ent, "P31")) & PERSON_P31)
+                # 4. Hop 1: hydrate unseen neighbors referenced by newly fetched seeds
+                if remaining_budget > 0:
+                    hop1_props = tuple(
+                        dict.fromkeys(
+                            (
+                                *EVENT_NEIGHBOR_PROPS,
+                                *ORG_NEIGHBOR_PROPS,
+                                *PLACE_NEIGHBOR_PROPS,
+                            )
+                        )
+                    )
+                    hop1_qids = _collect_role_hints_and_neighbors(
+                        raw_entities,
+                        props=hop1_props,
+                        seen=seen_qids,
+                        role_hints=role_hints,
+                        limit=remaining_budget,
+                    )
+                    if hop1_qids:
+                        hop1_entities = await wd.fetch_entities(hop1_qids)
+                        raw_entities.update(hop1_entities)
+                        remaining_budget = max(0, remaining_budget - len(hop1_qids))
+
+                # 5. Hop 2: optionally hydrate unseen memberships & locations of newly fetched people
+                if (
+                    seed_config.fetch.hydrate_person_memberships
+                    and remaining_budget > 0
+                ):
+                    person_entities = {
+                        qid: ent
+                        for qid, ent in raw_entities.items()
+                        if "missing" not in ent
+                        and (
+                            seed_types.get(qid) == "person"
+                            or bool(set(extract_claim_qids(ent, "P31")) & PERSON_P31)
+                        )
+                    }
+                    hop2_qids = _collect_role_hints_and_neighbors(
+                        person_entities,
+                        props=PERSON_NEIGHBOR_PROPS,
+                        seen=seen_qids,
+                        role_hints=role_hints,
+                        limit=remaining_budget,
+                    )
+                    if hop2_qids:
+                        hop2_entities = await wd.fetch_entities(hop2_qids)
+                        raw_entities.update(hop2_entities)
+
+                # 6. Enrich newly fetched entities with Wikipedia summaries & permalinks
+                wikipedia_summaries: dict[str, WikipediaSummary] = {}
+                if seed_config.fetch.enrich_wikipedia:
+                    titles = _collect_wiki_titles(
+                        raw_entities, seed_config.fetch.language
+                    )
+                    if titles:
+                        wikipedia_summaries = await wp.fetch_summaries(titles)
+
+                # 7. Persist immutable raw delta snapshot on disk
+                snapshot_dir = store.save_raw_snapshot(
+                    "wikidata",
+                    raw_entities,
+                    wikipedia_summaries,
+                    metadata={
+                        "mode": "ingest_incremental" if incremental else "ingest_full",
+                        "seed_name": seed_config.name,
+                        "filter": resolved_filter.summary(),
+                        "language": seed_config.fetch.language,
+                        "seed_types": seed_types,
+                        "role_hints": role_hints,
+                    },
+                    run_id=run_id,
                 )
-            }
-            hop2_qids = _collect_role_hints_and_neighbors(
-                person_entities,
-                props=PERSON_NEIGHBOR_PROPS,
-                seen=seen_qids,
-                role_hints=role_hints,
-                limit=remaining_budget,
+
+                # 8. Polars transform (linking against known_entities) + append-only Parquet write
+                transformed = transform_wikidata_snapshot(
+                    raw_entities,
+                    wikipedia_summaries=wikipedia_summaries,
+                    seed_types=seed_types,
+                    role_hints=role_hints,
+                    known_entities=known_entities if incremental else None,
+                    language=seed_config.fetch.language,
+                    fetched_at=datetime.now(UTC),
+                )
+                store.append_batch(transformed, run_id=snapshot_dir.name)
+                fetched_wd_count = len(raw_entities)
+                wikipedia_summary_count = len(wikipedia_summaries)
+
+            if seed_config.sparql_discovery.enabled:
+                sync_state.set_sparql_watermark(sparql_wm_key, run_started_at)
+
+        # 9. Optional GDELT 2.0 filtered live news events + GKG entities
+        gdelt_slices = 0
+        gdelt_events = 0
+        if seed_config.gdelt.enabled:
+            after_ts = (
+                sync_state.get_gdelt_watermark(gdelt_wm_key) if incremental else None
             )
-            if hop2_qids:
-                hop2_entities = await wd.fetch_entities(hop2_qids)
-                raw_entities.update(hop2_entities)
+            known_by_name = _known_entities_by_name(store)
+            gdelt_res = await gd.fetch_filtered_dataset(
+                seed_config.gdelt,
+                resolved_filter,
+                after_ts=after_ts,
+                known_by_name=known_by_name,
+                fetched_at=datetime.now(UTC),
+            )
+            gdelt_slices = gdelt_res.slices_fetched
+            gdelt_events = gdelt_res.matched_events
+            if (
+                gdelt_res.dataset.entities.height > 0
+                or gdelt_res.dataset.connections.height > 0
+                or gdelt_res.dataset.sources.height > 0
+            ):
+                gdelt_run_id = (
+                    f"{run_id or datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}_gdelt"
+                )
+                store.append_batch(gdelt_res.dataset, run_id=gdelt_run_id)
+            if gdelt_res.latest_slice_ts:
+                sync_state.set_gdelt_watermark(gdelt_wm_key, gdelt_res.latest_slice_ts)
 
-        # 5. Enrich with Wikipedia summaries & revision permalinks
-        wikipedia_summaries: dict[str, WikipediaSummary] = {}
-        if seed_config.fetch.enrich_wikipedia:
-            titles = _collect_wiki_titles(raw_entities, seed_config.fetch.language)
-            if titles:
-                wikipedia_summaries = await wp.fetch_summaries(titles)
-
-        # 6. Persist immutable raw snapshot on disk
-        snapshot_dir = store.save_raw_snapshot(
-            "wikidata",
-            raw_entities,
-            wikipedia_summaries,
-            metadata={
-                "mode": "ingest",
-                "seed_name": seed_config.name,
-                "language": seed_config.fetch.language,
-                "seed_types": seed_types,
-                "role_hints": role_hints,
-            },
-            run_id=run_id,
-        )
-
-        # 7. Polars transform + append-only Hive-partitioned Parquet batch write
-        transformed = transform_wikidata_snapshot(
-            raw_entities,
-            wikipedia_summaries=wikipedia_summaries,
-            seed_types=seed_types,
-            role_hints=role_hints,
-            language=seed_config.fetch.language,
-            fetched_at=datetime.now(UTC),
-        )
-        merged = store.append_batch(transformed, run_id=snapshot_dir.name)
-
+        merged = store.read_dataset()
         return IngestResult(
             raw_snapshot_dir=snapshot_dir,
             dataset=merged,
-            fetched_entity_count=len(raw_entities),
-            wikipedia_summary_count=len(wikipedia_summaries),
+            fetched_entity_count=fetched_wd_count,
+            skipped_cached_count=skipped_cached,
+            wikipedia_summary_count=wikipedia_summary_count,
+            filter_summary=resolved_filter.summary(),
+            gdelt_slices_fetched=gdelt_slices,
+            gdelt_events_count=gdelt_events,
         )
     finally:
         if owns_wd:
             await wd.aclose()
         if owns_wp:
             await wp.aclose()
+        if owns_gdelt:
+            await gd.aclose()
 
 
 def run_transform(
@@ -249,16 +404,22 @@ async def run_refresh(
     fetch_config: FetchConfig,
     store: ParquetStore,
     *,
+    stale_after_days: float | None = None,
     force: bool = False,
     wikidata_client: WikidataClient | None = None,
     wikipedia_client: WikipediaClient | None = None,
     run_id: str | None = None,
 ) -> RefreshResult:
-    """Check catalog revisions via Wikidata `props=info` and refresh only stale QIDs."""
+    """Check catalog revisions via Wikidata `props=info` and refresh only stale QIDs.
+
+    When `stale_after_days` is set (and `force=False`), skips revision checks for
+    entities fetched more recently than the TTL threshold.
+    """
     catalog = store.read_catalog()
     if catalog.height == 0:
         return RefreshResult(
             checked_count=0,
+            skipped_fresh_count=0,
             changed_count=0,
             missing_count=0,
             raw_snapshot_dir=None,
@@ -271,18 +432,40 @@ async def run_refresh(
     if active_rows.height == 0:
         return RefreshResult(
             checked_count=0,
+            skipped_fresh_count=0,
             changed_count=0,
             missing_count=0,
             raw_snapshot_dir=None,
             dataset=store.read_dataset(),
         )
 
-    tracked: dict[str, tuple[str | None, str, str]] = {}
+    now = datetime.now(UTC)
+    cutoff = (
+        now - timedelta(days=stale_after_days)
+        if stale_after_days is not None and not force
+        else None
+    )
+
+    all_tracked: dict[str, tuple[str | None, str, str]] = {}
+    qids_to_check: list[str] = []
+    skipped_fresh = 0
     for row in active_rows.iter_rows(named=True):
-        tracked[row["external_id"]] = (
-            row["revision_id"],
-            row["entity_id"],
-            row["entity_type"],
+        qid = row["external_id"]
+        all_tracked[qid] = (row["revision_id"], row["entity_id"], row["entity_type"])
+        last_fetched: datetime | None = row["last_fetched_at"]
+        if cutoff is not None and last_fetched is not None and last_fetched >= cutoff:
+            skipped_fresh += 1
+        else:
+            qids_to_check.append(qid)
+
+    if not qids_to_check:
+        return RefreshResult(
+            checked_count=0,
+            skipped_fresh_count=skipped_fresh,
+            changed_count=0,
+            missing_count=0,
+            raw_snapshot_dir=None,
+            dataset=store.read_dataset(),
         )
 
     owns_wd = wikidata_client is None
@@ -291,10 +474,11 @@ async def run_refresh(
     wp = wikipedia_client or WikipediaClient(fetch_config)
 
     try:
-        revisions = await wd.fetch_revisions(list(tracked.keys()))
+        revisions = await wd.fetch_revisions(qids_to_check)
         changed_qids: list[str] = []
         missing_count = 0
-        for qid, (stored_rev, _, _) in tracked.items():
+        for qid in qids_to_check:
+            stored_rev, _, _ = all_tracked[qid]
             info = revisions.get(qid)
             if info is None:
                 continue
@@ -310,7 +494,8 @@ async def run_refresh(
 
         if not changed_qids:
             return RefreshResult(
-                checked_count=len(tracked),
+                checked_count=len(qids_to_check),
+                skipped_fresh_count=skipped_fresh,
                 changed_count=0,
                 missing_count=0,
                 raw_snapshot_dir=None,
@@ -324,8 +509,10 @@ async def run_refresh(
             if titles:
                 wikipedia_summaries = await wp.fetch_summaries(titles)
 
-        seed_types = {qid: etype for qid, (_, _, etype) in tracked.items()}
-        known_entities = {qid: (eid, etype) for qid, (_, eid, etype) in tracked.items()}
+        seed_types = {qid: etype for qid, (_, _, etype) in all_tracked.items()}
+        known_entities = {
+            qid: (eid, etype) for qid, (_, eid, etype) in all_tracked.items()
+        }
 
         snapshot_id = (
             run_id or f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}_refresh"
@@ -353,7 +540,8 @@ async def run_refresh(
         merged = store.append_batch(transformed, run_id=snapshot_dir.name)
 
         return RefreshResult(
-            checked_count=len(tracked),
+            checked_count=len(qids_to_check),
+            skipped_fresh_count=skipped_fresh,
             changed_count=len(changed_qids),
             missing_count=missing_count,
             raw_snapshot_dir=snapshot_dir,

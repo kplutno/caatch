@@ -139,3 +139,54 @@ async def test_source_reference_endpoints_and_cascade_delete(
     assert del_resp.status_code == 200
     after_del = await client.get(f"/api/entities/{ev['id']}/sources")
     assert after_del.json() == []
+
+
+async def test_events_freshness_sort_and_inline_sources(
+    client: AsyncClient, db_session: AsyncSession
+):
+    old_ev = (
+        await client.post(
+            "/api/events",
+            json={"name": "Treaty of Versailles", "occurred_at": "1919-06-28T00:00:00"},
+        )
+    ).json()
+    new_ev = (
+        await client.post(
+            "/api/events",
+            json={
+                "name": "Yalta Conference",
+                "occurred_at": "1945-02-04T00:00:00",
+                "ended_at": "1945-02-11T00:00:00",
+            },
+        )
+    ).json()
+    assert new_ev["ended_at"] == "1945-02-11T00:00:00"
+    undated_ev = (
+        await client.post("/api/events", json={"name": "Undated Event"})
+    ).json()
+
+    db_session.add(
+        SourceReference(
+            id=uuid.uuid4(),
+            target_type="event",
+            target_id=uuid.UUID(new_ev["id"]),
+            source_name="wikipedia",
+            external_id="Maastricht Treaty",
+            url="https://en.wikipedia.org/wiki/Maastricht_Treaty",
+            title="Wikipedia: Maastricht Treaty",
+            revision_id="555",
+            fetched_at=datetime(2026, 12, 28, 12, 0, 0),
+        )
+    )
+    await db_session.commit()
+
+    resp = await client.get("/api/events?sort=freshness&include_sources=true")
+    assert resp.status_code == 200
+    items = resp.json()["items"]
+    assert [x["id"] for x in items] == [new_ev["id"], old_ev["id"], undated_ev["id"]]
+    assert len(items[0]["sources"]) == 1
+    assert (
+        items[0]["sources"][0]["url"]
+        == "https://en.wikipedia.org/wiki/Maastricht_Treaty"
+    )
+    assert items[1]["sources"] == []

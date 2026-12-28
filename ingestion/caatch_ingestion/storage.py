@@ -48,8 +48,20 @@ def _parquet_files_under(root: Path) -> list[Path]:
 
 
 def _cast_to_schema(lf: pl.LazyFrame, schema: dict[str, pl.DataType]) -> pl.LazyFrame:
-    """Normalize scanned Hive partition columns back to exact schema dtypes."""
-    exprs = [pl.col(col_name).cast(dtype) for col_name, dtype in schema.items()]
+    """Normalize scanned Hive partition columns back to exact schema dtypes.
+
+    Adds typed null literals for any newly introduced schema columns missing from
+    older Parquet partitions so schema evolution stays backward-compatible.
+    """
+    existing_cols = set(lf.collect_schema().names())
+    exprs = [
+        (
+            pl.col(col_name).cast(dtype)
+            if col_name in existing_cols
+            else pl.lit(None).cast(dtype).alias(col_name)
+        )
+        for col_name, dtype in schema.items()
+    ]
     return lf.select(exprs)
 
 
@@ -208,9 +220,21 @@ class ParquetStore:
         if not files:
             return empty_frame(ENTITY_SCHEMA).lazy()
 
+        entity_file_schema = {
+            k: v
+            for k, v in ENTITY_SCHEMA.items()
+            if k not in {"entity_type", "ingest_date"}
+        }
         lf = pl.scan_parquet(
             str(self.entities_dir / "**" / "*.parquet"),
             hive_partitioning=True,
+            schema=entity_file_schema,
+            hive_schema={
+                "entity_type": ENTITY_SCHEMA["entity_type"],
+                "ingest_date": ENTITY_SCHEMA["ingest_date"],
+            },
+            missing_columns="insert",
+            extra_columns="ignore",
         )
         lf = _cast_to_schema(lf, ENTITY_SCHEMA)
 
@@ -237,9 +261,16 @@ class ParquetStore:
         if not files:
             return empty_frame(CONNECTION_SCHEMA).lazy()
 
+        conn_file_schema = {
+            k: v for k, v in CONNECTION_SCHEMA.items() if k != "ingest_date"
+        }
         lf = pl.scan_parquet(
             str(self.connections_dir / "**" / "*.parquet"),
             hive_partitioning=True,
+            schema=conn_file_schema,
+            hive_schema={"ingest_date": CONNECTION_SCHEMA["ingest_date"]},
+            missing_columns="insert",
+            extra_columns="ignore",
         )
         lf = _cast_to_schema(lf, CONNECTION_SCHEMA)
         if ingest_date is not None:
@@ -265,9 +296,16 @@ class ParquetStore:
         if not files:
             return empty_frame(SOURCE_SCHEMA).lazy()
 
+        source_file_schema = {
+            k: v for k, v in SOURCE_SCHEMA.items() if k != "ingest_date"
+        }
         lf = pl.scan_parquet(
             str(self.sources_dir / "**" / "*.parquet"),
             hive_partitioning=True,
+            schema=source_file_schema,
+            hive_schema={"ingest_date": SOURCE_SCHEMA["ingest_date"]},
+            missing_columns="insert",
+            extra_columns="ignore",
         )
         lf = _cast_to_schema(lf, SOURCE_SCHEMA)
         if ingest_date is not None:

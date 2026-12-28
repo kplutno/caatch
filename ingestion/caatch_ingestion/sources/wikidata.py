@@ -2,11 +2,13 @@
 
 import asyncio
 from collections.abc import Iterable, Sequence
+from datetime import UTC, datetime
 from typing import Any, Self
 
 import httpx
 
 from caatch_ingestion.config import FetchConfig, SparqlDiscoveryConfig
+from caatch_ingestion.filters import ResolvedFilter
 from caatch_ingestion.sources.base import RevisionInfo
 
 WIKIDATA_API_URL = "https://www.wikidata.org/w/api.php"
@@ -65,18 +67,76 @@ def extract_claim_qids(
     return qids
 
 
-def build_event_discovery_sparql(cfg: SparqlDiscoveryConfig) -> str:
-    """Build a bounded SPARQL query discovering historical political events."""
-    values = " ".join(f"wd:{qid}" for qid in cfg.event_classes)
+def build_event_discovery_sparql(
+    cfg: SparqlDiscoveryConfig,
+    *,
+    modified_since: datetime | None = None,
+    event_class: str | None = None,
+    limit: int | None = None,
+    country_qids: Sequence[str] | None = None,
+    organization_qids: Sequence[str] | None = None,
+    start_year: int | None = None,
+    end_year: int | None = None,
+) -> str:
+    """Build a bounded SPARQL query discovering historical or recent political events.
+
+    Supports optional country (`P17`) and organization (`P710`/`P664`) filter pushdown,
+    per-class scoping for fast Blazegraph execution, and `schema:dateModified` watermarks.
+    """
+    if event_class:
+        cls_clause = f"  ?event wdt:P31 wd:{event_class} ."
+    else:
+        values = " ".join(f"wd:{qid}" for qid in cfg.event_classes)
+        cls_clause = f"  VALUES ?cls {{ {values} }}\n  ?event wdt:P31 ?cls ."
+
+    eff_start = start_year if start_year is not None else cfg.start_year
+    eff_end = end_year if end_year is not None else cfg.end_year
+
+    date_clause = ""
+    if eff_start is not None or eff_end is not None:
+        filters: list[str] = []
+        if eff_start is not None:
+            filters.append(f"YEAR(?date) >= {eff_start}")
+        if eff_end is not None:
+            filters.append(f"YEAR(?date) <= {eff_end}")
+        date_clause = (
+            f"\n  ?event wdt:P585|wdt:P580 ?date .\n  FILTER({' && '.join(filters)})"
+        )
+
+    geo_clause = ""
+    if country_qids:
+        c_values = " ".join(f"wd:{qid}" for qid in country_qids)
+        geo_clause = (
+            f"\n  VALUES ?country {{ {c_values} }}\n  ?event wdt:P17 ?country ."
+        )
+
+    org_clause = ""
+    if organization_qids:
+        o_values = " ".join(f"wd:{qid}" for qid in organization_qids)
+        org_clause = (
+            f"\n  VALUES ?org {{ {o_values} }}\n  ?event wdt:P710|wdt:P664 ?org ."
+        )
+
+    participant_clause = (
+        "\n  ?event wdt:P710 ?participant ."
+        if cfg.require_participants and not organization_qids
+        else ""
+    )
+
+    modified_clause = ""
+    if modified_since is not None:
+        iso_ts = modified_since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        modified_clause = (
+            "\n  ?event schema:dateModified ?modified ."
+            f'\n  FILTER(?modified >= "{iso_ts}"^^xsd:dateTime)'
+        )
+
+    effective_limit = limit if limit is not None else cfg.limit
     return f"""
 SELECT DISTINCT ?event WHERE {{
-  VALUES ?cls {{ {values} }}
-  ?event wdt:P31 ?cls .
-  ?event wdt:P585 ?date .
-  FILTER(YEAR(?date) >= {cfg.start_year} && YEAR(?date) <= {cfg.end_year})
-  ?event wdt:P710 ?participant .
+{cls_clause}{geo_clause}{org_clause}{date_clause}{participant_clause}{modified_clause}
 }}
-LIMIT {cfg.limit}
+LIMIT {effective_limit}
 """.strip()
 
 
@@ -155,25 +215,91 @@ class WikidataClient:
             raise last_exc
         raise RuntimeError(f"Failed to fetch JSON from {url}")
 
-    async def discover_events_sparql(self, cfg: SparqlDiscoveryConfig) -> list[str]:
-        """Run the bounded SPARQL discovery query and return event QIDs."""
+    async def discover_events_sparql(
+        self,
+        cfg: SparqlDiscoveryConfig,
+        *,
+        modified_since: datetime | None = None,
+        resolved_filter: ResolvedFilter | None = None,
+    ) -> list[str]:
+        """Run filter-aware per-class bounded SPARQL discovery queries."""
         if not cfg.enabled or not cfg.event_classes:
             return []
-        query = build_event_discovery_sparql(cfg)
-        payload = await self._get_json(
-            self._sparql_url,
-            params={"query": query, "format": "json"},
-            extra_headers={"Accept": "application/sparql-results+json"},
+
+        country_qids: list[str] | None = None
+        org_qids: list[str] | None = None
+        start_year = cfg.start_year
+        end_year = cfg.end_year
+
+        if resolved_filter is not None:
+            if not resolved_filter.is_worldwide and resolved_filter.country_qids:
+                country_qids = sorted(resolved_filter.country_qids)
+            if resolved_filter.organization_qids:
+                org_qids = sorted(resolved_filter.organization_qids)
+            if resolved_filter.start_year is not None:
+                start_year = resolved_filter.start_year
+            if resolved_filter.end_year is not None:
+                end_year = resolved_filter.end_year
+
+        per_class_limit = max(
+            1, (cfg.limit + len(cfg.event_classes) - 1) // len(cfg.event_classes)
         )
-        bindings = payload.get("results", {}).get("bindings", [])
         qids: list[str] = []
         seen: set[str] = set()
-        for row in bindings:
-            uri = row.get("event", {}).get("value", "")
-            qid = uri.rsplit("/", 1)[-1]
-            if qid.startswith("Q") and qid not in seen:
-                seen.add(qid)
-                qids.append(qid)
+
+        async def _run_query(query: str) -> None:
+            try:
+                payload = await self._get_json(
+                    self._sparql_url,
+                    params={"query": query, "format": "json"},
+                    extra_headers={"Accept": "application/sparql-results+json"},
+                )
+            except (httpx.HTTPError, httpx.TimeoutException):
+                return
+            bindings = payload.get("results", {}).get("bindings", [])
+            for row in bindings:
+                uri = row.get("event", {}).get("value", "")
+                qid = uri.rsplit("/", 1)[-1]
+                if qid.startswith("Q") and qid not in seen:
+                    seen.add(qid)
+                    qids.append(qid)
+                    if len(qids) >= cfg.limit:
+                        break
+
+        # 1. Discover events matching scoped countries (or worldwide if unrestricted)
+        for idx, event_cls in enumerate(cfg.event_classes):
+            if len(qids) >= cfg.limit:
+                break
+            if idx > 0 and self._cfg.request_delay_seconds > 0:
+                await asyncio.sleep(self._cfg.request_delay_seconds)
+            remaining = cfg.limit - len(qids)
+            query = build_event_discovery_sparql(
+                cfg,
+                modified_since=modified_since,
+                event_class=event_cls,
+                limit=min(per_class_limit, remaining),
+                country_qids=country_qids,
+                start_year=start_year,
+                end_year=end_year,
+            )
+            await _run_query(query)
+
+        # 2. Discover supranational/bloc events (e.g., EU, NATO, UN) where P17 may be omitted
+        if org_qids and len(qids) < cfg.limit:
+            org_limit = min(max(50, cfg.limit // 4), cfg.limit - len(qids))
+            if self._cfg.request_delay_seconds > 0:
+                await asyncio.sleep(self._cfg.request_delay_seconds)
+            org_query = build_event_discovery_sparql(
+                cfg,
+                modified_since=modified_since,
+                event_class=None,
+                limit=org_limit,
+                organization_qids=org_qids,
+                start_year=start_year,
+                end_year=end_year,
+            )
+            await _run_query(org_query)
+
         return qids
 
     async def fetch_entities(
@@ -182,72 +308,90 @@ class WikidataClient:
         *,
         props: str = "info|labels|descriptions|claims|sitelinks",
     ) -> dict[str, dict[str, Any]]:
-        """Batch-fetch full Wikidata entities via wbgetentities (up to 50/req)."""
+        """Concurrently batch-fetch full Wikidata entities via wbgetentities (up to 50/req)."""
         unique_qids = list(dict.fromkeys(q.strip() for q in qids if q.strip()))
-        results: dict[str, dict[str, Any]] = {}
+        batches = list(_chunks(unique_qids, self._cfg.wikidata_batch_size))
+        if not batches:
+            return {}
+
         lang = self._cfg.language
         sitefilter = f"{lang}wiki"
+        sem = asyncio.Semaphore(self._cfg.wikidata_concurrency)
 
-        for idx, batch in enumerate(
-            _chunks(unique_qids, self._cfg.wikidata_batch_size)
-        ):
-            if idx > 0 and self._cfg.request_delay_seconds > 0:
-                await asyncio.sleep(self._cfg.request_delay_seconds)
-            payload = await self._get_json(
-                self._api_url,
-                params={
-                    "action": "wbgetentities",
-                    "format": "json",
-                    "ids": "|".join(batch),
-                    "props": props,
-                    "languages": lang,
-                    "sitefilter": sitefilter,
-                    "redirects": "yes",
-                },
-            )
-            entities = payload.get("entities", {})
-            for qid, entity_data in entities.items():
-                if isinstance(entity_data, dict):
-                    results[qid] = entity_data
+        async def _fetch_batch(batch: list[str]) -> dict[str, dict[str, Any]]:
+            async with sem:
+                if self._cfg.request_delay_seconds > 0:
+                    await asyncio.sleep(self._cfg.request_delay_seconds)
+                payload = await self._get_json(
+                    self._api_url,
+                    params={
+                        "action": "wbgetentities",
+                        "format": "json",
+                        "ids": "|".join(batch),
+                        "props": props,
+                        "languages": lang,
+                        "sitefilter": sitefilter,
+                        "redirects": "yes",
+                    },
+                )
+                out: dict[str, dict[str, Any]] = {}
+                for qid, entity_data in payload.get("entities", {}).items():
+                    if isinstance(entity_data, dict):
+                        out[qid] = entity_data
+                return out
+
+        batch_results = await asyncio.gather(*(_fetch_batch(b) for b in batches))
+        results: dict[str, dict[str, Any]] = {}
+        for part in batch_results:
+            results.update(part)
         return results
 
     async def fetch_revisions(self, qids: Sequence[str]) -> dict[str, RevisionInfo]:
-        """Lightweight batch revision check via wbgetentities?props=info."""
+        """Concurrently batch-check revisions via wbgetentities?props=info."""
         unique_qids = list(dict.fromkeys(q.strip() for q in qids if q.strip()))
-        revisions: dict[str, RevisionInfo] = {}
+        batches = list(_chunks(unique_qids, self._cfg.wikidata_batch_size))
+        if not batches:
+            return {}
 
-        for idx, batch in enumerate(
-            _chunks(unique_qids, self._cfg.wikidata_batch_size)
-        ):
-            if idx > 0 and self._cfg.request_delay_seconds > 0:
-                await asyncio.sleep(self._cfg.request_delay_seconds)
-            payload = await self._get_json(
-                self._api_url,
-                params={
-                    "action": "wbgetentities",
-                    "format": "json",
-                    "ids": "|".join(batch),
-                    "props": "info",
-                    "redirects": "yes",
-                },
-            )
-            entities = payload.get("entities", {})
-            for requested_qid, entity_data in entities.items():
-                if not isinstance(entity_data, dict):
-                    continue
-                is_missing = "missing" in entity_data
-                canonical_id = entity_data.get("id", requested_qid)
-                redirected_to = (
-                    canonical_id
-                    if not is_missing and canonical_id != requested_qid
-                    else None
+        sem = asyncio.Semaphore(self._cfg.wikidata_concurrency)
+
+        async def _fetch_rev_batch(batch: list[str]) -> dict[str, RevisionInfo]:
+            async with sem:
+                if self._cfg.request_delay_seconds > 0:
+                    await asyncio.sleep(self._cfg.request_delay_seconds)
+                payload = await self._get_json(
+                    self._api_url,
+                    params={
+                        "action": "wbgetentities",
+                        "format": "json",
+                        "ids": "|".join(batch),
+                        "props": "info",
+                        "redirects": "yes",
+                    },
                 )
-                lastrevid = entity_data.get("lastrevid")
-                revisions[requested_qid] = RevisionInfo(
-                    external_id=requested_qid,
-                    revision_id=str(lastrevid) if lastrevid is not None else None,
-                    modified=entity_data.get("modified"),
-                    missing=is_missing,
-                    redirected_to=redirected_to,
-                )
+                out: dict[str, RevisionInfo] = {}
+                for requested_qid, entity_data in payload.get("entities", {}).items():
+                    if not isinstance(entity_data, dict):
+                        continue
+                    is_missing = "missing" in entity_data
+                    canonical_id = entity_data.get("id", requested_qid)
+                    redirected_to = (
+                        canonical_id
+                        if not is_missing and canonical_id != requested_qid
+                        else None
+                    )
+                    lastrevid = entity_data.get("lastrevid")
+                    out[requested_qid] = RevisionInfo(
+                        external_id=requested_qid,
+                        revision_id=str(lastrevid) if lastrevid is not None else None,
+                        modified=entity_data.get("modified"),
+                        missing=is_missing,
+                        redirected_to=redirected_to,
+                    )
+                return out
+
+        batch_results = await asyncio.gather(*(_fetch_rev_batch(b) for b in batches))
+        revisions: dict[str, RevisionInfo] = {}
+        for part in batch_results:
+            revisions.update(part)
         return revisions

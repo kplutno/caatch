@@ -97,11 +97,12 @@ helm upgrade --install caatch ./k8s \
   --set backend.image.tag=$TAG \
   --set frontend.image.tag=$TAG
 
-# Automatically expose ports in dev environment
+# Automatically expose ports and load local Parquet data in dev environment ONLY.
+# In staging and prod, database seeding/loading must always be executed manually.
 if [ "$ENV" = "dev" ] && [ -z "$CI" ]; then
   echo "Waiting for deployments to be fully ready before mapping ports..."
-  kubectl rollout status deployment/caatch-backend --timeout=60s
-  kubectl rollout status deployment/caatch-frontend --timeout=60s
+  kubectl rollout status deployment/caatch-backend --timeout=120s
+  kubectl rollout status deployment/caatch-frontend --timeout=120s
 
   echo "Exposing services on local ports..."
   # Terminate any existing port-forwarding to prevent port conflicts
@@ -111,6 +112,39 @@ if [ "$ENV" = "dev" ] && [ -z "$CI" ]; then
   # Start port forwarding in the background with nohup to survive shell session exit
   nohup kubectl port-forward svc/caatch-frontend 3000:3000 --address 0.0.0.0 >/dev/null 2>&1 &
   nohup kubectl port-forward svc/caatch-backend 8000:8000 --address 0.0.0.0 >/dev/null 2>&1 &
+
+  # Wait until backend finishes Alembic migrations and serves /api/health
+  for _ in $(seq 1 30); do
+    if curl -sf http://localhost:8000/api/health >/dev/null 2>&1; then
+      break
+    fi
+    sleep 1
+  done
+
+  if [ -d "data/processed" ] && command -v poetry >/dev/null 2>&1; then
+    echo "Loading local Parquet dataset into dev CockroachDB (dev-only)..."
+    pgrep -f "port-forward svc/caatch-cockroach" | xargs kill -9 2>/dev/null || true
+    kubectl port-forward svc/caatch-cockroach 26257:26257 >/dev/null 2>&1 &
+    CRDB_PF_PID=$!
+
+    for _ in $(seq 1 15); do
+      if (echo >/dev/tcp/127.0.0.1/26257) 2>/dev/null; then
+        break
+      fi
+      sleep 1
+    done
+
+    LOAD_FLAGS=""
+    if [ "$CLEAN" = true ]; then
+      LOAD_FLAGS="--full"
+    fi
+    (cd ingestion && poetry run caatch-ingest load --database-url "cockroachdb+asyncpg://root@localhost:26257/caatch" $LOAD_FLAGS)
+    kill "$CRDB_PF_PID" 2>/dev/null || true
+
+    echo "Recomputing freshness-weighted relevance scores..."
+    curl -sf -X POST http://localhost:8000/api/system/recompute-scores >/dev/null || true
+  fi
+
   echo "Services mapped: Frontend at http://localhost:3000 and Backend at http://localhost:8000"
 fi
 

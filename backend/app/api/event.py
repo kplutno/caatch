@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api._entity_crud import (
+    SortOrder,
     create_typed_entity,
     delete_typed_entity,
     get_typed_entity,
@@ -31,8 +32,18 @@ async def create_event(
 async def read_events(
     session: Annotated[AsyncSession, Depends(get_session)],
     search: str | None = None,
+    scope: str | None = None,
+    country: str | None = None,
+    region: str | None = None,
+    city: str | None = None,
     occurred_from: datetime | None = None,
     occurred_to: datetime | None = None,
+    sort: Annotated[
+        SortOrder, Query(description="Sort order: 'name' or 'freshness'")
+    ] = "name",
+    include_sources: Annotated[
+        bool, Query(description="Include clickable provenance source links")
+    ] = False,
     cursor: str | None = None,
     page: int = Query(default=1, ge=1, description="1-based page number"),
     page_size: int = Query(default=20, ge=1, le=200, description="Items per page"),
@@ -42,8 +53,14 @@ async def read_events(
         EntityType.event,
         EventRead,
         search=search,
+        scope=scope,
+        country=country,
+        region=region,
+        city=city,
         occurred_from=occurred_from,
         occurred_to=occurred_to,
+        sort=sort,
+        include_sources=include_sources,
         page=page,
         page_size=page_size,
         cursor=cursor,

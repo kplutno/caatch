@@ -8,6 +8,7 @@ from urllib.parse import quote
 
 import polars as pl
 
+from caatch_ingestion.geo import resolve_country
 from caatch_ingestion.ids import (
     connection_uuid,
     content_hash,
@@ -53,31 +54,54 @@ EVENT_P31: set[str] = {
     "Q11425",  # agreement / accord
 }
 
-PLACE_P31: set[str] = {
+COUNTRY_PLACE_P31: set[str] = {
     "Q6256",  # country
     "Q3624078",  # sovereign state
     "Q3024240",  # historical country
     "Q7275",  # state
+}
+
+REGION_PLACE_P31: set[str] = {
+    "Q82794",  # geographic region
+    "Q35657",  # U.S. state
+    "Q10864048",  # first-level administrative division
+    "Q150093",  # voivodeship of Poland
+    "Q1221156",  # federated state of Germany
+    "Q36784",  # region of France
+    "Q16110",  # region of Italy
+    "Q11828004",  # province
+    "Q5107",  # continent
+}
+
+CITY_PLACE_P31: set[str] = {
     "Q515",  # city
     "Q5119",  # capital city
     "Q1549591",  # big city
     "Q3957",  # town
     "Q532",  # village
-    "Q82794",  # geographic region
-    "Q2221906",  # geographic location
-    "Q35657",  # U.S. state
-    "Q10864048",  # first-level administrative division
     "Q486972",  # human settlement
-    "Q23442",  # island
-    "Q5107",  # continent
     "Q1637706",  # city with millions of inhabitants
     "Q200250",  # metropolis
     "Q2989454",  # federal city / autonomous city
     "Q15284",  # municipality
+}
+
+VENUE_PLACE_P31: set[str] = {
     "Q41176",  # building / venue
     "Q16560",  # palace
     "Q57660343",  # resort / retreat
 }
+
+PLACE_P31: set[str] = (
+    COUNTRY_PLACE_P31
+    | REGION_PLACE_P31
+    | CITY_PLACE_P31
+    | VENUE_PLACE_P31
+    | {
+        "Q2221906",  # geographic location
+        "Q23442",  # island
+    }
+)
 
 ORGANIZATION_P31: set[str] = {
     "Q43229",  # organization
@@ -115,12 +139,19 @@ RELATION_MAPPINGS: tuple[tuple[str, str, str, str], ...] = (
     ("P19", "LOCATED_IN", "forward", "Place of birth"),
 )
 
-# Wikidata time properties used to populate `occurred_at` per entity type
+# Wikidata time properties used to populate `occurred_at` and `ended_at` per entity type
 OCCURRED_AT_PROPS: dict[str, tuple[str, ...]] = {
-    "event": ("P585", "P580", "P571"),
+    "event": ("P580", "P585", "P571"),
     "person": ("P569",),
     "organization": ("P571",),
     "place": ("P571",),
+}
+
+ENDED_AT_PROPS: dict[str, tuple[str, ...]] = {
+    "event": ("P582", "P576"),
+    "person": ("P570",),
+    "organization": ("P576",),
+    "place": ("P576",),
 }
 
 _WD_TIME_RE = re.compile(r"^([+-])(\d{4,})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})")
@@ -179,9 +210,13 @@ def parse_wikidata_time(raw_time: str | None) -> datetime | None:
         return datetime(year, month, day)
 
 
-def _extract_entity_time(entity: dict[str, Any], entity_type: str) -> datetime | None:
+def _extract_entity_time(
+    entity: dict[str, Any],
+    entity_type: str,
+    props_by_type: dict[str, tuple[str, ...]] = OCCURRED_AT_PROPS,
+) -> datetime | None:
     claims_map = entity.get("claims", {})
-    for prop_id in OCCURRED_AT_PROPS.get(entity_type, ()):
+    for prop_id in props_by_type.get(entity_type, ()):
         for claim in claims_map.get(prop_id, []):
             if claim.get("rank") == "deprecated":
                 continue
@@ -295,6 +330,41 @@ def _get_description(entity: dict[str, Any], lang: str) -> str | None:
     return None
 
 
+def _extract_coordinates(entity: dict[str, Any]) -> tuple[float | None, float | None]:
+    """Extract (latitude, longitude) from Wikidata P625 globe-coordinate claims."""
+    for claim in entity.get("claims", {}).get("P625", []):
+        if claim.get("rank") == "deprecated":
+            continue
+        mainsnak = claim.get("mainsnak", {})
+        if mainsnak.get("snaktype") != "value":
+            continue
+        datavalue = mainsnak.get("datavalue", {})
+        if datavalue.get("type") != "globecoordinate":
+            continue
+        val = datavalue.get("value", {})
+        lat = val.get("latitude")
+        lon = val.get("longitude")
+        if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+            return float(lat), float(lon)
+    return None, None
+
+
+def _classify_place_kind(qid: str, entity: dict[str, Any]) -> str | None:
+    """Classify a Place entity as country, region, city, or venue."""
+    if resolve_country(qid) is not None:
+        return "country"
+    p31_qids = set(extract_claim_qids(entity, "P31"))
+    if p31_qids & COUNTRY_PLACE_P31:
+        return "country"
+    if p31_qids & CITY_PLACE_P31:
+        return "city"
+    if p31_qids & REGION_PLACE_P31:
+        return "region"
+    if p31_qids & VENUE_PLACE_P31:
+        return "venue"
+    return None
+
+
 def _get_enwiki_title(entity: dict[str, Any], lang: str) -> str | None:
     site_key = f"{lang}wiki"
     sitelink = entity.get("sitelinks", {}).get(site_key, {})
@@ -364,7 +434,8 @@ def transform_wikidata_snapshot(
             if wiki_summary and wiki_summary.extract
             else wd_description
         )
-        occurred_at = _extract_entity_time(entity, entity_type)
+        occurred_at = _extract_entity_time(entity, entity_type, OCCURRED_AT_PROPS)
+        ended_at = _extract_entity_time(entity, entity_type, ENDED_AT_PROPS)
 
         eid = entity_uuid("wikidata", canonical_qid)
         rev_raw = entity.get("lastrevid")
@@ -372,13 +443,54 @@ def transform_wikidata_snapshot(
         modified = entity.get("modified")
         modified_str = str(modified) if modified is not None else None
 
+        lat, lon = _extract_coordinates(entity)
+        place_kind = (
+            _classify_place_kind(canonical_qid, entity)
+            if entity_type == "place"
+            else None
+        )
+        country_code: str | None = None
+        country_name: str | None = None
+        region: str | None = None
+        city: str | None = None
+
+        direct_country = resolve_country(canonical_qid)
+        if direct_country is not None:
+            country_code = direct_country.iso2
+            country_name = direct_country.name
+        else:
+            country_props = ("P17", "P27") if entity_type == "person" else ("P17",)
+            for prop in country_props:
+                for target_qid in extract_claim_qids(entity, prop):
+                    c_info = resolve_country(target_qid)
+                    if c_info is not None:
+                        country_code = c_info.iso2
+                        country_name = c_info.name
+                        break
+                if country_code is not None:
+                    break
+
+        if entity_type == "place":
+            if place_kind == "city":
+                city = name
+            elif place_kind == "region":
+                region = name
+
         row = {
             "id": eid,
             "entity_type": entity_type,
             "external_id": canonical_qid,
             "name": name,
             "description": description,
+            "country_code": country_code,
+            "country_name": country_name,
+            "region": region,
+            "city": city,
+            "latitude": lat,
+            "longitude": lon,
+            "place_kind": place_kind,
             "occurred_at": occurred_at,
+            "ended_at": ended_at,
             "ingested_at": now_naive,
             "updated_at": now,
             "ingest_date": ingest_date,
@@ -441,13 +553,71 @@ def transform_wikidata_snapshot(
                         "entity_type": entity_type,
                         "name": name,
                         "description": description,
+                        "country_code": country_code,
+                        "city": city,
                         "occurred_at": occurred_at,
+                        "ended_at": ended_at,
                     }
                 ),
                 "last_fetched_at": now,
                 "status": "redirected" if canonical_qid != requested_qid else "active",
             }
         )
+
+    # Propagate structured geo fields (country, region, city, coords) from referenced Places
+    row_by_qid: dict[str, dict[str, Any]] = {
+        str(r["external_id"]): r for r in entity_rows if r.get("external_id")
+    }
+
+    def _inherit_geo(target_row: dict[str, Any], place_row: dict[str, Any]) -> None:
+        if not target_row["country_code"] and place_row.get("country_code"):
+            target_row["country_code"] = place_row["country_code"]
+            target_row["country_name"] = place_row["country_name"]
+        if not target_row["region"] and place_row.get("region"):
+            target_row["region"] = place_row["region"]
+        if not target_row["city"] and place_row.get("city"):
+            target_row["city"] = place_row["city"]
+        if target_row["latitude"] is None and place_row.get("latitude") is not None:
+            target_row["latitude"] = place_row["latitude"]
+            target_row["longitude"] = place_row["longitude"]
+
+    # Pass A: Place -> Place (venue -> city -> region -> country)
+    for _ in range(2):
+        for qid, row in row_by_qid.items():
+            if row["entity_type"] != "place":
+                continue
+            raw_ent = raw_entities.get(qid)
+            if not raw_ent:
+                continue
+            for prop in ("P131", "P17"):
+                for ref_qid in extract_claim_qids(raw_ent, prop):
+                    ref_row = row_by_qid.get(ref_qid)
+                    if ref_row is not None:
+                        _inherit_geo(row, ref_row)
+
+    # Pass B: Place -> Event / Organization / Person
+    geo_props_by_type: dict[str, tuple[str, ...]] = {
+        "event": ("P276", "P131", "P17"),
+        "organization": ("P159", "P131", "P17"),
+        "person": ("P551", "P19", "P27"),
+    }
+    for qid, row in row_by_qid.items():
+        props = geo_props_by_type.get(str(row["entity_type"]))
+        if not props:
+            continue
+        raw_ent = raw_entities.get(qid)
+        if not raw_ent:
+            continue
+        for prop in props:
+            for ref_qid in extract_claim_qids(raw_ent, prop):
+                ref_row = row_by_qid.get(ref_qid)
+                if ref_row is not None:
+                    _inherit_geo(row, ref_row)
+                elif not row["country_code"]:
+                    c_info = resolve_country(ref_qid)
+                    if c_info is not None:
+                        row["country_code"] = c_info.iso2
+                        row["country_name"] = c_info.name
 
     lookup_index: dict[str, tuple[str, str]] = {
         **(known_entities or {}),

@@ -5,7 +5,7 @@ import json
 import math
 import uuid
 from datetime import datetime
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 from fastapi import HTTPException
 from sqlalchemy import and_, delete, func, or_, tuple_
@@ -15,7 +15,15 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.models.connection import Connection
 from app.models.entity import Entity, EntityBase, EntityType
 from app.models.pagination import PaginatedResponse
-from app.models.source import SourceReference
+from app.models.person import WeightedConnectionRead
+from app.models.source import SourceReference, SourceReferenceRead
+from app.services.freshness import (
+    evaluate_connection_freshness,
+    recompute_entity_scores,
+)
+from app.services.geo_scopes import resolve_country_codes
+
+SortOrder = Literal["name", "freshness", "relevance"]
 
 TRead = TypeVar("TRead", bound=EntityBase)
 
@@ -45,7 +53,15 @@ async def create_typed_entity(
         type=entity_type,
         name=data.name,
         description=data.description,
+        country_code=data.country_code.upper() if data.country_code else None,
+        country_name=data.country_name,
+        region=data.region,
+        city=data.city,
+        latitude=data.latitude,
+        longitude=data.longitude,
+        place_kind=data.place_kind,
         occurred_at=data.occurred_at,
+        ended_at=data.ended_at,
         external_id=data.external_id,
         origin="manual",
     )
@@ -61,16 +77,31 @@ async def list_typed_entities(
     read_cls: type[TRead],
     *,
     search: str | None = None,
+    scope: str | None = None,
+    country: str | None = None,
+    region: str | None = None,
+    city: str | None = None,
     occurred_from: datetime | None = None,
     occurred_to: datetime | None = None,
+    sort: SortOrder = "name",
+    include_sources: bool = False,
+    include_connections: bool = False,
+    max_connections_per_entity: int = 6,
     page: int = 1,
     page_size: int = 20,
     cursor: str | None = None,
 ) -> PaginatedResponse[TRead]:
-    """SQL-native filtered listing supporting both offset and keyset cursor pagination."""
+    """SQL-native filtered listing supporting geo scopes, name, freshness, and relevance."""
     conditions = [col(Entity.type) == entity_type]
     if search:
         conditions.append(col(Entity.name).ilike(f"%{search}%"))
+    country_codes = resolve_country_codes(scope=scope, country=country)
+    if country_codes is not None:
+        conditions.append(col(Entity.country_code).in_(country_codes))
+    if region:
+        conditions.append(col(Entity.region).ilike(f"%{region}%"))
+    if city:
+        conditions.append(col(Entity.city).ilike(f"%{city}%"))
     if occurred_from is not None:
         conditions.append(col(Entity.occurred_at) >= occurred_from)
     if occurred_to is not None:
@@ -84,7 +115,7 @@ async def list_typed_entities(
     total_pages = max(1, math.ceil(total / page_size))
 
     stmt = select(Entity).where(base_filter)
-    if cursor:
+    if cursor and sort == "name":
         after_name, after_id = decode_cursor(cursor)
         stmt = stmt.where(
             tuple_(col(Entity.name), col(Entity.id)) > (after_name, after_id)
@@ -99,20 +130,129 @@ async def list_typed_entities(
             else None
         )
     else:
-        stmt = (
-            stmt.order_by(col(Entity.name), col(Entity.id))
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        )
+        if sort == "freshness":
+            stmt = stmt.order_by(
+                col(Entity.occurred_at).desc().nulls_last(),
+                col(Entity.ingested_at).desc().nulls_last(),
+                col(Entity.id).asc(),
+            )
+        elif sort == "relevance":
+            stmt = stmt.order_by(
+                col(Entity.relevance_score).desc(),
+                col(Entity.connection_count).desc(),
+                col(Entity.name).asc(),
+                col(Entity.id).asc(),
+            )
+        else:
+            stmt = stmt.order_by(col(Entity.name).asc(), col(Entity.id).asc())
+
+        stmt = stmt.offset((page - 1) * page_size).limit(page_size)
         sliced = list((await session.exec(stmt)).all())
         has_more = page * page_size < total
         next_cursor = (
             encode_cursor(sliced[-1].name, sliced[-1].id)
-            if has_more and sliced
+            if sort == "name" and has_more and sliced
             else None
         )
 
-    items = [read_cls.model_validate(obj) for obj in sliced]
+    sources_by_id: dict[uuid.UUID, list[SourceReferenceRead]] = {}
+    if include_sources and sliced:
+        entity_ids = [obj.id for obj in sliced]
+        src_stmt = (
+            select(SourceReference)
+            .where(
+                (col(SourceReference.target_id).in_(entity_ids))
+                & (col(SourceReference.target_type) == entity_type.value)
+            )
+            .order_by(col(SourceReference.source_name), col(SourceReference.url))
+        )
+        for src in (await session.exec(src_stmt)).all():
+            sources_by_id.setdefault(src.target_id, []).append(
+                SourceReferenceRead.model_validate(src)
+            )
+
+    breakdown_by_id: dict[uuid.UUID, dict[str, int]] = {}
+    top_conns_by_id: dict[uuid.UUID, list[WeightedConnectionRead]] = {}
+    if include_connections and sliced:
+        page_ids = [obj.id for obj in sliced]
+        page_map = {obj.id: obj for obj in sliced}
+        conn_rows = list(
+            (
+                await session.exec(
+                    select(Connection).where(
+                        or_(
+                            col(Connection.source_id).in_(page_ids),
+                            col(Connection.target_id).in_(page_ids),
+                        )
+                    )
+                )
+            ).all()
+        )
+        counterpart_ids = {
+            c.target_id if c.source_id in page_map else c.source_id for c in conn_rows
+        } - set(page_map.keys())
+        counterparts_map: dict[uuid.UUID, Entity] = dict(page_map)
+        if counterpart_ids:
+            cp_rows = (
+                await session.exec(
+                    select(Entity).where(col(Entity.id).in_(list(counterpart_ids)))
+                )
+            ).all()
+            for cp in cp_rows:
+                counterparts_map[cp.id] = cp
+
+        scored_by_anchor: dict[uuid.UUID, list[WeightedConnectionRead]] = {
+            eid: [] for eid in page_ids
+        }
+        for c in conn_rows:
+            pairs: list[tuple[uuid.UUID, uuid.UUID]] = []
+            if c.source_id in page_map and c.target_id in counterparts_map:
+                pairs.append((c.source_id, c.target_id))
+            if c.target_id in page_map and c.source_id in counterparts_map:
+                pairs.append((c.target_id, c.source_id))
+            for anchor_id, cp_id in pairs:
+                anchor_ent = page_map[anchor_id]
+                cp_ent = counterparts_map[cp_id]
+                score = evaluate_connection_freshness(anchor_ent, c, cp_ent)
+                bd = breakdown_by_id.setdefault(anchor_id, {})
+                cp_type_key = str(getattr(cp_ent.type, "value", cp_ent.type))
+                bd[cp_type_key] = bd.get(cp_type_key, 0) + 1
+                scored_by_anchor[anchor_id].append(
+                    WeightedConnectionRead(
+                        id=c.id,
+                        label=str(getattr(c.label, "value", c.label)),
+                        counterpart_id=cp_ent.id,
+                        counterpart_name=cp_ent.name,
+                        counterpart_type=EntityType(cp_type_key),
+                        counterpart_occurred_at=cp_ent.occurred_at,
+                        counterpart_ended_at=cp_ent.ended_at,
+                        start_time=c.start_time,
+                        end_time=c.end_time,
+                        effective_at=score.effective_at,
+                        freshness=score.freshness,
+                        weight=score.weight,
+                        is_ongoing=score.is_ongoing,
+                    )
+                )
+
+        for eid, items_list in scored_by_anchor.items():
+            items_list.sort(
+                key=lambda x: (x.weight, x.freshness, x.counterpart_name),
+                reverse=True,
+            )
+            top_conns_by_id[eid] = items_list[:max_connections_per_entity]
+
+    items: list[TRead] = []
+    for obj in sliced:
+        item = read_cls.model_validate(obj)
+        if include_sources and hasattr(item, "sources"):
+            item.sources = sources_by_id.get(obj.id, [])
+        if include_connections and hasattr(item, "connection_breakdown"):
+            item.connection_breakdown = breakdown_by_id.get(obj.id, {})
+        if include_connections and hasattr(item, "top_connections"):
+            item.top_connections = top_conns_by_id.get(obj.id, [])
+        items.append(item)
+
     return PaginatedResponse(
         items=items,
         total=total,
@@ -145,8 +285,24 @@ async def update_typed_entity(
     db_obj = await get_typed_entity(session, entity_type, entity_id, label)
     db_obj.name = data.name
     db_obj.description = data.description
+    if data.country_code is not None:
+        db_obj.country_code = data.country_code.upper()
+    if data.country_name is not None:
+        db_obj.country_name = data.country_name
+    if data.region is not None:
+        db_obj.region = data.region
+    if data.city is not None:
+        db_obj.city = data.city
+    if data.latitude is not None:
+        db_obj.latitude = data.latitude
+    if data.longitude is not None:
+        db_obj.longitude = data.longitude
+    if data.place_kind is not None:
+        db_obj.place_kind = data.place_kind
     if data.occurred_at is not None:
         db_obj.occurred_at = data.occurred_at
+    if data.ended_at is not None:
+        db_obj.ended_at = data.ended_at
     if data.external_id is not None:
         db_obj.external_id = data.external_id
     # Mark as manual so future automated ingestion refreshes preserve user edits
@@ -166,6 +322,25 @@ async def delete_typed_entity(
 ) -> dict[str, str]:
     db_obj = await get_typed_entity(session, entity_type, entity_id, label)
 
+    # Collect neighbor IDs before cascade delete so their relevance scores stay accurate
+    neighbor_conns = (
+        await session.exec(
+            select(Connection).where(
+                or_(
+                    col(Connection.source_id) == entity_id,
+                    col(Connection.target_id) == entity_id,
+                )
+            )
+        )
+    ).all()
+    affected_neighbors = list(
+        {
+            c.target_id if c.source_id == entity_id else c.source_id
+            for c in neighbor_conns
+        }
+        - {entity_id}
+    )
+
     # Cascade delete connections and provenance links in set-based SQL
     await session.exec(
         delete(Connection).where(
@@ -180,4 +355,6 @@ async def delete_typed_entity(
     )
     await session.delete(db_obj)
     await session.commit()
+    if affected_neighbors:
+        await recompute_entity_scores(session, affected_neighbors)
     return {"message": f"{label} and associated connections deleted successfully"}

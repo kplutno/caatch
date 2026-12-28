@@ -9,13 +9,14 @@ from pathlib import Path
 import polars as pl
 
 from caatch_ingestion.config import FetchConfig, SeedConfig
+from caatch_ingestion.geo import BUILTIN_SCOPES, COUNTRIES
 from caatch_ingestion.loader import load_parquet_to_database
 from caatch_ingestion.pipeline import run_ingest, run_refresh, run_transform
 from caatch_ingestion.schemas import ENTITY_TYPES
 from caatch_ingestion.storage import ParquetStore
 
 DEFAULT_CONFIG_PATH = (
-    Path(__file__).resolve().parent.parent / "config" / "default_seed.yaml"
+    Path(__file__).resolve().parent.parent / "config" / "eu_nato_us_europe.yaml"
 )
 DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
 
@@ -61,6 +62,91 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override max neighbor entities hydrated from Wikidata.",
     )
+    p_ingest.add_argument(
+        "--full",
+        action="store_true",
+        help="Re-fetch full seed & neighbors instead of skipping already-cataloged QIDs.",
+    )
+    p_ingest.add_argument(
+        "--check-updates",
+        action="store_true",
+        help="Also run lightweight revision checks on already-cataloged seed QIDs.",
+    )
+    p_ingest.add_argument(
+        "--scope",
+        action="append",
+        dest="scopes",
+        default=None,
+        help="Override/set geographic scope (repeatable, e.g. --scope EU --scope NATO --scope US --scope EUROPE or --scope WORLD).",
+    )
+    p_ingest.add_argument(
+        "--country",
+        action="append",
+        dest="countries",
+        default=None,
+        help="Explicit ISO-2/ISO-3 country filter (repeatable, e.g. --country PL --country US).",
+    )
+    p_ingest.add_argument(
+        "--exclude-country",
+        action="append",
+        dest="exclude_countries",
+        default=None,
+        help="Country code to exclude (repeatable).",
+    )
+    p_ingest.add_argument(
+        "--region",
+        action="append",
+        dest="regions",
+        default=None,
+        help="Filter by state/province/voivodeship name substring (repeatable).",
+    )
+    p_ingest.add_argument(
+        "--city",
+        action="append",
+        dest="cities",
+        default=None,
+        help="Filter by city name substring (repeatable).",
+    )
+    p_ingest.add_argument(
+        "--since-year",
+        type=int,
+        default=None,
+        help="Override filter start year (e.g. --since-year 2020).",
+    )
+    p_ingest.add_argument(
+        "--until-year",
+        type=int,
+        default=None,
+        help="Override filter end year (e.g. --until-year 2026).",
+    )
+    p_ingest.add_argument(
+        "--gdelt",
+        action="store_true",
+        help="Enable GDELT 2.0 filtered live news ingestion.",
+    )
+    p_ingest.add_argument(
+        "--no-gdelt",
+        action="store_true",
+        help="Disable GDELT 2.0 ingestion even if enabled in config.",
+    )
+    p_ingest.add_argument(
+        "--gdelt-hours",
+        type=float,
+        default=None,
+        help="Override GDELT 2.0 lookback window in hours (default from config).",
+    )
+    p_ingest.add_argument(
+        "--gdelt-max-events",
+        type=int,
+        default=None,
+        help="Override max GDELT events to ingest.",
+    )
+
+    # scopes
+    subparsers.add_parser(
+        "scopes",
+        help="List all built-in global scopes and country coverage.",
+    )
 
     # transform
     p_transform = subparsers.add_parser(
@@ -93,7 +179,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_refresh.add_argument(
         "--force",
         action="store_true",
-        help="Re-fetch all tracked entities regardless of revision ID.",
+        help="Re-fetch all tracked entities regardless of revision ID or TTL.",
+    )
+    p_refresh.add_argument(
+        "--stale-after-days",
+        type=float,
+        default=None,
+        help="Only check entities last fetched more than N days ago.",
     )
     p_refresh.add_argument(
         "--no-wikipedia",
@@ -124,7 +216,17 @@ def _build_parser() -> argparse.ArgumentParser:
         "--batch-size",
         type=int,
         default=5000,
-        help="Rows per COPY/batch chunk (default: 5000).",
+        help="Rows per UNNEST/batch chunk (default: 5000).",
+    )
+    p_load.add_argument(
+        "--clear",
+        action="store_true",
+        help="Delete existing rows in entity, connection, and source_reference before loading.",
+    )
+    p_load.add_argument(
+        "--full",
+        action="store_true",
+        help="Ignore incremental DB load watermark and upsert all Parquet rows.",
     )
 
     # inspect
@@ -168,6 +270,18 @@ def _print_inspect(store: ParquetStore, limit: int) -> None:
             .sort(["source_name", "target_type"])
         )
 
+    if ds.entities.height > 0 and "country_code" in ds.entities.columns:
+        geo_counts = (
+            ds.entities.filter(pl.col("country_code").is_not_null())
+            .group_by(["country_code", "country_name"])
+            .len()
+            .sort("len", descending=True)
+            .head(15)
+        )
+        if geo_counts.height > 0:
+            print("\n=== Top Countries ===")
+            print(geo_counts)
+
     if limit > 0:
         for et in ("event", "person"):
             df = ds.entities_of_type(et)
@@ -177,8 +291,10 @@ def _print_inspect(store: ParquetStore, limit: int) -> None:
                     df.select(
                         "external_id",
                         "name",
+                        "country_code",
+                        "city",
                         "occurred_at",
-                        pl.col("description").str.slice(0, 60).alias("description"),
+                        pl.col("description").str.slice(0, 50).alias("description"),
                     ).head(limit)
                 )
 
@@ -198,6 +314,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     store = ParquetStore(args.data_dir)
 
+    if args.command == "scopes":
+        print(f"World registry: {len(COUNTRIES)} countries\n")
+        print(f"{'SCOPE':16s} {'COUNTRIES':>9s}  SAMPLE")
+        print("-" * 64)
+        print(f"{'WORLD':16s} {len(COUNTRIES):>9d}  All countries (unrestricted)")
+        for scope_name in sorted(BUILTIN_SCOPES.keys()):
+            codes = BUILTIN_SCOPES[scope_name]
+            sample = ", ".join(codes[:10]) + ("..." if len(codes) > 10 else "")
+            print(f"{scope_name:16s} {len(codes):>9d}  {sample}")
+        return 0
+
     if args.command == "ingest":
         cfg = SeedConfig.from_yaml(args.config)
         if args.sparql:
@@ -206,11 +333,48 @@ def main(argv: list[str] | None = None) -> int:
             cfg.fetch.enrich_wikipedia = False
         if args.max_neighbors is not None:
             cfg.fetch.max_neighbor_entities = args.max_neighbors
+        if args.scopes is not None:
+            cfg.filter.scopes = args.scopes
+        if args.countries is not None:
+            cfg.filter.countries = args.countries
+        if args.exclude_countries is not None:
+            cfg.filter.exclude_countries = args.exclude_countries
+        if args.regions is not None:
+            cfg.filter.regions = args.regions
+        if args.cities is not None:
+            cfg.filter.cities = args.cities
+        if args.since_year is not None:
+            cfg.filter.start_year = args.since_year
+        if args.until_year is not None:
+            cfg.filter.end_year = args.until_year
+        if args.gdelt:
+            cfg.gdelt.enabled = True
+        if args.no_gdelt:
+            cfg.gdelt.enabled = False
+        if args.gdelt_hours is not None:
+            cfg.gdelt.lookback_hours = args.gdelt_hours
+        if args.gdelt_max_events is not None:
+            cfg.gdelt.max_events = args.gdelt_max_events
 
-        result = asyncio.run(run_ingest(cfg, store))
-        print(f"Saved raw snapshot : {result.raw_snapshot_dir}")
+        result = asyncio.run(
+            run_ingest(
+                cfg,
+                store,
+                incremental=not args.full,
+                check_updates=args.check_updates,
+            )
+        )
+        print(f"Active filter      : {result.filter_summary}")
+        if result.raw_snapshot_dir:
+            print(f"Saved raw snapshot : {result.raw_snapshot_dir}")
         print(f"Fetched Wikidata   : {result.fetched_entity_count} entities")
+        print(f"Skipped cached     : {result.skipped_cached_count} seeds")
         print(f"Fetched Wikipedia  : {result.wikipedia_summary_count} summaries")
+        if cfg.gdelt.enabled:
+            print(
+                f"GDELT 2.0 live     : {result.gdelt_events_count} events "
+                f"({result.gdelt_slices_fetched} slices)"
+            )
         print(f"Processed entities : {result.dataset.entity_counts()}")
         print(f"Connections        : {result.dataset.connections.height}")
         print(f"Provenance links   : {result.dataset.sources.height}")
@@ -232,8 +396,16 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.no_wikipedia:
             fetch_cfg.enrich_wikipedia = False
-        refresh_result = asyncio.run(run_refresh(fetch_cfg, store, force=args.force))
+        refresh_result = asyncio.run(
+            run_refresh(
+                fetch_cfg,
+                store,
+                stale_after_days=args.stale_after_days,
+                force=args.force,
+            )
+        )
         print(f"Checked tracked QIDs : {refresh_result.checked_count}")
+        print(f"Skipped fresh (TTL)  : {refresh_result.skipped_fresh_count}")
         print(f"Changed/stale QIDs   : {refresh_result.changed_count}")
         print(f"Missing/deleted QIDs : {refresh_result.missing_count}")
         if refresh_result.raw_snapshot_dir:
@@ -254,9 +426,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "load":
         load_stats = asyncio.run(
             load_parquet_to_database(
-                store, args.database_url, batch_size=args.batch_size
+                store,
+                args.database_url,
+                batch_size=args.batch_size,
+                incremental=not args.full,
+                clear=args.clear,
             )
         )
+        mode = "incremental" if load_stats.incremental else "full"
+        print(f"Load mode          : {mode}")
         print(f"Loaded entities    : {load_stats.entities_loaded}")
         print(f"Loaded connections : {load_stats.connections_loaded}")
         print(f"Loaded sources     : {load_stats.sources_loaded}")

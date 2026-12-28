@@ -59,6 +59,12 @@ spec:
           value: {{ .Values.backend.image.tag | quote }}
         - name: DATABASE_URL
           value: "cockroachdb+asyncpg://{{ .Values.cockroach.user }}{{ if .Values.cockroach.password }}:{{ .Values.cockroach.password }}{{ end }}@{{ default (printf "%s-cockroach" (include "caatch.fullname" .)) .Values.cockroach.host }}:{{ .Values.cockroach.port }}/{{ .Values.cockroach.database }}"
+        readinessProbe:
+          httpGet:
+            path: /api/health
+            port: {{ .Values.backend.service.port }}
+          initialDelaySeconds: 2
+          periodSeconds: 3
         livenessProbe:
           httpGet:
             path: /api/health

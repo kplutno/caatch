@@ -1,0 +1,57 @@
+# Large-scale historical political dataset seed for scalability testing.
+# Discovers thousands of historical treaties, summits, diplomatic conferences,
+# wars, battles, revolutions, and elections via per-class bounded SPARQL queries,
+# then hydrates participating people, places, and organizations in parallel batches.
+
+name: historical-politics-large
+description: >
+  Large-scale historical political dataset spanning treaties, peace treaties,
+  summits, diplomatic conferences, wars, battles, revolutions, rebellions,
+  and elections with multi-hop participants, places, organizations, and provenance.
+
+seed_events:
+  - Q8736      # Treaty of Versailles (1919)
+  - Q199820    # Paris Peace Conference (1919–1920)
+  - Q154255    # Munich Agreement (1938)
+  - Q150974    # Tehran Conference (1943)
+  - Q1194052   # Bretton Woods Conference (1944)
+  - Q161227    # Yalta Conference (1945)
+  - Q151187    # Potsdam Conference (1945)
+  - Q1504861   # United Nations Conference on International Organization (1945)
+  - Q318161    # Helsinki Accords (1975)
+  - Q309204    # Camp David Accords (1978)
+  - Q5533037   # Geneva Summit (1985)
+  - Q11146     # Maastricht Treaty (1992)
+
+seed_organizations:
+  - Q1065      # United Nations
+  - Q7184      # NATO
+  - Q458       # European Union
+
+sparql_discovery:
+  enabled: true
+  start_year: null
+  end_year: null
+  limit: 4000
+  event_classes:
+    - Q131569    # treaty
+    - Q625298    # peace treaty
+    - Q1072326   # summit
+    - Q2020153   # diplomatic conference
+    - Q198       # war
+    - Q178561    # battle
+    - Q10931     # revolution
+    - Q124734    # rebellion
+    - Q40231     # election
+    - Q645883    # military operation
+
+fetch:
+  max_neighbor_entities: 12000
+  hydrate_person_memberships: true
+  enrich_wikipedia: true
+  language: en
+  wikidata_batch_size: 50
+  wikidata_concurrency: 4
+  request_delay_seconds: 0.05
+  timeout_seconds: 45.0
+  user_agent: "CaatchIngestionBot/0.1 (https://github.com/caatch; contact@caatch.local)"

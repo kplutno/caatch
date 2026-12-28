@@ -16,7 +16,15 @@ class EntityType(str, Enum):
 class EntityBase(SQLModel):
     name: str = Field(index=True)
     description: str | None = None
+    country_code: str | None = Field(default=None, nullable=True, max_length=8)
+    country_name: str | None = Field(default=None, nullable=True)
+    region: str | None = Field(default=None, nullable=True)
+    city: str | None = Field(default=None, nullable=True)
+    latitude: float | None = Field(default=None, nullable=True)
+    longitude: float | None = Field(default=None, nullable=True)
+    place_kind: str | None = Field(default=None, nullable=True)
     occurred_at: NaiveDatetime | None = Field(default=None, nullable=True)
+    ended_at: NaiveDatetime | None = Field(default=None, nullable=True)
     external_id: str | None = Field(default=None, nullable=True)
 
 
@@ -29,6 +37,8 @@ class EntityRead(EntityBase):
     type: EntityType
     ingested_at: NaiveDatetime | None = None
     origin: str = "manual"
+    connection_count: int = 0
+    relevance_score: float = 0.0
 
 
 class Entity(EntityBase, table=True):
@@ -36,6 +46,21 @@ class Entity(EntityBase, table=True):
     __table_args__ = (
         Index("ix_entity_type_name_id", "type", "name", "id"),
         Index("ix_entity_type_occurred_at_id", "type", "occurred_at", "id"),
+        Index(
+            "ix_entity_type_score_id",
+            "type",
+            "relevance_score",
+            "connection_count",
+            "id",
+        ),
+        Index(
+            "ix_entity_type_country_city",
+            "type",
+            "country_code",
+            "city",
+            "relevance_score",
+            "id",
+        ),
         Index("ix_entity_external_id", "external_id"),
     )
 
@@ -46,3 +71,5 @@ class Entity(EntityBase, table=True):
     type: EntityType = Field(sa_type=AutoString, index=True)
     ingested_at: NaiveDatetime | None = Field(default=None, nullable=True)
     origin: str = Field(default="manual", sa_type=AutoString)
+    connection_count: int = Field(default=0)
+    relevance_score: float = Field(default=0.0)
