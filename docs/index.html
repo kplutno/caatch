@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>catch — Architecture, Data Extraction, Human Review & Objectivity</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <span>catch</span>
+          <span class="brand-sep">/</span>
+          <span class="brand-sub">Documentation</span>
+        </div>
+        <nav class="topbar-links" aria-label="Primary links">
+          <a href="#infrastructure">Infrastructure</a>
+          <a href="#extraction">Extraction</a>
+          <a href="#human-review">Human Review</a>
+          <a href="#objectivity">Objectivity</a>
+          <a href="#performance">Performance</a>
+          <a href="https://github.com/kplutno/caatch" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+        </nav>
+      </div>
+    </header>
+
+    <div class="layout">
+      <aside class="sidebar" aria-label="Documentation sections">
+        <p class="nav-heading">Guide</p>
+        <ul class="nav-list">
+          <li><a href="#overview">Overview</a></li>
+          <li><a href="#infrastructure">Infrastructure &amp; Security</a></li>
+          <li><a href="#extraction">Data Extraction Pipeline</a></li>
+          <li><a href="#human-review">Human-in-the-Loop Review</a></li>
+          <li><a href="#objectivity">Objectivity &amp; Media Balance</a></li>
+          <li><a href="#quality">13-Check Quality Suite</a></li>
+          <li><a href="#performance">Performance &amp; Schema Tuning</a></li>
+          <li><a href="#deep-dives">Technical Reference Docs</a></li>
+        </ul>
+      </aside>
+
+      <main class="content">
+        <!-- HERO / OVERVIEW -->
+        <section id="overview" class="hero">
+          <span class="hero-tag">Open Political Knowledge Graph</span>
+          <h1>Transparent tracking of public figures, events, organizations &amp; media sources</h1>
+          <p>
+            <strong>catch</strong> continuously ingests structured civic records and multi-spectrum news coverage across Poland,
+            the European Union, NATO, the United States, and the wider world — connecting every claim back to verifiable
+            sources, scoring freshness and media reliability transparently, and combining automated quality checks with
+            targeted human review.
+          </p>
+
+          <div class="metrics-grid">
+            <div class="metric-card">
+              <div class="metric-label">Knowledge Graph</div>
+              <div class="metric-value">140k+ entities</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Verified Links</div>
+              <div class="metric-value">276k+ edges</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Person Detail Events</div>
+              <div class="metric-value">32.8 ms (34×)</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Backend Coverage</div>
+              <div class="metric-value">89% (76 tests)</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- INFRASTRUCTURE & SECURITY -->
+        <section id="infrastructure" class="section">
+          <h2>1. Infrastructure, Observability &amp; Security</h2>
+          <p>
+            The platform is deployed on Kubernetes via a single Helm chart (<code>k8s/</code>) with strict per-environment
+            isolation across <strong>dev</strong>, <strong>staging</strong>, and <strong>prod</strong>.
+          </p>
+
+          <pre class="diagram">┌──────────────────────────┐        ┌──────────────────────────────────────────┐
+│  Next.js 16 Frontend     │  HTTP  │  FastAPI Async Backend (Python 3.12)     │
+│  /  /person  /account    ├───────▶│  • scrypt + HS256 JWT HttpOnly + CSRF    │
+│  /admin (Admin/Mod only) │  GZip  │  • RBAC (user / moderator / admin)       │
+└──────────────────────────┘        │  • SQL Windowing + 30s TTL Count Cache   │
+                                    └──────────────────┬───────────────────────┘
+                                                       │ asyncpg pool (15+25)
+                                                       ▼
+┌──────────────────────────┐        ┌──────────────────────────────────────────┐
+│  Polars / Parquet Worker │ UNNEST │  CockroachDB v23.2 (Serializable SQL)    │
+│  • 15m GDELT + 22 RSS    ├───────▶│  • entity, connection, source_reference  │
+│  • Sejm RP + Wikidata    │ 2.5k   │  • media_outlet, entity_alias, user      │
+│  • Nightly Quality/Dedup │ chunks │  • pipeline_run, entity_similarity       │
+└──────────────────────────┘        └──────────────────┬───────────────────────┘
+                                                       │ ECS JSON + Logstash
+                                                       ▼
+                                    ┌──────────────────────────────────────────┐
+                                    │  ELK / Kibana Observability Stack        │
+                                    │  Code-defined dashboards reusable across │
+                                    │  dev (self-hosted) &amp; staging/prod cloud  │
+                                    └──────────────────────────────────────────┘</pre>
+
+          <h3>Core Components</h3>
+          <ul>
+            <li><strong>Frontend (Next.js 16 + Tailwind CSS)</strong>: Clean single-column People Feed (<code>/</code>) showing name, birth &amp; death dates, biography, and up to 3 vertical recent events; shareable Person Detail pages (<code>/person?id=...</code>) with SQL-paginated connections; Account management (<code>/account</code>); and a non-technical Data Quality &amp; Moderation console (<code>/admin</code>) visible strictly to admins and moderators.</li>
+            <li><strong>Backend (FastAPI + SQLModel + asyncpg)</strong>: Fully async API with CockroachDB <code>40001</code> serialization retry, covering-index queries, GZip compression, and non-blocking background job execution (<code>202 Accepted</code>) for heavy graph maintenance.</li>
+            <li><strong>Database (CockroachDB v23.2 + Alembic)</strong>: Horizontally scalable SQL with strict foreign keys, composite covering indexes, permanent <code>entity_alias</code> tombstones (preventing deduplicated entities from resurrecting on reload), and <code>pipeline_run</code> execution auditing.</li>
+            <li><strong>Observability as Code (ELK Stack)</strong>: All operational metrics — HTTP latency percentiles (p50/p95/p99), 4xx/5xx spikes, pipeline durations, data-quality score trends, graph growth, and security/RBAC audit events — live in Kibana provisioned via reusable Python code (<code>observability/kibana/provision_dashboards.py</code>) across dev, staging, and prod.</li>
+            <li><strong>Security &amp; Access Control</strong>: Memory-hard <code>scrypt</code> password hashing (N=16384, random 16-byte salts, timing-safe login), HS256 JWTs with server-side <code>token_version</code> revocation, <code>HttpOnly</code> + <code>SameSite=Lax</code> cookies with double-submit CSRF tokens, per-IP rate limiting (<code>429</code>), 5-strike account lockout (<code>423</code>), OWASP security headers, and strict 3-role RBAC (<code>user</code>, <code>moderator</code>, <code>admin</code>).</li>
+          </ul>
+        </section>
+
+        <!-- DATA EXTRACTION -->
+        <section id="extraction" class="section">
+          <h2>2. How Data Is Ingested &amp; Extracted</h2>
+          <p>
+            Every record enters through a Polars/Parquet lakehouse (<code>data/raw/</code> → <code>data/processed/</code>)
+            using deterministic UUIDv5 keys so reloads are idempotent and every entity or link retains full provenance.
+          </p>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Source</th>
+                  <th>What It Provides</th>
+                  <th>Cadence</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Wikidata + Wikipedia</strong></td>
+                  <td>Verified QIDs for Polish, EU, NATO &amp; US leaders, birth/death dates, party &amp; institutional memberships (<code>P102</code>, <code>P108</code>, <code>P39</code>, <code>P463</code>), places, and clean encyclopedic biographies.</td>
+                  <td>Daily incremental TTL refresh</td>
+                </tr>
+                <tr>
+                  <td><strong>Sejm RP Open Data API</strong></td>
+                  <td>Official Polish Parliament Term 10 MPs, parliamentary clubs, committees, and legislative proceedings (<code>sejm.gov.pl</code>).</td>
+                  <td>Scheduled sync</td>
+                </tr>
+                <tr>
+                  <td><strong>Wikipedia Current Events Portal</strong></td>
+                  <td>Curated daily geopolitical events with cited wire &amp; newsroom publications spanning 365+ days.</td>
+                  <td>Daily + historical backfill</td>
+                </tr>
+                <tr>
+                  <td><strong>GDELT 2.0 Global Knowledge Graph</strong></td>
+                  <td>15-minute live geopolitical event stream with structured country/city geo-coordinates, participant extraction, and separate article creation vs. update timestamps.</td>
+                  <td>Every 15 minutes (with failed-window auto-backfill)</td>
+                </tr>
+                <tr>
+                  <td><strong>22 Multi-Spectrum RSS Newsrooms</strong></td>
+                  <td>Polish (Notes from Poland, TVN24, RMF24, Polsat News, Interia, Rzeczpospolita, Onet, OKO.press, wPolityce, Do Rzeczy), EU institutions (Europarl, Consilium, Commission), and international outlets (Politico EU, Euractiv, BBC, Euronews, DW, France 24, The Guardian, NYT).</td>
+                  <td>Every 15 minutes</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Exchangeable 3-Tier Article Link Extraction</h3>
+          <p>
+            Parsing news articles cleanly without high LLM costs uses a three-tier funnel (<code>ingestion/caatch_ingestion/extraction/</code>):
+          </p>
+          <ul>
+            <li><strong>Tier 0 — Clean &amp; Wire Deduplicate ($0)</strong>: Strips HTML boilerplate, extracts JSON-LD metadata (canonical URL, <code>published_at</code>, <code>source_updated_at</code>, lead paragraphs), and skips syndicated wire reprints via 64-bit SimHash near-duplicate detection.</li>
+            <li><strong>Tier 1 — Deterministic &amp; Multilingual Matching ($0)</strong>: Resolves entities against the local graph dictionary with diacritic folding and Polish/Slavic inflection stem matching (so <em>"Jarosława Kaczyńskiego"</em> or <em>"Donalda Tuska"</em> link accurately to their canonical profiles), plus political-role pattern extraction.</li>
+            <li><strong>Tier 2 — Grounded Exchangeable LLM (Optional, ~5–15% of articles)</strong>: Only invoked when Tier 1 confidence is below threshold. Swappable via a single YAML setting (<code>none</code>, <code>gemini</code>, <code>openai</code>, <code>anthropic</code>, <code>ollama</code>) and strictly constrained by <code>ALLOWED_CONNECTIONS</code> and verbatim quote verification so hallucinated links are rejected automatically.</li>
+          </ul>
+        </section>
+
+        <!-- HUMAN IN THE LOOP -->
+        <section id="human-review" class="section">
+          <h2>3. Which Parts Are Reviewed by Humans</h2>
+          <p>
+            Automation handles deterministic IDs, mathematical freshness decay, and high-confidence merges — while
+            ambiguous editorial or identity decisions are routed to admins and moderators inside <code>/admin</code>.
+            Every moderator edit locks <code>origin = "manual"</code> (or <code>human_verified = true</code> for media
+            outlets) so subsequent automated ingestion refreshes <strong>never</strong> overwrite human decisions.
+          </p>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Pipeline Stage</th>
+                  <th>Control Mode</th>
+                  <th>Rationale</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Wikidata QID &amp; Sejm MP deterministic linking</td>
+                  <td><span class="badge badge-auto">Automated</span></td>
+                  <td>Authoritative external identifiers with unambiguous identity.</td>
+                </tr>
+                <tr>
+                  <td>High-confidence entity deduplication (≥ 0.92)</td>
+                  <td><span class="badge badge-auto">Automated</span></td>
+                  <td>Matches normalized names + shared neighbors + geographic/temporal safety vetoes; writes permanent <code>entity_alias</code>.</td>
+                </tr>
+                <tr>
+                  <td>Freshness decay &amp; reliability-weighted ranking</td>
+                  <td><span class="badge badge-auto">Automated</span></td>
+                  <td>Deterministic formula combining time decay, source reliability, and cross-spectrum corroboration.</td>
+                </tr>
+                <tr>
+                  <td>Missing or placeholder top-person biographies</td>
+                  <td><span class="badge badge-hitl">Human Review</span></td>
+                  <td>Moderators curate accurate, neutral bios for newly prominent figures when Wikipedia summaries are missing; locked as <code>manual</code>.</td>
+                </tr>
+                <tr>
+                  <td>Media outlet reliability &amp; political leaning ratings</td>
+                  <td><span class="badge badge-hitl">Human Review</span></td>
+                  <td>Editorial lines evolve over time (e.g. public broadcasters after elections); moderators classify unknown domains and override starter ratings.</td>
+                </tr>
+                <tr>
+                  <td>Suspicious NER person entries &amp; homonyms</td>
+                  <td><span class="badge badge-hitl">Human Review</span></td>
+                  <td>Borderline headline fragments or namesakes (e.g. father/son politicians) are verified or removed by moderators rather than blindly merged.</td>
+                </tr>
+                <tr>
+                  <td>Golden-Link regression test registry</td>
+                  <td><span class="badge badge-curated">Human Authored</span></td>
+                  <td>Curated ground-truth political facts (e.g. Prime Minister → party/country, NATO SG → NATO) verified automatically on every nightly quality run.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- OBJECTIVITY -->
+        <section id="objectivity" class="section">
+          <h2>4. How Objectivity Is Maintained (Now &amp; Roadmap)</h2>
+          <p>
+            Political data aggregators risk invisible bias if they rely on a single newsroom, treat tabloids and press
+            releases identically to verified wire reporting, or hide editorial rules. <strong>catch</strong> addresses
+            objectivity structurally across four mechanisms:
+          </p>
+
+          <h3>A. Transparent Multi-Spectrum Source Registry</h3>
+          <p>
+            Every news outlet in the <code>media_outlet</code> registry carries two independent dimensions —
+            <strong>factual reliability</strong> (<code>0.0 – 1.0</code>, <code>high / medium / low</code>) and
+            <strong>editorial leaning</strong> (<code>left</code>, <code>center-left</code>, <code>center</code>,
+            <code>center-right</code>, <code>right</code>). Starter ratings cover 57 Polish, European, UK, US, and global
+            outlets grounded in public media-assessment frameworks (MBFC, Ad Fontes, AllSides, and Polish press registries)
+            and remain openly editable by verified moderators.
+          </p>
+          <div class="spectrum-bar" aria-label="Political spectrum coverage">
+            <div class="spectrum-left" style="width: 34%"></div>
+            <div class="spectrum-center" style="width: 51%"></div>
+            <div class="spectrum-right" style="width: 15%"></div>
+          </div>
+
+          <h3>B. Source Reliability in Both Freshness &amp; Weight</h3>
+          <p>
+            Lower-reliability media outlets carry lower influence in <strong>both</strong> effective freshness and overall link weight:
+          </p>
+          <ul>
+            <li><strong>Freshness reliability scaling</strong>: <code>scale = 0.35 + 0.65 × reliability</code> — a high-reliability wire service (<code>0.95</code>) preserves ~97% of raw freshness, whereas a low-reliability tabloid or unvetted PR wire (<code>0.35</code>) is discounted to ~58%.</li>
+            <li><strong>Weight reliability multiplier</strong>: <code>0.70 + 0.55 × reliability</code> amplifies verified reporting while dampening speculative or sensationalized sources.</li>
+          </ul>
+
+          <h3>C. Cross-Spectrum Corroboration Bonus</h3>
+          <div class="callout">
+            When an event or connection is independently reported across <strong>multiple ideological poles</strong>
+            (e.g. Left/Center-Left <em>and</em> Right/Center-Right, or Center + either side), it earns a
+            <strong>+6%</strong> (2 poles) to <strong>+12%</strong> (all 3 poles: Left + Center + Right) corroboration bonus.
+            Consensus facts rise naturally above partisan echo-chamber stories.
+          </div>
+
+          <h3>D. Automated Ideological Skew Monitoring &amp; Roadmap</h3>
+          <ul>
+            <li><strong>Active today</strong>: Check #13 (<code>media_source_diversity</code>) automatically alerts if any single ideological pole exceeds 70% of classified coverage or if major domains remain unrated. Every claim links back to its original article and separates article publication date from event occurrence date.</li>
+            <li><strong>Planned objectivity safeguards</strong>:
+              <ol>
+                <li><strong>Multi-framework consensus ratings</strong> combining independent external bias/factuality datasets with versioned public changelogs of every moderator override.</li>
+                <li><strong>Public source-spectrum indicators on Person Detail pages</strong> so readers can see at a glance whether an event is corroborated across Left, Center, and Right outlets.</li>
+                <li><strong>Dual-moderator approval</strong> for changing any major national broadcaster's leaning or reliability tier, logged immutably to the security audit stream.</li>
+              </ol>
+            </li>
+          </ul>
+        </section>
+
+        <!-- QUALITY -->
+        <section id="quality" class="section">
+          <h2>5. Automated 13-Check Data Quality Suite</h2>
+          <p>
+            Every nightly run (and on-demand trigger in <code>/admin</code>) scores the live graph from 0–100 across 13
+            SQL-native checks: <em>Key political connections (Golden Links)</em>, <em>Valid relationship types</em>,
+            <em>Clean people names</em>, <em>Complete biographies</em>, <em>Regional coverage</em>,
+            <em>Rich profiles for top people</em>, <em>Separate article &amp; event dates</em>,
+            <em>Verified sources attached</em>, <em>Up-to-date relevance rankings</em>, <em>Minimal duplicates</em>,
+            <em>Accurate dates &amp; timelines</em>, <em>Fresh incoming data</em>, and <em>Balanced &amp; rated news outlets</em>.
+          </p>
+        </section>
+
+        <!-- PERFORMANCE -->
+        <section id="performance" class="section">
+          <h2>6. Performance &amp; Schema Optimizations</h2>
+          <p>
+            Six iterative research-and-benchmarking rounds driven by live CockroachDB <code>EXPLAIN ANALYZE</code> plans
+            eliminated full-table scans, N+1 connection hydration, and supernode detail joins:
+          </p>
+          <ul>
+            <li><strong>People Feed (<code>/</code>)</strong>: All-<code>DESC</code> covering indexes (<code>ix_entity_type_score</code>, <code>ix_entity_type_country_score_cc</code>) + index-only <code>ROW_NUMBER()</code> windowing on <code>ATTENDED</code> (<code>ix_connection_src_label_fresh</code>) + index-only <code>connection_breakdown</code> grouping + bounded 30s TTL count cache + GZip compression reduced World Feed latency from <strong>886 ms → 90.4 ms (9.8× faster)</strong>, US Feed from <strong>997 ms → 80.0 ms (12.5× faster)</strong>, and Poland Feed to <strong>34.6 ms</strong> with <strong>94.7% smaller wire payloads</strong>.</li>
+            <li><strong>Person Detail Events Pagination (<code>/person?id=...</code>)</strong>: Denormalized <code>source_type</code>, <code>target_type</code>, and <code>effective_at</code> onto <code>connection</code> (migration <code>k8b3c512f7a0</code>) with covering indexes <code>ix_conn_src_fast</code> and <code>ix_conn_dst_fast</code> so tab filtering, counting, sorting, and <code>LIMIT 15</code> execute purely on <code>connection</code> (4 ms SQL execution, zero 4,000-row <code>entity</code> joins). Live supernode latencies (4,040+ links) dropped from <strong>1,115 ms → 32.8 ms (34× faster)</strong> on Events and <strong>997 ms → 23.0 ms (43× faster)</strong> on Organizations.</li>
+            <li><strong>Admin &amp; Moderation Console (<code>/admin</code>)</strong>: Bounded 30s TTL snapshot cache (invalidated immediately on any moderator edit or pipeline run) reduced repeat loads from <strong>2,805–3,385 ms → 6.5–8.2 ms (342×–520× faster)</strong> on Overview and <strong>8,701 ms → 4.9 ms (1,760× faster)</strong> on the Human Review queue.</li>
+            <li><strong>22-Feed Multi-Spectrum RSS Matching</strong>: Inverted 4-character prefix bucket index with Polish/Slavic inflection stemming matches 22 live RSS feeds against 134,843 entities in <strong>4.34 seconds</strong>.</li>
+          </ul>
+        </section>
+
+        <!-- DEEP DIVES -->
+        <section id="deep-dives" class="section">
+          <h2>7. Detailed Engineering Reference Docs</h2>
+          <div class="doc-links">
+            <a class="doc-card" href="https://github.com/kplutno/caatch/blob/main/docs/DATA_PROCESSING_OVERVIEW.md" target="_blank" rel="noopener noreferrer">
+              <strong>Data Processing Overview ↗</strong>
+              <span>End-to-end Polars/Parquet ingestion, provenance model, and link generation.</span>
+            </a>
+            <a class="doc-card" href="https://github.com/kplutno/caatch/blob/main/docs/QUALITY_EVALUATION.md" target="_blank" rel="noopener noreferrer">
+              <strong>13-Check Quality Evaluation ↗</strong>
+              <span>Weighted scoring formula, Golden-Link assertions, CLI gate, and K8s CronJob.</span>
+            </a>
+            <a class="doc-card" href="https://github.com/kplutno/caatch/blob/main/docs/DATABASE_AND_BACKEND_OPTIMIZATION.md" target="_blank" rel="noopener noreferrer">
+              <strong>Database &amp; Backend Optimization ↗</strong>
+              <span>EXPLAIN ANALYZE findings, covering indexes, SQL windowing, and benchmarks.</span>
+            </a>
+            <a class="doc-card" href="https://github.com/kplutno/caatch/blob/main/docs/OBSERVABILITY_AND_MODERATION.md" target="_blank" rel="noopener noreferrer">
+              <strong>Observability, HITL &amp; Media Pipeline ↗</strong>
+              <span>Code-defined ELK dashboards, moderation workflows, and media spectrum weighting.</span>
+            </a>
+            <a class="doc-card" href="https://github.com/kplutno/caatch/blob/main/docs/BULLETPROOF_ENGINEERING_LOG.md" target="_blank" rel="noopener noreferrer">
+              <strong>Bulletproof Engineering Log ↗</strong>
+              <span>Round-by-round research notes, failures caught, and verified remediation results.</span>
+            </a>
+            <a class="doc-card" href="https://github.com/kplutno/caatch/blob/main/docs/OBSERVABILITY.md" target="_blank" rel="noopener noreferrer">
+              <strong>ELK Stack Setup Guide ↗</strong>
+              <span>Dev self-hosted ELK architecture and staging/prod cloud telemetry integration.</span>
+            </a>
+          </div>
+        </section>
+
+        <footer class="footer">
+          catch · Open Political Knowledge Graph · Documentation published from <code>docs/</code> via GitHub Pages
+        </footer>
+      </main>
+    </div>
+  </body>
+</html>

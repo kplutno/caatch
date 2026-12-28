@@ -1,36 +1,25 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
 import AdminDashboardPage from '../src/app/admin/page';
 
 const MOCK_OVERVIEW = {
-  service: {
-    status: 'healthy',
-    environment: 'dev',
-    build_tag: 'local-dev',
-    db_dialect: 'cockroachdb',
-    cache_entries: { entity_count_cache: 4, connection_count_cache: 2 },
-  },
   graph: {
-    total_entities: 133981,
+    total_entities: 134850,
     entities_by_type: {
-      person: 45851,
+      person: 46114,
       event: 29249,
-      publication: 27255,
+      publication: 27487,
       organization: 22978,
       place: 8648,
     },
-    total_connections: 254105,
-    connections_by_label: { MENTIONS: 120100, ATTENDED: 69906 },
-    total_sources: 398510,
-    total_aliases: 12,
-    total_media_outlets: 55,
+    total_connections: 256095,
+    total_media_outlets: 57,
   },
   media_distribution: {
-    total_publications: 27255,
-    rated_publications: 14500,
-    avg_reliability: 0.84,
-    by_leaning: { left: 1200, center_left: 4200, center: 6000, right: 3100 },
+    total_publications: 27487,
+    rated_publications: 6225,
+    avg_reliability: 0.78,
+    by_leaning: { left: 900, center_left: 1196, center: 3170, right: 959 },
   },
   latest_quality: {
     id: 'run-1',
@@ -41,11 +30,11 @@ const MOCK_OVERVIEW = {
     duration_ms: 1420,
     summary: {
       overall_status: 'pass',
-      overall_score: 91.5,
+      overall_score: 92.45,
       evaluated_at: '2026-12-28T20:00:02Z',
       duration_ms: 1420,
-      passed_checks: 11,
-      warned_checks: 2,
+      passed_checks: 10,
+      warned_checks: 3,
       failed_checks: 0,
       checks: [
         {
@@ -54,7 +43,7 @@ const MOCK_OVERVIEW = {
           status: 'pass',
           weight: 20,
           score: 100,
-          summary: '14/14 golden political entity links verified (100.0%)',
+          summary: '14/14 key political connections verified',
           sample_failures: [],
         },
       ],
@@ -73,11 +62,6 @@ const MOCK_OVERVIEW = {
       error_message: null,
     },
   ],
-  observability_links: {
-    kibana_dashboard: 'http://localhost:5601',
-    cockroach_ui: 'http://localhost:8080',
-    api_docs: '/docs',
-  },
 };
 
 const MOCK_MEDIA = {
@@ -85,35 +69,25 @@ const MOCK_MEDIA = {
     {
       domain: 'reuters.com',
       name: 'Reuters',
-      aliases_csv: 'reuters',
       country_code: 'GB',
       political_leaning: 'center',
       leaning_score: 0.0,
       reliability_tier: 'high',
       reliability_score: 0.96,
-      is_state_media: false,
       human_verified: true,
-      notes: 'International wire',
+      notes: null,
     },
   ],
   total: 1,
 };
 
 const MOCK_HITL = {
-  taxonomy: [
-    {
-      stage: 'Media Outlet Political Leaning & Reliability Ratings',
-      mode: 'human_in_the_loop',
-      reason: 'Editorial line changes over time.',
-    },
-  ],
   queues: {
     unclassified_media: [
       {
         publisher: 'newportal.pl',
         suggested_domain: 'newportal.pl',
         publication_count: 42,
-        sample_url: 'https://newportal.pl/a',
       },
     ],
     missing_top_bios: [
@@ -122,7 +96,6 @@ const MOCK_HITL = {
         name: 'Jan Nowak',
         country_code: 'PL',
         description: null,
-        relevance_score: 30.0,
         connection_count: 5,
       },
     ],
@@ -130,53 +103,99 @@ const MOCK_HITL = {
       {
         id: 'p-bad',
         name: 'A Christmas Carol',
-        external_id: 'gdelt_person:a_christmas_carol',
         connection_count: 1,
-        reason: 'NER artifact',
+        reason: 'Likely article headline fragment',
       },
     ],
     golden_link_gaps: [],
   },
 };
 
+function stubAdminFetch(user) {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((url) => {
+      const s = String(url);
+      if (s.includes('/api/auth/me')) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ user, csrf_token: 'csrf-123' }),
+        });
+      }
+      if (s.includes('/api/admin/overview')) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve(MOCK_OVERVIEW),
+        });
+      }
+      if (s.includes('/api/admin/media-outlets')) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve(MOCK_MEDIA),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve(MOCK_HITL),
+      });
+    })
+  );
+}
+
 describe('AdminDashboardPage', () => {
   beforeEach(() => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn((url) => {
-        if (String(url).includes('/api/admin/overview')) {
-          return Promise.resolve({ ok: true, json: () => Promise.resolve(MOCK_OVERVIEW) });
-        }
-        if (String(url).includes('/api/admin/media-outlets')) {
-          return Promise.resolve({ ok: true, json: () => Promise.resolve(MOCK_MEDIA) });
-        }
-        return Promise.resolve({ ok: true, json: () => Promise.resolve(MOCK_HITL) });
-      })
-    );
+    vi.restoreAllMocks();
   });
 
-  it('renders observability overview, quality checks, media spectrum, and HITL queue', async () => {
-    const user = userEvent.setup();
+  it('blocks regular non-admin users and guests from viewing admin content', async () => {
+    stubAdminFetch({
+      id: 2,
+      name: 'Regular Member',
+      email: 'member@example.com',
+      role: 'user',
+      is_active: true,
+      created_at: '2026-12-28T00:00:00',
+    });
+
     render(<AdminDashboardPage />);
 
     await waitFor(() => {
-      expect(screen.getByText('133,981')).toBeInTheDocument();
-      expect(screen.getByText('254,105')).toBeInTheDocument();
+      expect(
+        screen.getByText(/Admin or moderator access required/i)
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByText('Key political connections')).not.toBeInTheDocument();
+  });
+
+  it('renders non-tech quality checks first, HITL review, media sources, and pipelines last (with zero static filler) for admins', async () => {
+    stubAdminFetch({
+      id: 1,
+      name: 'Caatch Admin',
+      email: 'admin@caatch.app',
+      role: 'admin',
+      is_active: true,
+      created_at: '2026-12-28T00:00:00',
     });
 
-    // Switch to Quality tab
-    await user.click(screen.getByRole('tab', { name: /Data Quality/i }));
-    expect(screen.getByText('91.5')).toBeInTheDocument();
-    expect(screen.getByText('golden_links')).toBeInTheDocument();
+    render(<AdminDashboardPage />);
 
-    // Switch to Media tab
-    await user.click(screen.getByRole('tab', { name: /Media Reliability/i }));
-    expect(screen.getByText('reuters.com')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText('Key political connections')).toBeInTheDocument();
+    });
 
-    // Switch to HITL Moderation Queue tab
-    await user.click(screen.getByRole('tab', { name: /Human-in-the-Loop/i }));
-    expect(screen.getByText('newportal.pl')).toBeInTheDocument();
-    expect(screen.getByText(/Jan Nowak/)).toBeInTheDocument();
-    expect(screen.getByText('A Christmas Carol')).toBeInTheDocument();
+    // Friendly non-tech labels shown; static filler & ELK observability removed
+    expect(screen.queryByText(/Where Human Intervention Is Required/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Kibana ELK/i)).not.toBeInTheDocument();
+    expect(screen.getByText('Needs Human Review')).toBeInTheDocument();
+    expect(screen.getByText('Media Sources & Reliability')).toBeInTheDocument();
+    expect(screen.getByText('Reuters')).toBeInTheDocument();
+    expect(screen.getByText('Pipelines & Evaluations')).toBeInTheDocument();
+
+    // Verify section ordering: Data Quality -> Needs Review -> Media -> Pipelines LAST
+    const sections = screen.getAllByRole('region');
+    expect(sections[0]).toHaveAccessibleName('Data quality checks');
+    expect(sections[sections.length - 1]).toHaveAccessibleName(
+      'Pipelines and evaluations'
+    );
   });
 });

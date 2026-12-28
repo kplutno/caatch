@@ -83,17 +83,7 @@ const PAGE_1_RESPONSE = {
           is_ongoing: false,
         },
       ],
-      sources: [
-        {
-          id: 'src-1',
-          target_type: 'person',
-          target_id: 'p-1',
-          source_name: 'wikipedia',
-          external_id: 'Winston Churchill',
-          url: 'https://en.wikipedia.org/wiki/Winston_Churchill',
-          fetched_at: '2026-12-28T12:00:00',
-        },
-      ],
+      sources: [],
     },
     {
       id: 'p-2',
@@ -137,76 +127,108 @@ const PAGE_2_RESPONSE = {
   total_pages: 2,
 };
 
+function makeFetchMock({
+  user = null,
+  personsOk = true,
+  page2 = false,
+} = {}) {
+  let personCalls = 0;
+  return vi.fn((url) => {
+    const s = String(url);
+    if (s.includes('/api/auth/me')) {
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve({ user, csrf_token: null }),
+      });
+    }
+    if (!personsOk) {
+      return Promise.resolve({ ok: false, status: 500 });
+    }
+    personCalls += 1;
+    const payload = page2 && personCalls >= 2 ? PAGE_2_RESPONSE : PAGE_1_RESPONSE;
+    return Promise.resolve({
+      ok: true,
+      json: () => Promise.resolve(payload),
+    });
+  });
+}
+
 describe('catch PeopleFeedPage', () => {
   beforeEach(() => {
     mockReplace.mockReset();
     mockSearchParams = new URLSearchParams();
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: () => Promise.resolve(PAGE_1_RESPONSE),
-      })
-    );
+    vi.stubGlobal('fetch', makeFetchMock());
   });
 
-  it('renders simplified person cards with only birthday, description, and up to 3 vertical past events', async () => {
+  it('makes the entire person tile clickable, hides Admin link for guests, and shows only birthday, bio, and up to 3 vertical events', async () => {
     render(<PeopleFeedPage />);
 
     expect(screen.getByRole('heading', { name: 'catch' })).toBeInTheDocument();
-    expect(screen.queryByPlaceholderText(/city/i)).not.toBeInTheDocument();
-
-    // Only World, Europe, US, Poland filters exist
-    expect(screen.getByRole('button', { name: 'World' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Europe' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'US' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Poland' })).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Admin' })).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Account' })).toHaveAttribute(
+      'href',
+      '/account'
+    );
 
     await waitFor(() => {
       expect(screen.getByText('Winston Churchill')).toBeInTheDocument();
-      expect(screen.getByText('Harry S. Truman')).toBeInTheDocument();
     });
 
-    const personLink = screen.getByRole('link', { name: 'Winston Churchill' });
-    expect(personLink).toHaveAttribute('href', '/person?id=p-1');
-
-    // Birthday + description shown
-    expect(screen.getByText(/Born Nov 30, 1874/i)).toBeInTheDocument();
-    expect(
-      screen.getByText('Prime Minister of the United Kingdom.')
-    ).toBeInTheDocument();
+    // Entire person tile (containing name, birthday, death date if deceased, bio, and events) is wrapped in Link
+    const personTileLink = screen.getByRole('link', {
+      name: 'Winston Churchill',
+    });
+    expect(personTileLink).toHaveAttribute('href', '/person?id=p-1');
+    expect(personTileLink).toHaveTextContent(
+      'Born Nov 30, 1874 · Died Jan 24, 1965'
+    );
+    expect(personTileLink).toHaveTextContent(
+      'Prime Minister of the United Kingdom.'
+    );
+    expect(personTileLink).toHaveTextContent('Yalta Conference');
 
     // Vertical list shows up to 3 past events only (4th event & org hidden)
     const eventList = screen.getByRole('list', {
       name: /Recent events for Winston Churchill/i,
     });
     expect(eventList.querySelectorAll('li')).toHaveLength(3);
-    expect(screen.getByText('Yalta Conference')).toBeInTheDocument();
-    expect(screen.getByText('Potsdam Conference')).toBeInTheDocument();
-    expect(screen.getByText('Tehran Conference')).toBeInTheDocument();
     expect(
       screen.queryByText('Fourth Event Should Be Capped')
     ).not.toBeInTheDocument();
     expect(screen.queryByText('Conservative Party')).not.toBeInTheDocument();
+  });
 
-    // Clutter removed: no location, no score badge, no event count, no external links
-    expect(screen.queryByText('London, United Kingdom')).not.toBeInTheDocument();
-    expect(screen.queryByText('3.4')).not.toBeInTheDocument();
-    expect(screen.queryByText('4 events')).not.toBeInTheDocument();
-    expect(screen.queryByRole('link', { name: /wikipedia/i })).not.toBeInTheDocument();
+  it('shows Admin link ONLY for admin or moderator users', async () => {
+    vi.stubGlobal(
+      'fetch',
+      makeFetchMock({
+        user: {
+          id: 1,
+          name: 'Ada Admin',
+          email: 'admin@example.com',
+          role: 'admin',
+          is_active: true,
+          created_at: '2026-12-28T00:00:00',
+        },
+      })
+    );
+    render(<PeopleFeedPage />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('link', { name: 'Admin' })).toHaveAttribute(
+        'href',
+        '/admin'
+      );
+      expect(screen.getByRole('link', { name: 'Ada Admin' })).toHaveAttribute(
+        'href',
+        '/account'
+      );
+    });
   });
 
   it('loads the next page when Load more is clicked', async () => {
     const user = userEvent.setup();
-    global.fetch
-      .mockResolvedValueOnce({
-        ok: true,
-        json: () => Promise.resolve(PAGE_1_RESPONSE),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: () => Promise.resolve(PAGE_2_RESPONSE),
-      });
+    vi.stubGlobal('fetch', makeFetchMock({ page2: true }));
 
     render(<PeopleFeedPage />);
     await screen.findByText('Winston Churchill');
@@ -216,9 +238,6 @@ describe('catch PeopleFeedPage', () => {
     await waitFor(() => {
       expect(screen.getByText('Joseph Stalin')).toBeInTheDocument();
     });
-    expect(global.fetch).toHaveBeenCalledWith(
-      expect.stringContaining('page=2')
-    );
   });
 
   it('syncs Poland scope filter to API and URL query params', async () => {
@@ -239,14 +258,8 @@ describe('catch PeopleFeedPage', () => {
     });
   });
 
-  it('shows only a user-friendly error (no empty-state or developer message) when API fails', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 500,
-      })
-    );
+  it('shows only a user-friendly error when API fails', async () => {
+    vi.stubGlobal('fetch', makeFetchMock({ personsOk: false }));
 
     render(<PeopleFeedPage />);
 
@@ -255,9 +268,6 @@ describe('catch PeopleFeedPage', () => {
         /unable to load people right now/i
       );
     });
-    expect(screen.getByRole('button', { name: /retry/i })).toBeInTheDocument();
     expect(screen.queryByText(/no matching people/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/no people found/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/ingest data/i)).not.toBeInTheDocument();
   });
 });

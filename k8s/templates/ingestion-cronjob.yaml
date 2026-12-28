@@ -62,6 +62,10 @@ spec:
             env:
               - name: DATABASE_URL
                 value: {{ $dbUrl | quote }}
+              {{- if .Values.backend.auth.internalServiceToken }}
+              - name: INTERNAL_SERVICE_TOKEN
+                value: {{ .Values.backend.auth.internalServiceToken | quote }}
+              {{- end }}
               {{- if .Values.ingestion.autoLoad }}
               - name: RECOMPUTE_SCORES_URL
                 value: {{ $streamRecomputeUrl | quote }}
@@ -255,6 +259,11 @@ spec:
               limits:
                 cpu: 250m
                 memory: 256Mi
+            {{- if .Values.backend.auth.internalServiceToken }}
+            env:
+              - name: INTERNAL_SERVICE_TOKEN
+                value: {{ .Values.backend.auth.internalServiceToken | quote }}
+            {{- end }}
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:
@@ -313,6 +322,11 @@ spec:
               limits:
                 cpu: 250m
                 memory: 256Mi
+            {{- if .Values.backend.auth.internalServiceToken }}
+            env:
+              - name: INTERNAL_SERVICE_TOKEN
+                value: {{ .Values.backend.auth.internalServiceToken | quote }}
+            {{- end }}
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:
@@ -371,6 +385,11 @@ spec:
               limits:
                 cpu: 250m
                 memory: 256Mi
+            {{- if .Values.backend.auth.internalServiceToken }}
+            env:
+              - name: INTERNAL_SERVICE_TOKEN
+                value: {{ .Values.backend.auth.internalServiceToken | quote }}
+            {{- end }}
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:
@@ -427,6 +446,11 @@ spec:
               limits:
                 cpu: 250m
                 memory: 256Mi
+            {{- if .Values.backend.auth.internalServiceToken }}
+            env:
+              - name: INTERNAL_SERVICE_TOKEN
+                value: {{ .Values.backend.auth.internalServiceToken | quote }}
+            {{- end }}
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:
@@ -484,6 +508,11 @@ spec:
               limits:
                 cpu: 250m
                 memory: 256Mi
+            {{- if .Values.backend.auth.internalServiceToken }}
+            env:
+              - name: INTERNAL_SERVICE_TOKEN
+                value: {{ .Values.backend.auth.internalServiceToken | quote }}
+            {{- end }}
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:

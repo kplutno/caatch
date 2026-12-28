@@ -88,6 +88,13 @@ PUBLISHER_NAMES: dict[str, str] = {
     "wyborcza.pl": "Gazeta Wyborcza",
     "polsatnews.pl": "Polsat News",
     "rmf24.pl": "RMF24",
+    "interia.pl": "Interia",
+    "oko.press": "OKO.press",
+    "wpolityce.pl": "wPolityce.pl",
+    "dorzeczy.pl": "Do Rzeczy",
+    "niezalezna.pl": "Niezależna.pl",
+    "tvp.info": "TVP Info",
+    "gazeta.pl": "Gazeta.pl",
     "notesfrompoland.com": "Notes from Poland",
     "kyivindependent.com": "The Kyiv Independent",
     "en.wikipedia.org": "Wikipedia",
@@ -524,16 +531,33 @@ async def fetch_rss_publications(
     )
     engine = PublicationEngine(fetched_at=fetched_at)
 
-    # Index multi-word person & org names (len >= 6) for fast substring mention matching
-    matchable_targets: list[tuple[str, str, str]] = []
+    # Inverted 4-char prefix bucket index for O(article_tokens) matching across 100k+ entities
+    # while supporting Polish/Slavic inflection stems (e.g. "Jarosława Kaczyńskiego").
+    prefix_buckets: dict[
+        str, list[tuple[str, str | None, re.Pattern[str] | None, str, str]]
+    ] = {}
     for (etype, norm_name), eid in (known_by_name or {}).items():
         if etype in {"person", "organization", "event"} and len(norm_name) >= 6:
             if etype == "person" and " " not in norm_name:
                 continue
-            matchable_targets.append((norm_name, eid, etype))
+            parts = norm_name.split()
+            if not parts or len(parts[0]) < 4:
+                continue
+            bucket_key = parts[0][:4]
+            last_stem: str | None = None
+            stem_re: re.Pattern[str] | None = None
+            if etype == "person" and len(parts) == 2 and len(parts[1]) >= 6:
+                first_stem = parts[0][: max(4, len(parts[0]) - 2)]
+                last_stem = parts[1][: max(5, len(parts[1]) - 2)]
+                stem_re = re.compile(
+                    rf"\b{re.escape(first_stem)}[a-z]{{0,5}}\s+{re.escape(last_stem)}[a-z]{{0,6}}\b"
+                )
+            prefix_buckets.setdefault(bucket_key, []).append(
+                (norm_name, last_stem, stem_re, eid, etype)
+            )
 
     try:
-        sem = asyncio.Semaphore(4)
+        sem = asyncio.Semaphore(6)
 
         async def _get_feed(url: str) -> list[RssItem]:
             async with sem:
@@ -579,22 +603,39 @@ async def fetch_rss_publications(
                 )
                 haystack = re.sub(r"[^a-z0-9]+", " ", folded.lower())
                 haystack_padded = f" {haystack} "
-                matched_count = 0
-                for norm_name, eid, etype in matchable_targets:
-                    if f" {norm_name} " in haystack_padded:
-                        engine.link_mention(
-                            publication_id=pub_id,
-                            target_id=eid,
-                            target_type=etype,
-                            description=f"Mentioned in {item.publisher}",
-                            source_url=item.url,
-                            source_name="rss_feed",
-                            published_at=item.published_at,
-                            source_updated_at=item.updated_at,
+                article_prefixes = {
+                    tok[:4] for tok in haystack.split() if len(tok) >= 4
+                }
+                matched_ids: set[str] = set()
+                for prefix in article_prefixes:
+                    candidates = prefix_buckets.get(prefix)
+                    if not candidates:
+                        continue
+                    for norm_name, last_stem, stem_re, eid, etype in candidates:
+                        if eid in matched_ids:
+                            continue
+                        is_match = f" {norm_name} " in haystack_padded or (
+                            stem_re is not None
+                            and last_stem is not None
+                            and last_stem in haystack
+                            and stem_re.search(haystack) is not None
                         )
-                        matched_count += 1
-                        if matched_count >= 12:
-                            break
+                        if is_match:
+                            matched_ids.add(eid)
+                            engine.link_mention(
+                                publication_id=pub_id,
+                                target_id=eid,
+                                target_type=etype,
+                                description=f"Mentioned in {item.publisher}",
+                                source_url=item.url,
+                                source_name="rss_feed",
+                                published_at=item.published_at,
+                                source_updated_at=item.updated_at,
+                            )
+                            if len(matched_ids) >= 12:
+                                break
+                    if len(matched_ids) >= 12:
+                        break
     finally:
         if owns_client:
             await client.aclose()

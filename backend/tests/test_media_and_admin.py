@@ -86,12 +86,11 @@ async def test_media_seed_enrichment_and_admin_hitl_workflow(
 
     # 2. Check Admin Overview & HITL Moderation Queue
     ov = (await client.get("/api/admin/overview")).json()
-    assert ov["service"]["status"] == "healthy"
     assert ov["graph"]["total_media_outlets"] >= 40
     assert ov["media_distribution"]["rated_publications"] == 1
 
     queue = (await client.get("/api/admin/hitl-queue")).json()
-    assert len(queue["taxonomy"]) >= 5
+    assert "taxonomy" not in queue  # Static filler removed
     unclassified = queue["queues"]["unclassified_media"]
     assert any(u["suggested_domain"] == "custompolishnews.pl" for u in unclassified)
     assert any(p["name"] == "Jan Kowalski" for p in queue["queues"]["missing_top_bios"])

@@ -204,3 +204,36 @@ async def test_loader_respects_entity_alias_and_redirects_edges(tmp_path: Path) 
     ).fetchone()[0]
     assert churchill_srcs == 0
     conn.close()
+
+
+@pytest.mark.asyncio
+async def test_loader_populates_denormalized_connection_columns(tmp_path: Path) -> None:
+    store = ParquetStore(tmp_path / "data")
+    db_path = tmp_path / "caatch_denorm.sqlite"
+    _init_sqlite_schema(db_path)
+
+    # Upgrade connection table with denormalized fast-detail columns
+    conn = sqlite3.connect(db_path)
+    conn.execute("ALTER TABLE connection ADD COLUMN source_type TEXT")
+    conn.execute("ALTER TABLE connection ADD COLUMN target_type TEXT")
+    conn.execute("ALTER TABLE connection ADD COLUMN effective_at TEXT")
+    conn.commit()
+    conn.close()
+
+    raw = _sample_raw_entities()
+    t1 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    ds1 = transform_wikidata_snapshot(raw, fetched_at=t1)
+    store.append_batch(ds1, run_id="denorm-1")
+
+    await load_parquet_to_database(
+        store, f"sqlite:///{db_path}", batch_size=2, incremental=False
+    )
+
+    conn = sqlite3.connect(db_path)
+    rows = conn.execute(
+        "SELECT source_type, target_type, effective_at FROM connection"
+    ).fetchall()
+    conn.close()
+    assert len(rows) == 5
+    assert all(r[0] is not None and r[1] is not None for r in rows)
+    assert any(r[2] is not None for r in rows)

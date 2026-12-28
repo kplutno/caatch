@@ -344,17 +344,32 @@ def get_policy(
     return FRESHNESS_POLICIES.get((lbl, ctype), DEFAULT_POLICY)
 
 
+def compute_source_reliability_freshness_scale(
+    avg_reliability: float | None,
+) -> float:
+    """Scale effective freshness in [0.35, 1.0] based on source media reliability.
+
+    High-reliability outlets (e.g. Reuters/AP/PAP at 0.95) preserve ~97% of raw
+    freshness; low-reliability tabloids/PR wires (0.35) are discounted to ~58%
+    so unverified or low-credibility sources rank lower in both freshness and weight.
+    """
+    if avg_reliability is None:
+        return 1.0
+    clamped = max(0.0, min(1.0, avg_reliability))
+    return round(0.35 + 0.65 * clamped, 4)
+
+
 def compute_provenance_multiplier(
     source_count: int,
     *,
     avg_reliability: float | None = None,
     spectrum_buckets: int = 0,
 ) -> float:
-    """Bounded provenance confidence multiplier [0.80, 1.40].
+    """Bounded provenance confidence multiplier [0.70, 1.45].
 
     Combines:
     - Logarithmic source-count boost (`1.0 .. 1.25`)
-    - Media factual reliability scaling (`0.85 + 0.30 * avg_reliability`) when rated
+    - Media factual reliability scaling (`0.70 + 0.55 * avg_reliability`) when rated
     - Cross-spectrum corroboration bonus (`+6%` for 2 buckets, `+12%` for all 3:
       left + center + right agreeing on the same event/connection)
     """
@@ -362,7 +377,7 @@ def compute_provenance_multiplier(
         1.0 if source_count <= 0 else min(1.25, 1.0 + 0.08 * math.log1p(source_count))
     )
     reliability_factor = (
-        (0.85 + 0.30 * max(0.0, min(1.0, avg_reliability)))
+        (0.70 + 0.55 * max(0.0, min(1.0, avg_reliability)))
         if avg_reliability is not None
         else 1.0
     )
@@ -370,7 +385,7 @@ def compute_provenance_multiplier(
         1.12 if spectrum_buckets >= 3 else (1.06 if spectrum_buckets == 2 else 1.0)
     )
     return round(
-        min(1.40, max(0.80, base * reliability_factor * corroboration_bonus)), 4
+        min(1.45, max(0.70, base * reliability_factor * corroboration_bonus)), 4
     )
 
 
@@ -452,14 +467,20 @@ def evaluate_connection_freshness(
         elif counterpart.media_reliability is not None:
             effective_reliability = counterpart.media_reliability
 
+    # Apply source media reliability directly into BOTH freshness and weight
+    reliability_freshness_scale = compute_source_reliability_freshness_scale(
+        effective_reliability
+    )
+    adjusted_freshness = round(freshness * reliability_freshness_scale, 4)
+
     provenance_boost = compute_provenance_multiplier(
         source_count,
         avg_reliability=effective_reliability,
         spectrum_buckets=spectrum_buckets,
     )
-    weight = round(policy.base_weight * freshness * provenance_boost, 4)
+    weight = round(policy.base_weight * adjusted_freshness * provenance_boost, 4)
     return ConnectionScore(
-        freshness=round(freshness, 4),
+        freshness=adjusted_freshness,
         weight=weight,
         effective_at=effective_at,
         is_ongoing=is_ongoing,

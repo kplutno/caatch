@@ -1,6 +1,10 @@
-"""Admin, Observability, Media Credibility & Human-in-the-Loop (HITL) Moderation API."""
+"""Admin & Moderator API: Data Quality, Media Reliability/Leaning & HITL Review Queues.
 
-import os
+Application/infrastructure observability lives in the ELK/Kibana stack; this API serves
+ONLY non-technical data quality checks, media outlet ratings, and human-in-the-loop
+moderation queues — strictly gated to `admin` and `moderator` roles.
+"""
+
 import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Any
@@ -20,14 +24,10 @@ from app.models.media import (
     PoliticalLeaning,
     ReliabilityTier,
 )
-from app.models.resilience import EntityAlias
 from app.models.source import SourceReference
+from app.models.user import User
 from app.observability import log_pipeline_event
-from app.services.cache import (
-    connection_count_cache,
-    entity_count_cache,
-    invalidate_entity_caches,
-)
+from app.services.cache import admin_dashboard_cache, invalidate_entity_caches
 from app.services.db_resilience import list_pipeline_runs, record_pipeline_run
 from app.services.dedup_pipeline import _NON_PERSON_EXACT, is_junk_person_name
 from app.services.media_registry import (
@@ -35,41 +35,9 @@ from app.services.media_registry import (
     extract_domain,
     seed_default_media_outlets,
 )
+from app.services.security import require_admin, require_moderator_or_admin
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
-
-_HITL_TAXONOMY: list[dict[str, str]] = [
-    {
-        "stage": "Exact / High-Confidence Deduplication (>=0.92)",
-        "mode": "automated",
-        "reason": "Deterministic QID, Sejm ID, and high-overlap neighbor merges are safe without review.",
-    },
-    {
-        "stage": "Ambiguous Deduplication & Homonyms (0.78–0.91)",
-        "mode": "human_in_the_loop",
-        "reason": "Similar names across regions/eras (e.g. father/son politicians or acronym orgs) need human confirmation to avoid wrongful merges.",
-    },
-    {
-        "stage": "Media Outlet Political Leaning & Reliability Ratings",
-        "mode": "human_in_the_loop",
-        "reason": "Editorial line changes over time (e.g. public broadcasters after elections, newly emerging portals); moderators verify & override starter scores.",
-    },
-    {
-        "stage": "Top-People Missing Biographies / Role Affiliations",
-        "mode": "human_in_the_loop",
-        "reason": "When Wikidata/Wikipedia lacks an English bio or newly appointed cabinet roles haven't synced yet, moderator curation prevents empty cards and preserves manual edits.",
-    },
-    {
-        "stage": "Golden-Link Verification & Edge Disambiguation",
-        "mode": "human_in_the_loop",
-        "reason": "Verifying obvious political facts (PM -> party, NATO SG -> NATO) and deciding whether an ambiguous NER mention is a person vs place/book title.",
-    },
-    {
-        "stage": "Link Freshness Decay, Weighting & Publication Promotion",
-        "mode": "automated",
-        "reason": "Purely mathematical exponential decay + reliability/corroboration multiplier executed on schedule.",
-    },
-]
 
 
 class ModeratorEntityPatch(BaseModel):
@@ -82,8 +50,12 @@ class ModeratorEntityPatch(BaseModel):
 @router.get("/overview")
 async def get_admin_overview(
     session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
 ) -> dict[str, Any]:
-    """Single-request observability & data-quality overview for the Admin dashboard."""
+    """Return data-quality summary, content counts, media spectrum, and recent runs."""
+    cached = admin_dashboard_cache.get("overview")
+    if cached is not None:
+        return dict(cached)
     entity_rows = (
         await session.exec(
             select(col(Entity.type), func.count()).group_by(col(Entity.type))
@@ -99,20 +71,8 @@ async def get_admin_overview(
     for etype, cnt in entity_rows:
         entities_by_type[str(getattr(etype, "value", etype))] = int(cnt)
 
-    conn_rows = (
-        await session.exec(
-            select(col(Connection.label), func.count()).group_by(col(Connection.label))
-        )
-    ).all()
-    connections_by_label = {
-        str(getattr(lbl, "value", lbl)): int(cnt) for lbl, cnt in conn_rows
-    }
-
-    total_sources = int(
-        (await session.exec(select(func.count()).select_from(SourceReference))).one()
-    )
-    total_aliases = int(
-        (await session.exec(select(func.count()).select_from(EntityAlias))).one()
+    total_connections = int(
+        (await session.exec(select(func.count()).select_from(Connection))).one()
     )
     total_outlets = int(
         (await session.exec(select(func.count()).select_from(MediaOutlet))).one()
@@ -141,30 +101,17 @@ async def get_admin_overview(
             if avg_rel is not None:
                 rel_sum += float(avg_rel) * cnt
 
-    recent_runs = await list_pipeline_runs(session, limit=20)
+    recent_runs = await list_pipeline_runs(session, limit=12)
     quality_runs = await list_pipeline_runs(
         session, pipeline_name="quality_check", limit=5
     )
     latest_quality = quality_runs[0] if quality_runs else None
 
-    return {
-        "service": {
-            "status": "healthy",
-            "environment": os.getenv("CAATCH_ENV", "dev"),
-            "build_tag": os.getenv("IMAGE_TAG", "local-dev"),
-            "db_dialect": session.get_bind().dialect.name,
-            "cache_entries": {
-                "entity_count_cache": len(entity_count_cache),
-                "connection_count_cache": len(connection_count_cache),
-            },
-        },
+    result = {
         "graph": {
             "total_entities": sum(entities_by_type.values()),
             "entities_by_type": entities_by_type,
-            "total_connections": sum(connections_by_label.values()),
-            "connections_by_label": connections_by_label,
-            "total_sources": total_sources,
-            "total_aliases": total_aliases,
+            "total_connections": total_connections,
             "total_media_outlets": total_outlets,
         },
         "media_distribution": {
@@ -174,26 +121,23 @@ async def get_admin_overview(
             "by_leaning": media_by_leaning,
         },
         "latest_quality": latest_quality,
-        "quality_history": quality_runs,
         "recent_runs": recent_runs,
-        "observability_links": {
-            "kibana_dashboard": os.getenv(
-                "KIBANA_DASHBOARD_URL",
-                "http://localhost:5601/app/dashboards#/view/caatch-observability-dev",
-            ),
-            "cockroach_ui": os.getenv("COCKROACH_UI_URL", "http://localhost:8080"),
-            "api_docs": "/docs",
-        },
     }
+    admin_dashboard_cache.set("overview", result)
+    return result
 
 
 @router.get("/hitl-queue")
 async def get_hitl_moderation_queue(
     session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
     limit: int = Query(default=15, ge=1, le=50),
 ) -> dict[str, Any]:
-    """Return concrete items requiring human moderator review across 4 HITL queues."""
-    # 1. Top unclassified media publishers (publications where media_leaning IS NULL)
+    """Return concrete items needing human review (no static filler text)."""
+    cache_key = f"hitl:{limit}"
+    cached = admin_dashboard_cache.get(cache_key)
+    if cached is not None:
+        return dict(cached)
     unclassified_rows = (
         await session.exec(
             select(
@@ -224,7 +168,6 @@ async def get_hitl_moderation_queue(
         for pub, cnt, sample_url in unclassified_rows
     ]
 
-    # 2. Top-relevance people with missing or placeholder descriptions
     placeholder_or_missing = and_(
         col(Entity.type) == EntityType.person,
         or_(
@@ -247,14 +190,11 @@ async def get_hitl_moderation_queue(
             "name": p.name,
             "country_code": p.country_code,
             "description": p.description,
-            "relevance_score": p.relevance_score,
             "connection_count": p.connection_count,
-            "external_id": p.external_id,
         }
         for p in missing_bio_rows
     ]
 
-    # 3. Suspicious NER person entries needing moderator purge/approval
     junk_cond = and_(
         col(Entity.type) == EntityType.person,
         or_(
@@ -276,22 +216,20 @@ async def get_hitl_moderation_queue(
         {
             "id": str(p.id),
             "name": p.name,
-            "external_id": p.external_id,
             "connection_count": p.connection_count,
             "reason": (
-                "Known non-person place/org"
+                "Place or organization listed as a person"
                 if p.name.strip().lower() in _NON_PERSON_EXACT
                 else (
-                    "NER artifact (leading article / pattern)"
+                    "Likely article headline fragment"
                     if is_junk_person_name(p.name, p.external_id)
-                    else "Requires manual check"
+                    else "Needs manual check"
                 )
             ),
         }
         for p in junk_rows
     ]
 
-    # 4. Latest quality check sample failures (golden links, etc.)
     q_runs = await list_pipeline_runs(session, pipeline_name="quality_check", limit=1)
     golden_gaps: list[str] = []
     if q_runs and isinstance(q_runs[0].get("summary"), dict):
@@ -299,8 +237,7 @@ async def get_hitl_moderation_queue(
             if isinstance(chk, dict) and chk.get("name") == "golden_links":
                 golden_gaps = list(chk.get("sample_failures", []))
 
-    return {
-        "taxonomy": _HITL_TAXONOMY,
+    payload = {
         "queues": {
             "unclassified_media": unclassified_media,
             "missing_top_bios": missing_top_bios,
@@ -308,11 +245,14 @@ async def get_hitl_moderation_queue(
             "golden_link_gaps": golden_gaps,
         },
     }
+    admin_dashboard_cache.set(cache_key, payload)
+    return payload
 
 
 @router.get("/media-outlets")
 async def list_media_outlets(
     session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
     leaning: PoliticalLeaning | None = None,
     tier: ReliabilityTier | None = None,
     search: str | None = None,
@@ -341,8 +281,9 @@ async def list_media_outlets(
 @router.post("/media-outlets/seed")
 async def seed_and_apply_media_outlets(
     session: Annotated[AsyncSession, Depends(get_session)],
+    _admin: Annotated[User | None, Depends(require_admin)],
 ) -> dict[str, Any]:
-    """Seed starter media outlets (preserving moderator overrides) and tag publications."""
+    """Admin-only: seed starter media outlets (preserving verified edits) and tag publications."""
 
     async def _run() -> dict[str, Any]:
         seed_stats = await seed_default_media_outlets(session)
@@ -359,8 +300,9 @@ async def seed_and_apply_media_outlets(
 async def upsert_media_outlet(
     payload: MediaOutletUpsert,
     session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
 ) -> dict[str, Any]:
-    """Moderator create/update of a media outlet's leaning & reliability (human_verified=True)."""
+    """Moderator/admin create/update of a media outlet's leaning & reliability."""
     domain = extract_domain(payload.domain) or payload.domain.strip().lower()
     if not domain:
         raise HTTPException(status_code=400, detail="Valid media domain is required")
@@ -402,7 +344,6 @@ async def upsert_media_outlet(
     await session.commit()
     await session.refresh(outlet)
 
-    # Propagate updated rating to matching publications immediately
     apply_stats = await apply_media_ratings_to_publications(session)
     invalidate_entity_caches()
     return {"outlet": outlet.model_dump(), **apply_stats}
@@ -413,8 +354,9 @@ async def moderate_entity(
     entity_id: uuid.UUID,
     patch: ModeratorEntityPatch,
     session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
 ) -> dict[str, Any]:
-    """Moderator edit of an entity; locks `origin='manual'` so ingestion preserves it."""
+    """Moderator/admin edit of an entity; locks `origin='manual'` so ingestion preserves it."""
     ent = await session.get(Entity, entity_id)
     if ent is None:
         raise HTTPException(status_code=404, detail="Entity not found")
@@ -444,8 +386,9 @@ async def moderate_entity(
 async def moderator_purge_entity(
     entity_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
 ) -> dict[str, str]:
-    """Moderator delete of an NER junk entity with cascading edge/source cleanup."""
+    """Moderator/admin removal of an invalid entity with cascading edge/source cleanup."""
     ent = await session.get(Entity, entity_id)
     if ent is None:
         raise HTTPException(status_code=404, detail="Entity not found")

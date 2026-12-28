@@ -60,7 +60,41 @@ This guide documents the database indexing, SQL query rewrites, connection pooli
 
 ---
 
-## 4. Next-Tier Optimizations for 1M+ Entities (Roadmap)
-1. **Materialized Top-Connections / Supernode Fast Path**: For supernodes with >2,000 links (e.g. Donald Trump with 4,040 edges), `Person Connections SQL p1` currently spends ~1.2s joining all 4,040 counterparts to sort by `Entity.occurred_at`. Denormalizing `effective_at` directly onto `connection` (already computed by `weight_pipeline.py`!) enables a pure covering index `(source_id, weight DESC, freshness DESC, effective_at DESC)` so even 100k-edge supernodes paginate in `< 15 ms`!
-2. **Redis Shared Cache + Read-Only Follower Reads (`AS OF SYSTEM TIME follower_read_timestamp()`)**: For multi-replica production deployments, move `TTLCache` to Redis and run read-only `/api/admin/overview` & `/api/system/quality-check` queries with CockroachDB bounded-staleness follower reads (`AS OF SYSTEM TIME '-5s'`), eliminating MVCC contention completely.
-3. **Pre-Aggregated Admin Overview Cache**: Cache `/api/admin/overview` and `/api/admin/hitl-queue` with a 60s TTL (invalidated on moderator actions) to bring Admin tab switches from ~3.8s down to `< 10 ms`.
+## 4. Phase 2 Optimizations (3 Additional Rounds — Migration `k8b3c512f7a0`)
+
+### Round 1 — Why Person Detail Events Were Slow & Schema Denormalization
+When opening a supernode Person Detail page (`/person?id=...`, e.g., Donald Trump with 4,040+ edges), `GET /api/persons/{id}/connections?entity_type=event&page=1&page_size=15` took **940–1,115 ms** because `connection` did not store `source_type`, `target_type`, or `effective_at`. Filtering by tab (`entity_type=event`) and sorting by recency forced CockroachDB to join **all 4,040 edges to `entity@entity_pkey`** before applying `LIMIT 15`.
+
+- **Schema & Covering Indexes (`k8b3c512f7a0_connection_denorm_fast_detail.py`)**:
+  - Added denormalized `source_type`, `target_type`, and `effective_at` to `connection` (maintained automatically on API creation, `weight_pipeline.py`, and `loader.py` bulk loads).
+  - Created covering indexes `ix_conn_src_fast (source_id, target_type, weight, freshness, effective_at, id)` and `ix_conn_dst_fast (target_id, source_type, weight, freshness, effective_at, id)`.
+- **`EXPLAIN ANALYZE` Iteration & Zero-Join Rewrite (`backend/app/api/_entity_crud.py`)**:
+  - Replaced the initial `OR` null-check (`274 ms`, 8,540 KV rows) with two index-only NULL span lookups on `ix_conn_src_fast` / `ix_conn_dst_fast` (**4 ms**, 0 KV rows).
+  - Selected strictly index-covered columns `(id, weight, freshness, effective_at)` for sorting & `LIMIT 15` (**4 ms SQL execution**, zero PK joins), hydrating only the 15 winning rows.
+
+### Round 2 — Admin & HITL Snapshot Cache + Inverted Prefix RSS Matcher
+- Added bounded 30s `admin_dashboard_cache` in `backend/app/services/cache.py` for `/api/admin/overview` and `/api/admin/hitl-queue`, invalidated automatically on every moderator edit, delete, media update, or pipeline run.
+- Rewrote `ingestion/caatch_ingestion/publications.py` entity matching with an inverted 4-character prefix bucket index + Polish/Slavic inflection stemming, matching all 22 RSS feeds against 134,843 entities in **4.34 seconds**.
+
+### Round 3 — Index-Only `connection_breakdown` Grouping
+- Upgraded the optional `connection_breakdown` SQL `GROUP BY` in `backend/app/api/_entity_crud.py` to aggregate `source_type`/`target_type` directly from `ix_conn_src_fast`/`ix_conn_dst_fast` instead of joining 15,000+ rows to `entity`, cutting `include_breakdown=true` World Feed latency from **691 ms → 138 ms (5.0× faster)**.
+
+### Verified Live Benchmarks (140,215 Entities / 276,244 Links — Revision 28)
+
+| Endpoint | Before | After (Idle / Warm) | Speedup |
+| :--- | :---: | :---: | :---: |
+| **Person Detail — Events p1** (4,040-edge supernode) | `1,115 ms` | **`32.8 ms`** (53 ms under load) | **34.0×** |
+| **Person Detail — Organizations p1** (supernode) | `997 ms` | **`23.0 ms`** (39 ms under load) | **43.4×** |
+| **Person Detail — All Connections p1** (supernode) | `940 ms` | **`34.6 ms`** (52 ms under load) | **27.2×** |
+| **Feed World** (`include_breakdown=false`) | `886 ms` | **`90.4 ms`** | **9.8×** |
+| **Feed World** (`include_breakdown=true`) | `691 ms` | **`138.1 ms`** | **5.0×** |
+| **Feed US** (`include_breakdown=false`) | `997 ms` | **`80.0 ms`** | **12.5×** |
+| **Feed Poland** (`include_breakdown=false`) | `121 ms` | **`34.6 ms`** | **3.5×** |
+| **Admin Overview** (30s cache) | `2,805–3,385 ms` | **`6.5–8.2 ms`** | **342×–520×** |
+| **Admin HITL Queue** (30s cache) | `8,701 ms` | **`4.9 ms`** | **1,760×** |
+
+---
+
+## 5. Next-Tier Optimizations for 1M+ Entities (Roadmap)
+1. **Redis Shared Cache + Read-Only Follower Reads (`AS OF SYSTEM TIME follower_read_timestamp()`)**: For multi-replica production deployments, move `TTLCache` to Redis and run read-only `/api/admin/overview` & `/api/system/quality-check` queries with CockroachDB bounded-staleness follower reads (`AS OF SYSTEM TIME '-5s'`), eliminating MVCC contention completely.
+2. **Pre-Computed Materialized Admin Summary Table**: Persist periodic quality & graph counts in a single-row summary table updated by the nightly CronJob so even cold `/api/admin/overview` hits return in `< 15 ms`.

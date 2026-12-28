@@ -4,6 +4,14 @@ backend:
   replicas: 1
   image:
     pullPolicy: IfNotPresent
+  auth:
+    jwtSecret: "caatch-local-dev-only-jwt-signing-secret-change-in-prod"
+    internalServiceToken: "caatch-dev-internal-cron-token"
+    allowedOrigins: "http://localhost:3000,http://127.0.0.1:3000"
+    cookieSecure: "false"
+    bootstrapAdminEmail: "admin@caatch.app"
+    bootstrapAdminPassword: "CaatchAdmin2026"
+    bootstrapAdminName: "Caatch Admin"
 
 frontend:
   replicas: 1

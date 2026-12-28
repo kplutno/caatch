@@ -47,7 +47,7 @@ class WeightPipelineStats:
 
 async def _flush_connection_weights(
     session: AsyncSession,
-    updates: list[tuple[uuid.UUID, float, float, datetime]],
+    updates: list[tuple[uuid.UUID, float, float, datetime, str, str, datetime | None]],
     conns_by_id: dict[uuid.UUID, Connection],
 ) -> None:
     if not updates:
@@ -61,13 +61,19 @@ async def _flush_connection_weights(
                 SET
                     freshness = u.freshness,
                     weight = u.weight,
-                    weight_updated_at = u.updated_at
+                    weight_updated_at = u.updated_at,
+                    source_type = u.source_type,
+                    target_type = u.target_type,
+                    effective_at = u.effective_at
                 FROM unnest(
                     CAST(:ids AS uuid[]),
                     CAST(:freshnesses AS float8[]),
                     CAST(:weights AS float8[]),
-                    CAST(:updated_ats AS timestamp[])
-                ) AS u(id, freshness, weight, updated_at)
+                    CAST(:updated_ats AS timestamp[]),
+                    CAST(:source_types AS text[]),
+                    CAST(:target_types AS text[]),
+                    CAST(:effective_ats AS timestamp[])
+                ) AS u(id, freshness, weight, updated_at, source_type, target_type, effective_at)
                 WHERE c.id = u.id
                 """
             ),
@@ -76,15 +82,21 @@ async def _flush_connection_weights(
                 "freshnesses": [r[1] for r in updates],
                 "weights": [r[2] for r in updates],
                 "updated_ats": [r[3] for r in updates],
+                "source_types": [r[4] for r in updates],
+                "target_types": [r[5] for r in updates],
+                "effective_ats": [r[6] for r in updates],
             },
         )
     else:
-        for cid, fresh, w, ts in updates:
+        for cid, fresh, w, ts, stype, dtype, eff_at in updates:
             conn_obj = conns_by_id.get(cid)
             if conn_obj is not None:
                 conn_obj.freshness = fresh
                 conn_obj.weight = w
                 conn_obj.weight_updated_at = ts
+                conn_obj.source_type = stype
+                conn_obj.target_type = dtype
+                conn_obj.effective_at = eff_at
                 session.add(conn_obj)
 
 
@@ -297,25 +309,84 @@ async def run_link_weight_pipeline(
                     if bkt:
                         src_buckets.setdefault(tid, set()).add(bkt)
 
-        updates: list[tuple[uuid.UUID, float, float, datetime]] = []
+        # Also gather Publication -[MENTIONS]-> target_event ratings so event links
+        # inherit source reliability & cross-spectrum corroboration from citing articles!
+        event_ids = [
+            e.id for e in ents if str(getattr(e.type, "value", e.type)) == "event"
+        ]
+        event_rel_sums: dict[uuid.UUID, list[float]] = {}
+        event_buckets: dict[uuid.UUID, set[str]] = {}
+        if event_ids:
+            pub_rows = (
+                await session.exec(
+                    select(
+                        col(Connection.target_id),
+                        col(Entity.media_reliability),
+                        col(Entity.media_leaning),
+                    )
+                    .join(Entity, col(Entity.id) == col(Connection.source_id))
+                    .where(
+                        (col(Connection.label) == ConnectionLabel.MENTIONS.value)
+                        & (col(Connection.target_id).in_(event_ids))
+                        & (col(Entity.media_reliability).is_not(None))
+                    )
+                )
+            ).all()
+            for ev_id, pub_rel, pub_lean in pub_rows:
+                if pub_rel is not None:
+                    event_rel_sums.setdefault(ev_id, []).append(float(pub_rel))
+                bkt = spectrum_bucket(str(pub_lean) if pub_lean else None)
+                if bkt:
+                    event_buckets.setdefault(ev_id, set()).add(bkt)
+
+        updates: list[
+            tuple[uuid.UUID, float, float, datetime, str, str, datetime | None]
+        ] = []
         conns_by_id: dict[uuid.UUID, Connection] = {}
         for conn in chunk:
             src_ent = entity_map.get(conn.source_id)
             dst_ent = entity_map.get(conn.target_id)
             if src_ent is None or dst_ent is None:
                 continue
-            rels = src_rel_sums.get(conn.id)
+            rels = list(src_rel_sums.get(conn.id, ()))
+            buckets = set(src_buckets.get(conn.id, ()))
+            if conn.target_id in event_rel_sums:
+                rels.extend(event_rel_sums[conn.target_id])
+                buckets.update(event_buckets.get(conn.target_id, ()))
+            elif conn.source_id in event_rel_sums:
+                rels.extend(event_rel_sums[conn.source_id])
+                buckets.update(event_buckets.get(conn.source_id, ()))
             avg_rel = (sum(rels) / len(rels)) if rels else None
             score = evaluate_connection_freshness(
                 src_ent,
                 conn,
                 dst_ent,
                 now=ref_now,
-                source_count=src_counts.get(conn.id, 0),
+                source_count=src_counts.get(conn.id, 0) + len(rels),
                 avg_reliability=avg_rel,
-                spectrum_buckets=len(src_buckets.get(conn.id, ())),
+                spectrum_buckets=len(buckets),
             )
-            updates.append((conn.id, score.freshness, score.weight, ref_now))
+            eff_at = score.effective_at or (
+                conn.end_time
+                or conn.start_time
+                or dst_ent.ended_at
+                or dst_ent.published_at
+                or dst_ent.occurred_at
+                or src_ent.ended_at
+                or src_ent.published_at
+                or src_ent.occurred_at
+            )
+            updates.append(
+                (
+                    conn.id,
+                    score.freshness,
+                    score.weight,
+                    ref_now,
+                    str(getattr(src_ent.type, "value", src_ent.type)),
+                    str(getattr(dst_ent.type, "value", dst_ent.type)),
+                    eff_at.replace(tzinfo=None) if eff_at is not None else None,
+                )
+            )
             conns_by_id[conn.id] = conn
             touched_entities.add(conn.source_id)
             touched_entities.add(conn.target_id)

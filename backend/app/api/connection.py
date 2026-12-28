@@ -78,6 +78,18 @@ async def create_connection(
         )
 
     db_connection = Connection.model_validate(connection)
+    db_connection.source_type = str(getattr(source.type, "value", source.type))
+    db_connection.target_type = str(getattr(target.type, "value", target.type))
+    db_connection.effective_at = (
+        db_connection.end_time
+        or db_connection.start_time
+        or target.ended_at
+        or target.published_at
+        or target.occurred_at
+        or source.ended_at
+        or source.published_at
+        or source.occurred_at
+    )
     session.add(db_connection)
     await session.commit()
     await session.refresh(db_connection)

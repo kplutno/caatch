@@ -227,9 +227,84 @@ async def _load_postgres_or_cockroach(
                 ingested,
             )
 
-        # 2. Connections — redirect endpoints through entity_alias when present
-        conn_sql = (
+        # 2. Connections — redirect endpoints through entity_alias when present,
+        # and populate denormalized source_type/target_type/effective_at if present.
+        has_denorm_cols = bool(
+            await conn.fetchval(
+                """
+                SELECT COUNT(*) = 3
+                FROM information_schema.columns
+                WHERE table_name = 'connection'
+                  AND column_name IN ('source_type', 'target_type', 'effective_at')
+                """
+            )
+        )
+        if alias_table_exists and has_denorm_cols:
+            conn_sql = """
+            INSERT INTO connection (
+                id, source_id, target_id, source_type, target_type,
+                effective_at, label, description,
+                start_time, end_time, origin
+            )
+            SELECT
+                u.id,
+                e_src.id AS resolved_source_id,
+                e_dst.id AS resolved_target_id,
+                e_src.type AS source_type,
+                e_dst.type AS target_type,
+                COALESCE(u.start_time, e_dst.occurred_at, e_src.occurred_at) AS effective_at,
+                u.label, u.description,
+                u.start_time, u.end_time, 'ingested'
+            FROM unnest(
+                $1::uuid[], $2::uuid[], $3::uuid[], $4::text[],
+                $5::text[], $6::timestamp[], $7::timestamp[]
+            ) AS u(id, source_id, target_id, label, description, start_time, end_time)
+            LEFT JOIN entity_alias ea_src ON ea_src.alias_id = u.source_id
+            LEFT JOIN entity_alias ea_dst ON ea_dst.alias_id = u.target_id
+            JOIN entity e_src ON e_src.id = COALESCE(ea_src.canonical_id, u.source_id)
+            JOIN entity e_dst ON e_dst.id = COALESCE(ea_dst.canonical_id, u.target_id)
+            WHERE e_src.id != e_dst.id
+            ON CONFLICT (id) DO UPDATE SET
+                source_id = EXCLUDED.source_id,
+                target_id = EXCLUDED.target_id,
+                source_type = EXCLUDED.source_type,
+                target_type = EXCLUDED.target_type,
+                effective_at = COALESCE(EXCLUDED.effective_at, connection.effective_at),
+                description = EXCLUDED.description,
+                start_time = EXCLUDED.start_time,
+                end_time = EXCLUDED.end_time
+            WHERE connection.origin != 'manual'
             """
+        elif has_denorm_cols:
+            conn_sql = """
+            INSERT INTO connection (
+                id, source_id, target_id, source_type, target_type,
+                effective_at, label, description,
+                start_time, end_time, origin
+            )
+            SELECT
+                u.id, e_src.id, e_dst.id, e_src.type, e_dst.type,
+                COALESCE(u.start_time, e_dst.occurred_at, e_src.occurred_at),
+                u.label, u.description,
+                u.start_time, u.end_time, 'ingested'
+            FROM unnest(
+                $1::uuid[], $2::uuid[], $3::uuid[], $4::text[],
+                $5::text[], $6::timestamp[], $7::timestamp[]
+            ) AS u(id, source_id, target_id, label, description, start_time, end_time)
+            JOIN entity e_src ON e_src.id = u.source_id
+            JOIN entity e_dst ON e_dst.id = u.target_id
+            WHERE e_src.id != e_dst.id
+            ON CONFLICT (id) DO UPDATE SET
+                source_type = EXCLUDED.source_type,
+                target_type = EXCLUDED.target_type,
+                effective_at = COALESCE(EXCLUDED.effective_at, connection.effective_at),
+                description = EXCLUDED.description,
+                start_time = EXCLUDED.start_time,
+                end_time = EXCLUDED.end_time
+            WHERE connection.origin != 'manual'
+            """
+        elif alias_table_exists:
+            conn_sql = """
             INSERT INTO connection (
                 id, source_id, target_id, label, description,
                 start_time, end_time, origin
@@ -264,8 +339,8 @@ async def _load_postgres_or_cockroach(
                 end_time = EXCLUDED.end_time
             WHERE connection.origin != 'manual'
             """
-            if alias_table_exists
-            else """
+        else:
+            conn_sql = """
             INSERT INTO connection (
                 id, source_id, target_id, label, description,
                 start_time, end_time, origin
@@ -285,7 +360,6 @@ async def _load_postgres_or_cockroach(
                 end_time = EXCLUDED.end_time
             WHERE connection.origin != 'manual'
             """
-        )
         for chunk in _iter_slices(connections_df, batch_size):
             ids = [uuid.UUID(v) for v in chunk["id"].to_list()]
             src_ids = [uuid.UUID(v) for v in chunk["source_id"].to_list()]
@@ -550,6 +624,22 @@ def _load_sqlite(
                 rows,
             )
 
+        conn_cols = {
+            row[1] for row in cur.execute("PRAGMA table_info(connection)").fetchall()
+        }
+        has_denorm_sqlite = {"source_type", "target_type", "effective_at"}.issubset(
+            conn_cols
+        )
+        entity_meta: dict[str, tuple[str, str | None]] = {}
+        if has_denorm_sqlite:
+            for e_id, e_type, e_occ in cur.execute(
+                "SELECT id, type, occurred_at FROM entity"
+            ).fetchall():
+                entity_meta[uuid.UUID(str(e_id)).hex] = (
+                    str(e_type),
+                    str(e_occ) if e_occ is not None else None,
+                )
+
         for chunk in _iter_slices(connections_df, batch_size):
             rows = []
             for r in chunk.iter_rows(named=True):
@@ -559,36 +649,86 @@ def _load_sqlite(
                 dst_hex = alias_map.get(dst_hex, dst_hex)
                 if src_hex == dst_hex:
                     continue
-                rows.append(
-                    (
-                        uuid.UUID(r["id"]).hex,
-                        src_hex,
-                        dst_hex,
-                        str(r["label"]),
-                        r["description"],
-                        _fmt_dt_sqlite(r["start_time"]),
-                        _fmt_dt_sqlite(r["end_time"]),
-                        "ingested",
+                start_str = _fmt_dt_sqlite(r["start_time"])
+                end_str = _fmt_dt_sqlite(r["end_time"])
+                if has_denorm_sqlite:
+                    src_meta = entity_meta.get(src_hex)
+                    dst_meta = entity_meta.get(dst_hex)
+                    src_type = src_meta[0] if src_meta else None
+                    dst_type = dst_meta[0] if dst_meta else None
+                    eff_at = (
+                        start_str
+                        or (dst_meta[1] if dst_meta else None)
+                        or (src_meta[1] if src_meta else None)
                     )
-                )
+                    rows.append(
+                        (
+                            uuid.UUID(r["id"]).hex,
+                            src_hex,
+                            dst_hex,
+                            src_type,
+                            dst_type,
+                            eff_at,
+                            str(r["label"]),
+                            r["description"],
+                            start_str,
+                            end_str,
+                            "ingested",
+                        )
+                    )
+                else:
+                    rows.append(
+                        (
+                            uuid.UUID(r["id"]).hex,
+                            src_hex,
+                            dst_hex,
+                            str(r["label"]),
+                            r["description"],
+                            start_str,
+                            end_str,
+                            "ingested",
+                        )
+                    )
             if not rows:
                 continue
-            cur.executemany(
-                """
-                INSERT INTO connection (
-                    id, source_id, target_id, label, description,
-                    start_time, end_time, origin
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    source_id = excluded.source_id,
-                    target_id = excluded.target_id,
-                    description = excluded.description,
-                    start_time = excluded.start_time,
-                    end_time = excluded.end_time
-                WHERE connection.origin != 'manual'
-                """,
-                rows,
-            )
+            if has_denorm_sqlite:
+                cur.executemany(
+                    """
+                    INSERT INTO connection (
+                        id, source_id, target_id, source_type, target_type,
+                        effective_at, label, description,
+                        start_time, end_time, origin
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        source_id = excluded.source_id,
+                        target_id = excluded.target_id,
+                        source_type = excluded.source_type,
+                        target_type = excluded.target_type,
+                        effective_at = COALESCE(excluded.effective_at, connection.effective_at),
+                        description = excluded.description,
+                        start_time = excluded.start_time,
+                        end_time = excluded.end_time
+                    WHERE connection.origin != 'manual'
+                    """,
+                    rows,
+                )
+            else:
+                cur.executemany(
+                    """
+                    INSERT INTO connection (
+                        id, source_id, target_id, label, description,
+                        start_time, end_time, origin
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        source_id = excluded.source_id,
+                        target_id = excluded.target_id,
+                        description = excluded.description,
+                        start_time = excluded.start_time,
+                        end_time = excluded.end_time
+                    WHERE connection.origin != 'manual'
+                    """,
+                    rows,
+                )
 
         for chunk in _iter_slices(sources_df, batch_size):
             rows = []

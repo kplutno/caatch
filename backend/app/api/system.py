@@ -12,7 +12,8 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.database import get_session
 from app.models.connection import ConnectionLabel
 from app.models.entity import EntityType
-from app.observability import log_pipeline_event
+from app.models.user import User
+from app.observability import log_pipeline_event, log_quality_metrics
 from app.services.cache import invalidate_entity_caches
 from app.services.db_resilience import (
     create_pipeline_run,
@@ -25,6 +26,7 @@ from app.services.enrichment_pipeline import run_description_enrichment_pipeline
 from app.services.freshness import list_weight_policies
 from app.services.publication_engine import promote_sources_to_publications
 from app.services.quality_pipeline import run_quality_evaluation_pipeline
+from app.services.security import require_admin, require_moderator_or_admin
 from app.services.similarity_pipeline import run_people_similarity_pipeline
 from app.services.weight_pipeline import run_link_weight_pipeline
 
@@ -65,6 +67,7 @@ async def get_weight_policies():
 @router.post("/system/refresh-weights")
 async def refresh_link_weights(
     session: Annotated[AsyncSession, Depends(get_session)],
+    _admin: Annotated[User | None, Depends(require_admin)],
     stale_after_hours: Annotated[
         float | None,
         Query(
@@ -106,6 +109,7 @@ async def _run_weights(
 @router.post("/system/recompute-scores")
 async def recompute_scores(
     session: Annotated[AsyncSession, Depends(get_session)],
+    _admin: Annotated[User | None, Depends(require_admin)],
 ):
     """Backward-compatible alias that runs the full link weight & score pipeline."""
     stats = await run_link_weight_pipeline(session)
@@ -118,6 +122,7 @@ async def recompute_scores(
 @router.post("/system/deduplicate")
 async def deduplicate_entities(
     session: Annotated[AsyncSession, Depends(get_session)],
+    _admin: Annotated[User | None, Depends(require_admin)],
     entity_type: Annotated[
         EntityType | None,
         Query(description="Optional entity type to deduplicate (omit for all types)"),
@@ -149,6 +154,7 @@ async def deduplicate_entities(
 @router.post("/system/compute-similarities")
 async def compute_people_similarities(
     session: Annotated[AsyncSession, Depends(get_session)],
+    _admin: Annotated[User | None, Depends(require_admin)],
     top_k: int = Query(default=15, ge=1, le=50),
     min_score: float = Query(default=0.10, ge=0.0, le=1.0),
 ):
@@ -170,6 +176,7 @@ async def compute_people_similarities(
 @router.post("/system/promote-publications")
 async def promote_publications(
     session: Annotated[AsyncSession, Depends(get_session)],
+    _admin: Annotated[User | None, Depends(require_admin)],
     limit: int = Query(default=5000, ge=1, le=50000),
 ):
     """Promote existing news/reference provenance records into `Publication` entities + MENTIONS."""
@@ -187,6 +194,7 @@ async def promote_publications(
 @router.post("/system/enrich-descriptions")
 async def enrich_descriptions(
     session: Annotated[AsyncSession, Depends(get_session)],
+    _admin: Annotated[User | None, Depends(require_admin)],
     entity_type: Annotated[
         EntityType | None,
         Query(
@@ -218,8 +226,9 @@ async def enrich_descriptions(
 @router.post("/system/quality-check")
 async def run_quality_check(
     session: Annotated[AsyncSession, Depends(get_session)],
+    _admin: Annotated[User | None, Depends(require_admin)],
 ):
-    """Run all 12 automated data quality & golden-link verification checks."""
+    """Run all 13 automated data quality & golden-link verification checks."""
 
     async def _run() -> dict[str, object]:
         report = await run_quality_evaluation_pipeline(session)
@@ -227,12 +236,14 @@ async def run_quality_check(
 
     payload = await record_pipeline_run(session, "quality_check", _run)
     log_pipeline_event("quality_check", stats=payload)
+    log_quality_metrics(payload)
     return payload
 
 
 @router.get("/system/quality-reports")
 async def get_quality_reports(
     session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
     limit: int = Query(default=15, ge=1, le=100),
 ):
     """Return historical quality evaluation reports stored in `pipeline_run`."""
@@ -246,6 +257,7 @@ async def get_quality_reports(
 @router.get("/system/pipeline-runs")
 async def get_pipeline_runs(
     session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
     pipeline_name: str | None = None,
     limit: int = Query(default=25, ge=1, le=200),
 ):
@@ -261,6 +273,7 @@ async def get_pipeline_runs(
 async def get_pipeline_run_by_id(
     run_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
 ):
     """Return status, timing, and summary for a single pipeline execution."""
     run = await get_pipeline_run(session, run_id)
@@ -273,6 +286,7 @@ async def get_pipeline_run_by_id(
 async def launch_async_pipeline_job(
     pipeline_name: AsyncPipelineName,
     session: Annotated[AsyncSession, Depends(get_session)],
+    _admin: Annotated[User | None, Depends(require_admin)],
     limit: int = Query(default=400, ge=1, le=50000),
     max_merges: int = Query(default=1000, ge=1, le=5000),
     batch_size: int = Query(default=5000, ge=100, le=20000),

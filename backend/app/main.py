@@ -1,4 +1,7 @@
+import logging
 import os
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -6,6 +9,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 
 from app.api import (
     admin,
+    auth,
     connection,
     event,
     graph,
@@ -17,33 +21,53 @@ from app.api import (
     system,
     user,
 )
+from app.database import async_session_factory
 from app.observability import ObservabilityMiddleware, configure_logging
+from app.services.security import SecurityHeadersMiddleware, ensure_bootstrap_admin
 
 configure_logging("backend")
+_logger = logging.getLogger("caatch")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+    try:
+        async with async_session_factory() as session:
+            await ensure_bootstrap_admin(session)
+    except Exception as exc:  # noqa: BLE001
+        _logger.debug("Skipped bootstrap admin seed during startup: %s", exc)
+    yield
+
 
 app = FastAPI(
     title="Caatch API",
     description="Contact and network relationship management API",
     version=os.getenv("IMAGE_TAG", "local-dev"),
+    lifespan=lifespan,
 )
 
-# --- Structured Observability & Request Tracing ---
+# --- Security Headers, Observability & HTTP GZip Compression ---
+app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(ObservabilityMiddleware)
-# --- HTTP GZip Compression for large JSON payloads (>1KB) ---
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 
-# --- CORS ---
-origins = os.getenv("ALLOWED_ORIGINS", "*").split(",")
+# --- Strict CORS (explicit origins when credentials/cookies are enabled) ---
+raw_origins = os.getenv(
+    "ALLOWED_ORIGINS",
+    "http://localhost:3000,http://127.0.0.1:3000",
+)
+origins = [o.strip() for o in raw_origins.split(",") if o.strip()]
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
     allow_credentials="*" not in origins,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-CSRF-Token", "X-Request-ID"],
 )
 
 # --- Routers ---
+app.include_router(auth.router)
 app.include_router(admin.router)
 app.include_router(system.router)
 app.include_router(user.router)

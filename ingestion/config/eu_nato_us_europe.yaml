@@ -9,9 +9,10 @@
 
 name: eu-nato-us-europe
 description: >
-  Filter-driven recent political & public events across the EU, NATO, United States,
-  and Europe combining Wikidata SPARQL discovery, Wikipedia summaries, and GDELT 2.0
-  15-minute live global news feeds with structured country/region/city metadata.
+  Filter-driven recent political & public events across Poland, the EU, NATO,
+  the United States, and Europe combining verified Wikidata leaders, Wikipedia
+  summaries, Sejm RP proceedings, GDELT 2.0 15-minute feeds, and 22 multi-spectrum
+  Polish/EU/US RSS newsrooms with article link extraction.
 
 filter:
   scopes:
@@ -30,31 +31,43 @@ filter:
     - Q8889    # European Parliament
     - Q8896    # European Council
     - Q11268   # United States Congress
+    - Q98964   # Sejm of the Republic of Poland
+    - Q43792   # Law and Justice (Prawo i Sprawiedliwość)
+    - Q50681   # Civic Platform (Platforma Obywatelska)
   start_year: 2020
   end_year: 2026
-  # Define any custom reusable geopolitical groups here:
   custom_scopes: {}
 
 seed_persons:
-  # Key Polish & EU political leaders (augmented dynamically by Wikidata SPARQL & Sejm RP API)
-  - Q44761     # Donald Tusk (Prime Minister of Poland)
-  - Q57845     # Andrzej Duda
-  - Q9302627   # Rafał Trzaskowski
-  - Q44780     # Jarosław Kaczyński
-  - Q55832     # Radosław Sikorski
-  - Q9352427   # Szymon Hołownia
-  - Q9379753   # Władysław Kosiniak-Kamysz
-  - Q11749218  # Krzysztof Bosak
-  - Q60734     # Ursula von der Leyen (President of the European Commission)
-  - Q12366176  # Kaja Kallas (EU High Representative for Foreign Affairs)
-  - Q435709    # António Costa (President of the European Council)
-  - Q13581482  # Roberta Metsola (President of the European Parliament)
-  - Q3052772   # Emmanuel Macron
-  - Q566257    # Friedrich Merz
-  - Q57798     # Mark Rutte (NATO Secretary General)
-  - Q211079    # Giorgia Meloni
-  - Q16031529  # Keir Starmer
-  - Q3874799   # Volodymyr Zelenskyy
+  # Verified Polish political leaders (augmented by Sejm RP API & SPARQL)
+  - Q55917     # Jarosław Kaczyński (Leader of Law and Justice, 13th Prime Minister of Poland)
+  - Q946       # Donald Tusk (Prime Minister of Poland)
+  - Q9151911   # Andrzej Duda (President of Poland 2015–2025)
+  - Q17704749  # Karol Nawrocki (President of Poland)
+  - Q9303115   # Rafał Trzaskowski (Mayor of Warsaw)
+  - Q58085     # Radosław Sikorski (Minister of Foreign Affairs of Poland)
+  - Q9352644   # Szymon Hołownia (Marshal of the Sejm)
+  - Q11771436  # Mateusz Morawiecki (17th Prime Minister of Poland)
+  - Q1374797   # Władysław Kosiniak-Kamysz (Deputy Prime Minister & Defense Minister of Poland)
+  - Q64686653  # Sławomir Mentzen (Polish politician, Confederation)
+  - Q5423758   # Krzysztof Bosak (Deputy Marshal of the Sejm)
+  # Verified EU, NATO & European heads of state/government
+  - Q60772     # Ursula von der Leyen (President of the European Commission)
+  - Q11869065  # Kaja Kallas (EU High Representative for Foreign Affairs)
+  - Q610788    # António Costa (President of the European Council)
+  - Q7351526   # Roberta Metsola (President of the European Parliament)
+  - Q57792     # Mark Rutte (NATO Secretary General)
+  - Q3052772   # Emmanuel Macron (President of France)
+  - Q566257    # Friedrich Merz (Chancellor of Germany)
+  - Q451791    # Giorgia Meloni (Prime Minister of Italy)
+  - Q6383803   # Keir Starmer (UK Prime Minister)
+  - Q3874799   # Volodymyr Zelenskyy (President of Ukraine)
+  - Q57641     # Viktor Orbán (Prime Minister of Hungary)
+  - Q6070218   # Pedro Sánchez (Prime Minister of Spain)
+  # Verified US executive & foreign-policy leadership
+  - Q22686     # Donald Trump (President of the United States)
+  - Q324546    # Marco Rubio (US Secretary of State)
+  - Q28935729  # JD Vance (Vice President of the United States)
 
 seed_organizations:
   - Q458       # European Union
@@ -63,6 +76,8 @@ seed_organizations:
   - Q8889      # European Parliament
   - Q8896      # European Council
   - Q98964     # Sejm of the Republic of Poland
+  - Q43792     # Law and Justice (Prawo i Sprawiedliwość)
+  - Q50681     # Civic Platform (Platforma Obywatelska)
   - Q1065      # United Nations
 
 sparql_discovery:
@@ -96,30 +111,42 @@ gdelt:
 sejm:
   enabled: true
   term: 10
-  max_proceedings: 90
+  max_proceedings: 100
 
 publications:
   enabled: true
-  max_items_per_feed: 40
+  max_items_per_feed: 50
   rss_feeds:
-    # Poland & Central Europe quality feeds
+    # Poland — full ideological spectrum (Center, Center-Left, Left, Center-Right, Right)
     - https://notesfrompoland.com/feed/
     - https://tvn24.pl/najnowsze.xml
+    - https://www.rmf24.pl/fakty/polska/feed
+    - https://www.polsatnews.pl/rss/polska.xml
+    - https://wydarzenia.interia.pl/feed
+    - https://www.rp.pl/rss_main
+    - https://wiadomosci.onet.pl/.feed
+    - https://oko.press/feed
+    - https://wpolityce.pl/rss
+    - https://dorzeczy.pl/feed
     # Official European Union institutional feeds
     - https://www.europarl.europa.eu/rss/doc/top-stories/en.xml
     - https://www.consilium.europa.eu/en/rss/pressreleases.ashx
     - https://ec.europa.eu/commission/presscorner/api/rss?language=en
-    # Leading EU & Transatlantic policy newsrooms
+    # Pan-European & Transatlantic newsrooms (Left / Center / Right)
     - https://www.euractiv.com/feed/
     - https://www.politico.eu/feed/
     - https://feeds.bbci.co.uk/news/world/europe/rss.xml
     - https://feeds.bbci.co.uk/news/world/us_and_canada/rss.xml
     - https://www.euronews.com/rss?level=theme&name=news
+    - https://rss.dw.com/xml/rss-en-eu
+    - https://www.france24.com/en/europe/rss
+    - https://www.theguardian.com/world/europe-news/rss
+    - https://rss.nytimes.com/services/xml/rss/nyt/Europe.xml
 
-# Exchangeable 3-tier article link extraction (change `llm.provider` to swap models anytime:
-# none | gemini | openai | anthropic | ollama)
+# Exchangeable 3-tier article link extraction (Tier 0/1 deterministic always active;
+# swap `llm.provider` to gemini | openai | anthropic | ollama to enable Tier 2 LLM)
 extraction:
-  enabled: false
+  enabled: true
   max_lead_paragraphs: 4
   max_lead_chars: 2200
   simhash_max_hamming: 8
@@ -132,7 +159,7 @@ extraction:
     max_output_tokens: 600
 
 fetch:
-  max_neighbor_entities: 8000
+  max_neighbor_entities: 10000
   hydrate_person_memberships: true
   enrich_wikipedia: true
   language: en

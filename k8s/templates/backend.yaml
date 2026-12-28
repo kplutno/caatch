@@ -65,6 +65,30 @@ spec:
         - name: LOGSTASH_HTTP_URL
           value: {{ printf "http://%s-logstash:8080" (include "caatch.fullname" .) | quote }}
         {{- end }}
+        {{- if .Values.backend.auth.jwtSecret }}
+        - name: CAATCH_JWT_SECRET
+          value: {{ .Values.backend.auth.jwtSecret | quote }}
+        {{- end }}
+        {{- if .Values.backend.auth.internalServiceToken }}
+        - name: INTERNAL_SERVICE_TOKEN
+          value: {{ .Values.backend.auth.internalServiceToken | quote }}
+        {{- end }}
+        {{- if .Values.backend.auth.allowedOrigins }}
+        - name: ALLOWED_ORIGINS
+          value: {{ .Values.backend.auth.allowedOrigins | quote }}
+        {{- end }}
+        {{- if .Values.backend.auth.cookieSecure }}
+        - name: COOKIE_SECURE
+          value: {{ .Values.backend.auth.cookieSecure | quote }}
+        {{- end }}
+        {{- if .Values.backend.auth.bootstrapAdminEmail }}
+        - name: BOOTSTRAP_ADMIN_EMAIL
+          value: {{ .Values.backend.auth.bootstrapAdminEmail | quote }}
+        - name: BOOTSTRAP_ADMIN_PASSWORD
+          value: {{ .Values.backend.auth.bootstrapAdminPassword | quote }}
+        - name: BOOTSTRAP_ADMIN_NAME
+          value: {{ .Values.backend.auth.bootstrapAdminName | default "Caatch Admin" | quote }}
+        {{- end }}
         - name: DATABASE_URL
           value: "cockroachdb+asyncpg://{{ .Values.cockroach.user }}{{ if .Values.cockroach.password }}:{{ .Values.cockroach.password }}{{ end }}@{{ default (printf "%s-cockroach" (include "caatch.fullname" .)) .Values.cockroach.host }}:{{ .Values.cockroach.port }}/{{ .Values.cockroach.database }}"
         readinessProbe:

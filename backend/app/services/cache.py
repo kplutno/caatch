@@ -42,9 +42,11 @@ class TTLCache:
 
 entity_count_cache = TTLCache(max_size=2048, default_ttl_seconds=30.0)
 connection_count_cache = TTLCache(max_size=4096, default_ttl_seconds=30.0)
+admin_dashboard_cache = TTLCache(max_size=64, default_ttl_seconds=30.0)
 
 
 def invalidate_entity_caches() -> None:
-    """Invalidate all cached COUNT(*) totals after mutations or background pipelines."""
+    """Invalidate all cached COUNT(*) totals and admin snapshots after mutations/pipelines."""
     entity_count_cache.clear()
     connection_count_cache.clear()
+    admin_dashboard_cache.clear()

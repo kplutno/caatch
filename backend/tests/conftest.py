@@ -11,6 +11,11 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.database import get_session
 from app.main import app
 from app.services.cache import invalidate_entity_caches
+from app.services.security import (
+    INTERNAL_TOKEN_HEADER,
+    _internal_service_token,
+    reset_rate_limits,
+)
 
 # Use in-memory SQLite for tests
 DATABASE_URL = "sqlite+aiosqlite:///:memory:"
@@ -38,9 +43,11 @@ async def db_session() -> AsyncGenerator[AsyncSession, None]:
         expire_on_commit=False,  # type: ignore[call-overload]
     )
     invalidate_entity_caches()
+    reset_rate_limits()
     async with async_session() as session:
         yield session
     invalidate_entity_caches()
+    reset_rate_limits()
 
     # Drop tables
     async with engine.begin() as conn:
@@ -49,14 +56,35 @@ async def db_session() -> AsyncGenerator[AsyncSession, None]:
 
 @pytest_asyncio.fixture(scope="function")
 async def client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
-    # Override get_session dependency
+    """Authenticated internal/admin test client used by functional pipeline/CRUD tests."""
+
     async def override_get_session():
         yield db_session
 
     app.dependency_overrides[get_session] = override_get_session
 
     async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        headers={INTERNAL_TOKEN_HEADER: _internal_service_token()},
+    ) as ac:
+        yield ac
+
+    app.dependency_overrides.clear()
+
+
+@pytest_asyncio.fixture(scope="function")
+async def anon_client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
+    """Strict unauthenticated test client for security, auth, CSRF, and RBAC testing."""
+
+    async def override_get_session():
+        yield db_session
+
+    app.dependency_overrides[get_session] = override_get_session
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
     ) as ac:
         yield ac
 

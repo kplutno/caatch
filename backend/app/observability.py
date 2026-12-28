@@ -211,6 +211,96 @@ def log_pipeline_event(
     )
 
 
+def log_security_event(
+    action: str,
+    *,
+    outcome: str = "success",
+    user_email: str | None = None,
+    user_role: str | None = None,
+    client_ip: str | None = None,
+    details: dict[str, Any] | None = None,
+) -> None:
+    """Emit a structured ECS authentication/RBAC security audit event into ELK."""
+    fields: dict[str, Any] = {
+        "event": {
+            "kind": "security_audit",
+            "category": "authentication",
+            "action": action,
+            "outcome": outcome,
+        },
+        "user": {"email": user_email, "role": user_role},
+        "client_ip": client_ip,
+        "security": details or {},
+    }
+    msg = f"security.{action} ({outcome}) user={user_email or 'anonymous'}"
+    if outcome == "failure":
+        obs_logger.warning(msg, extra=fields)
+    else:
+        obs_logger.info(msg, extra=fields)
+    _schedule_ship(
+        {
+            "@timestamp": datetime.now(UTC).isoformat(),
+            "level": "WARNING" if outcome == "failure" else "INFO",
+            "logger": "caatch.security",
+            "message": msg,
+            "service": {
+                "name": "backend",
+                "version": os.getenv("IMAGE_TAG", "local-dev"),
+                "environment": os.getenv("ENVIRONMENT", "dev"),
+            },
+            "environment": os.getenv("ENVIRONMENT", "dev"),
+            "request_id": request_id_ctx.get(),
+            **fields,
+        }
+    )
+
+
+def log_quality_metrics(report: dict[str, Any]) -> None:
+    """Emit structured data-quality & graph-inventory metrics for Kibana dashboards."""
+    score = float(report.get("overall_score") or 0.0)
+    status = str(report.get("overall_status") or "unknown")
+    snapshot = report.get("graph_snapshot") or {}
+    checks_summary = {
+        str(c.get("name")): float(c.get("score") or 0.0)
+        for c in (report.get("checks") or [])
+        if isinstance(c, dict) and c.get("name")
+    }
+    fields: dict[str, Any] = {
+        "event": {
+            "kind": "quality_report",
+            "category": "data_quality",
+            "outcome": status,
+        },
+        "quality": {
+            "overall_score": score,
+            "overall_status": status,
+            "passed_checks": int(report.get("passed_checks") or 0),
+            "warned_checks": int(report.get("warned_checks") or 0),
+            "failed_checks": int(report.get("failed_checks") or 0),
+            "check_scores": checks_summary,
+        },
+        "graph": snapshot,
+    }
+    msg = f"data_quality score={score:.2f} status={status}"
+    obs_logger.info(msg, extra=fields)
+    _schedule_ship(
+        {
+            "@timestamp": datetime.now(UTC).isoformat(),
+            "level": "INFO" if status == "pass" else "WARNING",
+            "logger": "caatch.quality",
+            "message": msg,
+            "service": {
+                "name": "backend",
+                "version": os.getenv("IMAGE_TAG", "local-dev"),
+                "environment": os.getenv("ENVIRONMENT", "dev"),
+            },
+            "environment": os.getenv("ENVIRONMENT", "dev"),
+            "request_id": request_id_ctx.get(),
+            **fields,
+        }
+    )
+
+
 class ObservabilityMiddleware(BaseHTTPMiddleware):
     """Attaches X-Request-ID and emits structured HTTP request telemetry logs."""
 

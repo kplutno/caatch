@@ -6,6 +6,11 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { MagnifyingGlassIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import { FeedPerson, PaginatedPeopleResponse } from './types';
 import { API_URL, formatDateSpan, formatFullDate } from './lib/format';
+import {
+  AuthUser,
+  fetchCurrentUser,
+  isAdminOrModerator,
+} from './lib/auth';
 
 const PAGE_SIZE = 30;
 const MAX_EVENTS_SHOWN = 3;
@@ -27,6 +32,7 @@ function PeopleFeedContent() {
   const initialScope = VALID_SCOPES.has(initialScopeRaw) ? initialScopeRaw : '';
   const initialQuery = searchParams.get('q') || '';
 
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [searchInput, setSearchInput] = useState(initialQuery);
   const [debouncedSearch, setDebouncedSearch] = useState(initialQuery.trim());
   const [activeScope, setActiveScope] = useState(initialScope);
@@ -40,6 +46,16 @@ function PeopleFeedContent() {
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    fetchCurrentUser().then((u) => {
+      if (active) setCurrentUser(u);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -151,6 +167,7 @@ function PeopleFeedContent() {
   };
 
   const hasMore = page < totalPages;
+  const showAdminLink = isAdminOrModerator(currentUser);
 
   return (
     <div className="min-h-screen bg-[#F7F6F3] text-[#141413] flex flex-col selection:bg-[#E54D2E]/15">
@@ -169,12 +186,20 @@ function PeopleFeedContent() {
             </span>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-3 shrink-0">
+            {showAdminLink && (
+              <Link
+                href="/admin"
+                className="text-xs font-medium text-[#E54D2E] hover:text-[#C93B1E] transition-colors"
+              >
+                Admin
+              </Link>
+            )}
             <Link
-              href="/admin"
-              className="text-xs font-medium text-[#6B6965] hover:text-[#141413] transition-colors"
+              href="/account"
+              className="text-xs font-medium text-[#5E5C57] hover:text-[#141413] transition-colors"
             >
-              Admin
+              {currentUser ? currentUser.name : 'Account'}
             </Link>
             <span className="inline-flex items-center h-6 px-2 rounded bg-[#F3F2EE] border border-[#E5E3DD] text-[11px] font-medium tabular-nums text-[#6B6965] leading-none">
               {total.toLocaleString()} {total === 1 ? 'person' : 'people'}
@@ -284,71 +309,81 @@ function PeopleFeedContent() {
           <ol className="rounded-lg border border-[#E5E3DD] bg-white divide-y divide-[#EFECE6] overflow-hidden shadow-[0_1px_2px_rgba(20,20,19,0.03)]">
             {people.map((person) => {
               const birthday = formatFullDate(person.occurred_at);
+              const deathDate = formatFullDate(person.ended_at);
+              const lifeLabel =
+                birthday && deathDate
+                  ? `Born ${birthday} · Died ${deathDate}`
+                  : birthday
+                    ? `Born ${birthday}`
+                    : deathDate
+                      ? `Died ${deathDate}`
+                      : null;
               const pastEvents = (person.top_connections ?? [])
                 .filter((c) => c.counterpart_type === 'event')
                 .slice(0, MAX_EVENTS_SHOWN);
               const personHref = `/person?id=${encodeURIComponent(person.id)}`;
 
               return (
-                <li
-                  key={person.id}
-                  className="px-4 py-3.5 hover:bg-[#FAF9F7] transition-colors space-y-2"
-                >
-                  {/* Name + Birthday */}
-                  <div className="flex items-baseline justify-between gap-3">
-                    <Link
-                      href={personHref}
-                      className="text-[14px] font-semibold tracking-[-0.015em] text-[#141413] hover:text-[#E54D2E] leading-5 truncate transition-colors"
-                    >
-                      {person.name}
-                    </Link>
-                    {birthday && (
-                      <span className="text-[11px] font-medium tabular-nums text-[#8A8780] leading-5 shrink-0">
-                        Born {birthday}
+                <li key={person.id}>
+                  {/* Entire person tile is clickable to open the detail page */}
+                  <Link
+                    href={personHref}
+                    aria-label={person.name}
+                    className="group block px-4 py-3.5 hover:bg-[#FAF9F7] focus:outline-none focus:bg-[#FAF9F7] transition-colors space-y-2 cursor-pointer"
+                  >
+                    {/* Name + Birthday (and Date of Death if deceased) */}
+                    <div className="flex items-baseline justify-between gap-3">
+                      <span className="text-[14px] font-semibold tracking-[-0.015em] text-[#141413] group-hover:text-[#E54D2E] leading-5 truncate transition-colors">
+                        {person.name}
                       </span>
+                      {lifeLabel && (
+                        <span className="text-[11px] font-medium tabular-nums text-[#8A8780] leading-5 shrink-0">
+                          {lifeLabel}
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Description */}
+                    {person.description && (
+                      <p className="text-[13px] text-[#5E5C57] leading-relaxed line-clamp-2">
+                        {person.description}
+                      </p>
                     )}
-                  </div>
 
-                  {/* Description */}
-                  {person.description && (
-                    <p className="text-[13px] text-[#5E5C57] leading-relaxed line-clamp-2">
-                      {person.description}
-                    </p>
-                  )}
-
-                  {/* Up to 3 past events in a clean vertical list */}
-                  {pastEvents.length > 0 && (
-                    <ul
-                      aria-label={`Recent events for ${person.name}`}
-                      className="pt-0.5 space-y-1 border-t border-[#F3F2EE]"
-                    >
-                      {pastEvents.map((conn) => {
-                        const dateLabel = formatDateSpan(
-                          conn.start_time || conn.counterpart_occurred_at,
-                          conn.end_time || conn.counterpart_ended_at,
-                          conn.is_ongoing
-                        );
-                        return (
-                          <li
-                            key={conn.id}
-                            className="flex items-baseline justify-between gap-3 pt-1 text-[12px] leading-snug"
-                          >
-                            <span className="flex items-center gap-2 min-w-0 text-[#2E2D2A]">
-                              <span className="w-1.5 h-1.5 rounded-full bg-[#D4D1C9] shrink-0" />
-                              <span className="truncate">
-                                {conn.counterpart_name}
+                    {/* Up to 3 past events in a clean vertical list */}
+                    {pastEvents.length > 0 && (
+                      <ul
+                        aria-label={`Recent events for ${person.name}`}
+                        className="pt-0.5 space-y-1 border-t border-[#F3F2EE]"
+                      >
+                        {pastEvents.map((conn) => {
+                          const dateLabel = formatDateSpan(
+                            conn.start_time || conn.counterpart_occurred_at,
+                            conn.end_time || conn.counterpart_ended_at,
+                            conn.is_ongoing
+                          );
+                          return (
+                            <li
+                              key={conn.id}
+                              className="flex items-baseline justify-between gap-3 pt-1 text-[12px] leading-snug"
+                            >
+                              <span className="flex items-center gap-2 min-w-0 text-[#2E2D2A]">
+                                <span className="w-1.5 h-1.5 rounded-full bg-[#D4D1C9] shrink-0" />
+                                <span className="truncate">
+                                  {conn.counterpart_name}
+                                </span>
                               </span>
-                            </span>
-                            {dateLabel && (
-                              <span className="text-[11px] tabular-nums text-[#8A8780] shrink-0">
-                                {dateLabel}
-                              </span>
-                            )}
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
+                              {dateLabel && (
+                                <span className="text-[11px] tabular-nums text-[#8A8780] shrink-0">
+                                  {dateLabel}
+                                </span>
+                              )}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </Link>
                 </li>
               );
             })}

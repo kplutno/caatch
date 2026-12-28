@@ -9,6 +9,14 @@ backend:
   service:
     type: LoadBalancer
     port: 8000
+  auth:
+    jwtSecret: ""
+    internalServiceToken: ""
+    allowedOrigins: "http://localhost:3000,http://127.0.0.1:3000"
+    cookieSecure: ""
+    bootstrapAdminEmail: ""
+    bootstrapAdminPassword: ""
+    bootstrapAdminName: "Caatch Admin"
 
 frontend:
   replicas: 1

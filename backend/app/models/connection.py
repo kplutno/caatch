@@ -62,6 +62,24 @@ class Connection(ConnectionBase, table=True):
         Index("ix_connection_source_weight", "source_id", "weight", "id"),
         Index("ix_connection_target_weight", "target_id", "weight", "id"),
         Index("ix_connection_weight_updated_at", "weight_updated_at", "id"),
+        Index(
+            "ix_conn_src_fast",
+            "source_id",
+            "target_type",
+            "weight",
+            "freshness",
+            "effective_at",
+            "id",
+        ),
+        Index(
+            "ix_conn_dst_fast",
+            "target_id",
+            "source_type",
+            "weight",
+            "freshness",
+            "effective_at",
+            "id",
+        ),
     )
 
     id: uuid.UUID = Field(
@@ -84,6 +102,9 @@ class Connection(ConnectionBase, table=True):
             index=True,
         )
     )
+    source_type: str | None = Field(default=None, sa_type=AutoString, max_length=24)
+    target_type: str | None = Field(default=None, sa_type=AutoString, max_length=24)
+    effective_at: NaiveDatetime | None = Field(default=None, nullable=True)
     origin: str = Field(default="manual", sa_type=AutoString)
     freshness: float = Field(default=0.0)
     weight: float = Field(default=0.0)

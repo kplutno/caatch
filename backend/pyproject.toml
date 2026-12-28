@@ -46,3 +46,7 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = "migrations.*"
 ignore_errors = true
+
+[tool.coverage.run]
+concurrency = ["greenlet", "thread"]
+omit = ["app/init_db.py"]

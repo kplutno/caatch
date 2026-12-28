@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import signal
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -52,7 +53,11 @@ async def trigger_backend_pipeline(
     timeout_seconds: float = 300.0,
 ) -> dict[str, object]:
     """POST to any backend maintenance/calculation pipeline endpoint with backoff + jitter."""
-    async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+    headers: dict[str, str] = {}
+    service_token = os.getenv("INTERNAL_SERVICE_TOKEN", "").strip()
+    if service_token:
+        headers["X-Internal-Service-Token"] = service_token
+    async with httpx.AsyncClient(timeout=timeout_seconds, headers=headers) as client:
 
         async def _post() -> dict[str, object]:
             resp = await client.post(url, params=params)

@@ -131,3 +131,26 @@ async def test_source_name_pushdown_and_sql_windowed_top_connections(
     )
     resp2 = await client.get("/api/persons")
     assert resp2.json()["total"] == 2
+
+    # Denormalized fast-path pagination on Person Detail connections (zero-join path)
+    conn_page = await client.get(
+        f"/api/persons/{p['id']}/connections",
+        params={"entity_type": "event", "page": 1, "page_size": 5},
+    )
+    assert conn_page.status_code == 200
+    cp_data = conn_page.json()
+    assert cp_data["total"] == 14
+    assert len(cp_data["items"]) == 5
+    assert all(i["counterpart_type"] == "event" for i in cp_data["items"])
+
+    # Admin overview cache hit and invalidation on entity update
+    from app.services.cache import admin_dashboard_cache
+
+    ov1 = await client.get("/api/admin/overview")
+    assert ov1.status_code == 200
+    assert admin_dashboard_cache.get("overview") is not None
+    await client.patch(
+        f"/api/admin/entities/{p['id']}",
+        json={"description": "Prime Minister of Poland."},
+    )
+    assert admin_dashboard_cache.get("overview") is None

@@ -156,7 +156,7 @@ if [ "$ENV" = "dev" ] && [ -z "$CI" ]; then
     kill "$CRDB_PF_PID" 2>/dev/null || true
 
     echo "Launching incremental link weight calculation job..."
-    curl -sf -X POST "http://localhost:8000/api/system/jobs/refresh_weights?stale_after_hours=6" >/dev/null || true
+    curl -sf -X POST -H "X-Internal-Service-Token: caatch-dev-internal-cron-token" "http://localhost:8000/api/system/jobs/refresh_weights?stale_after_hours=6" >/dev/null || true
   fi
 
   if kubectl get svc caatch-kibana >/dev/null 2>&1; then
