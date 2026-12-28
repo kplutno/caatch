@@ -38,7 +38,6 @@ function PeopleFeedContent() {
   const [activeScope, setActiveScope] = useState(initialScope);
 
   const [people, setPeople] = useState<FeedPerson[]>([]);
-  const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
 
@@ -113,7 +112,6 @@ function PeopleFeedContent() {
         const data: PaginatedPeopleResponse = await res.json();
         if (cancelled) return;
         setPeople(data.items);
-        setTotal(data.total);
         setPage(data.page);
         setTotalPages(data.total_pages);
         setError(null);
@@ -150,7 +148,6 @@ function PeopleFeedContent() {
       }
       const data: PaginatedPeopleResponse = await res.json();
       setPeople((prev) => [...prev, ...data.items]);
-      setTotal(data.total);
       setPage(data.page);
       setTotalPages(data.total_pages);
     } catch {
@@ -201,9 +198,6 @@ function PeopleFeedContent() {
             >
               {currentUser ? currentUser.name : 'Account'}
             </Link>
-            <span className="inline-flex items-center h-6 px-2 rounded bg-[#F3F2EE] border border-[#E5E3DD] text-[11px] font-medium tabular-nums text-[#6B6965] leading-none">
-              {total.toLocaleString()} {total === 1 ? 'person' : 'people'}
-            </span>
           </div>
         </div>
       </header>
@@ -399,9 +393,7 @@ function PeopleFeedContent() {
               disabled={isLoadingMore}
               className="inline-flex items-center h-8 px-4 rounded-md bg-white hover:bg-[#F3F2EE] disabled:opacity-50 border border-[#D8D5CD] text-[#141413] text-xs font-semibold shadow-2xs cursor-pointer transition-colors"
             >
-              {isLoadingMore
-                ? 'Loading...'
-                : `Load more (${people.length.toLocaleString()} / ${total.toLocaleString()})`}
+              {isLoadingMore ? 'Loading...' : 'Load more'}
             </button>
           </div>
         )}

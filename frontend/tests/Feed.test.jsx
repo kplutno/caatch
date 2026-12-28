@@ -174,6 +174,10 @@ describe('catch PeopleFeedPage', () => {
       expect(screen.getByText('Winston Churchill')).toBeInTheDocument();
     });
 
+    // Total people count must not be displayed on the first page
+    expect(screen.queryByText(/3 people/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Load more' })).toBeInTheDocument();
+
     // Entire person tile (containing name, birthday, death date if deceased, bio, and events) is wrapped in Link
     const personTileLink = screen.getByRole('link', {
       name: 'Winston Churchill',
