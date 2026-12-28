@@ -1,21 +1,22 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlmodel import select, col
-import uuid
 import math
-from typing import Optional
+import uuid
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlmodel import col, select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.database import get_session
-from app.models.person import Person, PersonCreate, PersonRead
 from app.models.connection import Connection
 from app.models.pagination import PaginatedResponse
+from app.models.person import Person, PersonCreate, PersonRead
 
 router = APIRouter(prefix="/api/persons", tags=["persons"])
 
 
 @router.post("", response_model=PersonRead)
 async def create_person(
-    person: PersonCreate, session: AsyncSession = Depends(get_session)
+    person: PersonCreate, session: Annotated[AsyncSession, Depends(get_session)]
 ):
     db_obj = Person(name=person.name, description=person.description)
     session.add(db_obj)
@@ -26,10 +27,10 @@ async def create_person(
 
 @router.get("", response_model=PaginatedResponse[PersonRead])
 async def read_persons(
-    search: Optional[str] = None,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    search: str | None = None,
     page: int = Query(default=1, ge=1, description="1-based page number"),
     page_size: int = Query(default=20, ge=1, le=200, description="Items per page"),
-    session: AsyncSession = Depends(get_session),
 ):
     stmt = select(Person)
     if search:
@@ -62,7 +63,7 @@ async def read_persons(
 
 @router.get("/{person_id}", response_model=PersonRead)
 async def read_person(
-    person_id: uuid.UUID, session: AsyncSession = Depends(get_session)
+    person_id: uuid.UUID, session: Annotated[AsyncSession, Depends(get_session)]
 ):
     db_obj = await session.get(Person, person_id)
     if not db_obj:
@@ -74,7 +75,7 @@ async def read_person(
 async def update_person(
     person_id: uuid.UUID,
     person_data: PersonCreate,
-    session: AsyncSession = Depends(get_session),
+    session: Annotated[AsyncSession, Depends(get_session)],
 ):
     db_obj = await session.get(Person, person_id)
     if not db_obj:
@@ -91,7 +92,7 @@ async def update_person(
 
 @router.delete("/{person_id}")
 async def delete_person(
-    person_id: uuid.UUID, session: AsyncSession = Depends(get_session)
+    person_id: uuid.UUID, session: Annotated[AsyncSession, Depends(get_session)]
 ):
     db_obj = await session.get(Person, person_id)
     if not db_obj:

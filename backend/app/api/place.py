@@ -1,21 +1,22 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlmodel import select, col
-import uuid
 import math
-from typing import Optional
+import uuid
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlmodel import col, select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.database import get_session
-from app.models.place import Place, PlaceCreate, PlaceRead
 from app.models.connection import Connection
 from app.models.pagination import PaginatedResponse
+from app.models.place import Place, PlaceCreate, PlaceRead
 
 router = APIRouter(prefix="/api/places", tags=["places"])
 
 
 @router.post("", response_model=PlaceRead)
 async def create_place(
-    place: PlaceCreate, session: AsyncSession = Depends(get_session)
+    place: PlaceCreate, session: Annotated[AsyncSession, Depends(get_session)]
 ):
     db_obj = Place(name=place.name, description=place.description)
     session.add(db_obj)
@@ -26,10 +27,10 @@ async def create_place(
 
 @router.get("", response_model=PaginatedResponse[PlaceRead])
 async def read_places(
-    search: Optional[str] = None,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    search: str | None = None,
     page: int = Query(default=1, ge=1, description="1-based page number"),
     page_size: int = Query(default=20, ge=1, le=200, description="Items per page"),
-    session: AsyncSession = Depends(get_session),
 ):
     stmt = select(Place)
     if search:
@@ -60,7 +61,9 @@ async def read_places(
 
 
 @router.get("/{place_id}", response_model=PlaceRead)
-async def read_place(place_id: uuid.UUID, session: AsyncSession = Depends(get_session)):
+async def read_place(
+    place_id: uuid.UUID, session: Annotated[AsyncSession, Depends(get_session)]
+):
     db_obj = await session.get(Place, place_id)
     if not db_obj:
         raise HTTPException(status_code=404, detail="Place not found")
@@ -71,7 +74,7 @@ async def read_place(place_id: uuid.UUID, session: AsyncSession = Depends(get_se
 async def update_place(
     place_id: uuid.UUID,
     place_data: PlaceCreate,
-    session: AsyncSession = Depends(get_session),
+    session: Annotated[AsyncSession, Depends(get_session)],
 ):
     db_obj = await session.get(Place, place_id)
     if not db_obj:
@@ -88,7 +91,7 @@ async def update_place(
 
 @router.delete("/{place_id}")
 async def delete_place(
-    place_id: uuid.UUID, session: AsyncSession = Depends(get_session)
+    place_id: uuid.UUID, session: Annotated[AsyncSession, Depends(get_session)]
 ):
     db_obj = await session.get(Place, place_id)
     if not db_obj:

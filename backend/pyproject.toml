@@ -8,23 +8,23 @@ packages = [{include = "app"}]
 
 [tool.poetry.dependencies]
 python = "^3.12"
-fastapi = "0.115.12"
-uvicorn = {version = "0.34.3", extras = ["standard"]}
-pytest = "^9.1.0"
-sqlmodel = "^0.0.38"
-alembic = "^1.18.4"
-asyncpg = "^0.31.0"
-greenlet = "^3.5.1"
-email-validator = "^2.3.0"
-ruff = "^0.15.18"
+fastapi = "0.169.1"
+uvicorn = {version = "0.58.0", extras = ["standard"]}
+pytest = "^9.2.0"
+sqlmodel = "^0.0.53"
+alembic = "^1.20.1"
+asyncpg = "^0.32.0"
+greenlet = "^3.5.6"
+email-validator = "^2.4.0"
+ruff = "^0.17.8"
 sqlalchemy-cockroachdb = "^2.0.4"
 
 [tool.poetry.group.dev.dependencies]
-httpx = "^0.28.1"
-pytest-asyncio = "^1.4.0"
+httpx = "^0.29.0"
+pytest-asyncio = "^1.5.0"
 aiosqlite = "^0.22.1"
-mypy = "^1.8.0"
-types-requests = "^2.31.0.0"
+mypy = "^2.5.0"
+types-requests = "^2.33.0.20261030"
 pytest-cov = "^7.1.0"
 
 [build-system]

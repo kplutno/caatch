@@ -1,13 +1,14 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlmodel import select, col
-import uuid
 import math
-from typing import Optional
+import uuid
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlmodel import col, select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.database import get_session
-from app.models.event import Event, EventCreate, EventRead
 from app.models.connection import Connection
+from app.models.event import Event, EventCreate, EventRead
 from app.models.pagination import PaginatedResponse
 
 router = APIRouter(prefix="/api/events", tags=["events"])
@@ -15,7 +16,7 @@ router = APIRouter(prefix="/api/events", tags=["events"])
 
 @router.post("", response_model=EventRead)
 async def create_event(
-    event: EventCreate, session: AsyncSession = Depends(get_session)
+    event: EventCreate, session: Annotated[AsyncSession, Depends(get_session)]
 ):
     db_obj = Event(name=event.name, description=event.description)
     session.add(db_obj)
@@ -26,10 +27,10 @@ async def create_event(
 
 @router.get("", response_model=PaginatedResponse[EventRead])
 async def read_events(
-    search: Optional[str] = None,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    search: str | None = None,
     page: int = Query(default=1, ge=1, description="1-based page number"),
     page_size: int = Query(default=20, ge=1, le=200, description="Items per page"),
-    session: AsyncSession = Depends(get_session),
 ):
     stmt = select(Event)
     if search:
@@ -60,7 +61,9 @@ async def read_events(
 
 
 @router.get("/{event_id}", response_model=EventRead)
-async def read_event(event_id: uuid.UUID, session: AsyncSession = Depends(get_session)):
+async def read_event(
+    event_id: uuid.UUID, session: Annotated[AsyncSession, Depends(get_session)]
+):
     db_obj = await session.get(Event, event_id)
     if not db_obj:
         raise HTTPException(status_code=404, detail="Event not found")
@@ -71,7 +74,7 @@ async def read_event(event_id: uuid.UUID, session: AsyncSession = Depends(get_se
 async def update_event(
     event_id: uuid.UUID,
     event_data: EventCreate,
-    session: AsyncSession = Depends(get_session),
+    session: Annotated[AsyncSession, Depends(get_session)],
 ):
     db_obj = await session.get(Event, event_id)
     if not db_obj:
@@ -88,7 +91,7 @@ async def update_event(
 
 @router.delete("/{event_id}")
 async def delete_event(
-    event_id: uuid.UUID, session: AsyncSession = Depends(get_session)
+    event_id: uuid.UUID, session: Annotated[AsyncSession, Depends(get_session)]
 ):
     db_obj = await session.get(Event, event_id)
     if not db_obj:

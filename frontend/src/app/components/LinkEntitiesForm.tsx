@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useMemo } from 'react';
 import { RELATION_NAMES, getTypeColor } from './constants';
 import { Entity, ConnectionCreate } from '../types';
 import { SparklesIcon, LinkIcon, ArrowsRightLeftIcon } from '@heroicons/react/24/outline';
@@ -44,22 +44,14 @@ export default function LinkEntitiesForm({
     [sourceEntity, connectionRules]
   );
 
-  // Reset target and label if source changes and current values are no longer valid
-  useEffect(() => {
-    setNewConnection(prev => {
-      // Find default label or keep if valid
-      const nextLabel = allowedLabels.includes(prev.label) ? prev.label : (allowedLabels[0] || '');
-      return {
-        ...prev,
-        label: nextLabel,
-        target_id: ''
-      };
-    });
-  }, [newConnection.source_id, connectionRules, allowedLabels]);
+  // Derive the effective label so it stays valid when source or rules change
+  const effectiveLabel = allowedLabels.includes(newConnection.label)
+    ? newConnection.label
+    : (allowedLabels[0] || '');
 
   // Determine allowed target types based on selected label
-  const allowedTargetTypes = sourceEntity && newConnection.label && connectionRules
-    ? connectionRules[sourceEntity.type]?.[newConnection.label] || []
+  const allowedTargetTypes = sourceEntity && effectiveLabel && connectionRules
+    ? connectionRules[sourceEntity.type]?.[effectiveLabel] || []
     : [];
 
   // Filter target entities based on allowed target types
@@ -69,9 +61,23 @@ export default function LinkEntitiesForm({
     return allowedTargetTypes.includes(e.type);
   });
 
+  const handleSourceChange = (sourceId: string) => {
+    const nextSource = entities.find(e => e.id === sourceId);
+    const nextAllowed = nextSource && connectionRules
+      ? Object.keys(connectionRules[nextSource.type] || {})
+      : [];
+    setNewConnection(prev => ({
+      ...prev,
+      source_id: sourceId,
+      label: nextAllowed.includes(prev.label) ? prev.label : (nextAllowed[0] || ''),
+      target_id: ''
+    }));
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const { source_id, target_id, label, description, start_time, end_time } = newConnection;
+    const { source_id, target_id, description, start_time, end_time } = newConnection;
+    const label = effectiveLabel;
     if (!source_id || !target_id || !label) {
       alert('Please select source, relation, and target entities.');
       return;
@@ -98,7 +104,7 @@ export default function LinkEntitiesForm({
     }
   };
 
-  const isTemporal = ['MEMBER_OF'].includes(newConnection.label);
+  const isTemporal = ['MEMBER_OF'].includes(effectiveLabel);
 
   const sourceColors = sourceEntity ? getTypeColor(sourceEntity.type) : null;
   const targetColors = targetEntity ? getTypeColor(targetEntity.type) : null;
@@ -128,7 +134,7 @@ export default function LinkEntitiesForm({
               <select
                 required
                 value={newConnection.source_id}
-                onChange={(e) => setNewConnection(prev => ({ ...prev, source_id: e.target.value }))}
+                onChange={(e) => handleSourceChange(e.target.value)}
                 className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-xs text-slate-800 focus:outline-none focus:border-sky-500/50 focus:ring-1 focus:ring-sky-500/20 transition-all"
               >
                 <option value="">Choose Origin</option>
@@ -166,7 +172,7 @@ export default function LinkEntitiesForm({
               <select
                 required
                 disabled={!newConnection.source_id}
-                value={newConnection.label}
+                value={effectiveLabel}
                 onChange={(e) => setNewConnection(prev => ({ ...prev, label: e.target.value, target_id: '' }))}
                 className="w-full bg-white border border-slate-200 rounded-lg px-2 py-1.5 text-xs text-slate-800 focus:outline-none focus:border-sky-500/50 transition-all disabled:opacity-40"
               >
@@ -196,7 +202,7 @@ export default function LinkEntitiesForm({
               </label>
               <select
                 required
-                disabled={!newConnection.label}
+                disabled={!effectiveLabel}
                 value={newConnection.target_id}
                 onChange={(e) => setNewConnection(prev => ({ ...prev, target_id: e.target.value }))}
                 className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-xs text-slate-800 focus:outline-none focus:border-sky-500/50 focus:ring-1 focus:ring-sky-500/20 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
@@ -223,7 +229,7 @@ export default function LinkEntitiesForm({
             ) : (
               <div className="mt-2 flex items-center justify-center h-12 rounded-lg border border-dashed border-slate-200 bg-slate-100/50">
                 <span className="text-[9px] text-slate-400">
-                  {!newConnection.label ? 'Choose relation label first' : 'No target selected'}
+                  {!effectiveLabel ? 'Choose relation label first' : 'No target selected'}
                 </span>
               </div>
             )}

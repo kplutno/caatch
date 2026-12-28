@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   RectangleStackIcon,
   LinkIcon,
@@ -37,22 +37,7 @@ export default function Home() {
   const [backendBuildTag, setBackendBuildTag] = useState<string>('fetching...');
   const [connectionRules, setConnectionRules] = useState<Record<string, Record<string, string[]>>>({});
 
-  // Fetch all entities and connections on mount
-  useEffect(() => {
-    fetchData();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Fetch ego network whenever focusEntityId or depth changes
-  useEffect(() => {
-    if (focusEntityId) {
-      fetchEgoNetwork(focusEntityId, depth);
-    } else {
-      setFocusNetwork({ nodes: [], edges: [] });
-    }
-  }, [focusEntityId, depth]);
-
-  const fetchData = async () => {
+  const fetchData = useCallback(async () => {
     setIsLoading(true);
     setErrorMessage('');
     try {
@@ -94,17 +79,17 @@ export default function Home() {
       setRefreshKey(k => k + 1);
 
       // Auto-focus first entity if available and none selected
-      if (mergedEntities.length > 0 && !focusEntityId) {
-        setFocusEntityId(mergedEntities[0].id);
+      if (mergedEntities.length > 0) {
+        setFocusEntityId(prev => prev || mergedEntities[0].id);
       }
     } catch (err: any) {
       setErrorMessage(err.message);
     } finally {
       setIsLoading(false);
     }
-  };
+  }, []);
 
-  const fetchEgoNetwork = async (entityId: string, currentDepth: number) => {
+  const fetchEgoNetwork = useCallback(async (entityId: string, currentDepth: number) => {
     try {
       const res = await fetch(`${API_URL}/api/entities/${entityId}/network?depth=${currentDepth}`);
       if (!res.ok) throw new Error('Failed to load ego network');
@@ -113,7 +98,90 @@ export default function Home() {
     } catch (err: any) {
       console.error(err.message);
     }
-  };
+  }, []);
+
+  // Fetch all entities and connections on mount
+  useEffect(() => {
+    let cancelled = false;
+    const init = async () => {
+      try {
+        const [personsRes, eventsRes, placesRes, orgsRes, rulesRes, healthRes] = await Promise.all([
+          fetch(`${API_URL}/api/persons?page=1&page_size=200`),
+          fetch(`${API_URL}/api/events?page=1&page_size=200`),
+          fetch(`${API_URL}/api/places?page=1&page_size=200`),
+          fetch(`${API_URL}/api/organizations?page=1&page_size=200`),
+          fetch(`${API_URL}/api/connections/rules`),
+          fetch(`${API_URL}/api/health`).catch(() => null)
+        ]);
+
+        if (!personsRes.ok || !eventsRes.ok || !placesRes.ok || !orgsRes.ok || !rulesRes.ok) {
+          throw new Error('Failed to fetch initial data from backend');
+        }
+
+        const healthData = healthRes && healthRes.ok ? await healthRes.json() : null;
+        const [personsData, eventsData, placesData, orgsData, rulesData] = await Promise.all([
+          personsRes.json(),
+          eventsRes.json(),
+          placesRes.json(),
+          orgsRes.json(),
+          rulesRes.json(),
+        ]);
+
+        if (cancelled) return;
+
+        setBackendBuildTag(healthData ? (healthData.build_tag || 'local-dev') : 'unreachable');
+
+        const mergedEntities: Entity[] = [
+          ...personsData.items.map((x: any) => ({ ...x, type: 'person' })),
+          ...eventsData.items.map((x: any) => ({ ...x, type: 'event' })),
+          ...placesData.items.map((x: any) => ({ ...x, type: 'place' })),
+          ...orgsData.items.map((x: any) => ({ ...x, type: 'organization' })),
+        ];
+
+        setEntities(mergedEntities);
+        setConnectionRules(rulesData);
+        setRefreshKey(k => k + 1);
+
+        if (mergedEntities.length > 0) {
+          setFocusEntityId(prev => prev || mergedEntities[0].id);
+        }
+      } catch (err: any) {
+        if (!cancelled) {
+          setErrorMessage(err.message);
+        }
+      } finally {
+        if (!cancelled) {
+          setIsLoading(false);
+        }
+      }
+    };
+    init();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Fetch ego network whenever focusEntityId or depth changes
+  useEffect(() => {
+    if (!focusEntityId) return;
+    let cancelled = false;
+    const loadNetwork = async () => {
+      try {
+        const res = await fetch(`${API_URL}/api/entities/${focusEntityId}/network?depth=${depth}`);
+        if (!res.ok) throw new Error('Failed to load ego network');
+        const data = await res.json();
+        if (!cancelled) {
+          setFocusNetwork(data);
+        }
+      } catch (err: any) {
+        console.error(err.message);
+      }
+    };
+    loadNetwork();
+    return () => {
+      cancelled = true;
+    };
+  }, [focusEntityId, depth]);
 
   const handleCreateEntity = async (entityData: EntityCreate): Promise<boolean> => {
     try {
@@ -300,7 +368,7 @@ export default function Home() {
             setFocusEntityId={setFocusEntityId}
             depth={depth}
             setDepth={setDepth}
-            focusNetwork={focusNetwork}
+            focusNetwork={focusEntityId ? focusNetwork : { nodes: [], edges: [] }}
           />
         )}
 

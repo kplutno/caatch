@@ -153,14 +153,41 @@ export default function EntitiesList({
 
   // Re-fetch whenever page, filters, or parent signals a data change
   useEffect(() => {
-    fetchPage(currentPage, searchQuery, selectedType);
-  }, [currentPage, refreshKey, fetchPage]); // eslint-disable-line react-hooks/exhaustive-deps
+    let cancelled = false;
+    const loadPage = async () => {
+      try {
+        const params = new URLSearchParams({
+          page: String(currentPage),
+          page_size: String(PAGE_SIZE),
+        });
+        if (searchQuery.trim()) params.set('search', searchQuery.trim());
 
-  // When search or type filter changes, reset to page 1 and re-fetch
-  useEffect(() => {
-    setCurrentPage(1);
-    fetchPage(1, searchQuery, selectedType);
-  }, [searchQuery, selectedType]); // eslint-disable-line react-hooks/exhaustive-deps
+        const typePlurals: Record<string, string> = {
+          person: 'persons',
+          event: 'events',
+          place: 'places',
+          organization: 'organizations'
+        };
+        const plural = typePlurals[selectedType] || 'persons';
+        const res = await fetch(`${API_URL}/api/${plural}?${params}`);
+        if (!res.ok) throw new Error('Failed to fetch entities');
+        const json = await res.json();
+        if (!cancelled) {
+          setData(json);
+        }
+      } catch (err) {
+        console.error(err);
+      } finally {
+        if (!cancelled) {
+          setIsLoading(false);
+        }
+      }
+    };
+    loadPage();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentPage, searchQuery, selectedType, refreshKey]);
 
   const handleDelete = async (id: string) => {
     await onDeleteEntity(id);
@@ -212,12 +239,12 @@ export default function EntitiesList({
             type="text"
             placeholder="Search entities by name…"
             value={searchQuery}
-            onChange={e => setSearchQuery(e.target.value)}
+            onChange={e => { setSearchQuery(e.target.value); setCurrentPage(1); }}
             className="w-full bg-white border border-slate-200 rounded-xl pl-10 pr-10 py-2.5 text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-sky-500/20 focus:border-sky-500/50 transition-all"
           />
           {searchQuery && (
             <button
-              onClick={() => setSearchQuery('')}
+              onClick={() => { setSearchQuery(''); setCurrentPage(1); }}
               className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-650"
             >
               <XMarkIcon className="w-4 h-4" />
@@ -230,7 +257,7 @@ export default function EntitiesList({
           {ENTITY_TYPES.map(({ value, label, Icon }) => (
             <button
               key={value}
-              onClick={() => setSelectedType(value)}
+              onClick={() => { setSelectedType(value); setCurrentPage(1); }}
               className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition-all border cursor-pointer ${
                 selectedType === value
                   ? 'bg-sky-50 text-sky-600 border-sky-300 shadow-sm'

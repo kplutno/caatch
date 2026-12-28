@@ -1,13 +1,12 @@
-import os
 import asyncio
+import os
 from logging.config import fileConfig
 
+from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection as DbConnection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 from sqlmodel import SQLModel
-
-from alembic import context
 
 # Import all models here to register them with SQLModel metadata
 import app.models  # noqa: F401

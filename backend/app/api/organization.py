@@ -1,13 +1,14 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlmodel import select, col
-import uuid
 import math
-from typing import Optional
+import uuid
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlmodel import col, select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.database import get_session
-from app.models.organization import Organization, OrganizationCreate, OrganizationRead
 from app.models.connection import Connection
+from app.models.organization import Organization, OrganizationCreate, OrganizationRead
 from app.models.pagination import PaginatedResponse
 
 router = APIRouter(prefix="/api/organizations", tags=["organizations"])
@@ -15,7 +16,8 @@ router = APIRouter(prefix="/api/organizations", tags=["organizations"])
 
 @router.post("", response_model=OrganizationRead)
 async def create_organization(
-    organization: OrganizationCreate, session: AsyncSession = Depends(get_session)
+    organization: OrganizationCreate,
+    session: Annotated[AsyncSession, Depends(get_session)],
 ):
     db_obj = Organization(name=organization.name, description=organization.description)
     session.add(db_obj)
@@ -26,10 +28,10 @@ async def create_organization(
 
 @router.get("", response_model=PaginatedResponse[OrganizationRead])
 async def read_organizations(
-    search: Optional[str] = None,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    search: str | None = None,
     page: int = Query(default=1, ge=1, description="1-based page number"),
     page_size: int = Query(default=20, ge=1, le=200, description="Items per page"),
-    session: AsyncSession = Depends(get_session),
 ):
     stmt = select(Organization)
     if search:
@@ -62,7 +64,7 @@ async def read_organizations(
 
 @router.get("/{organization_id}", response_model=OrganizationRead)
 async def read_organization(
-    organization_id: uuid.UUID, session: AsyncSession = Depends(get_session)
+    organization_id: uuid.UUID, session: Annotated[AsyncSession, Depends(get_session)]
 ):
     db_obj = await session.get(Organization, organization_id)
     if not db_obj:
@@ -74,7 +76,7 @@ async def read_organization(
 async def update_organization(
     organization_id: uuid.UUID,
     organization_data: OrganizationCreate,
-    session: AsyncSession = Depends(get_session),
+    session: Annotated[AsyncSession, Depends(get_session)],
 ):
     db_obj = await session.get(Organization, organization_id)
     if not db_obj:
@@ -91,7 +93,7 @@ async def update_organization(
 
 @router.delete("/{organization_id}")
 async def delete_organization(
-    organization_id: uuid.UUID, session: AsyncSession = Depends(get_session)
+    organization_id: uuid.UUID, session: Annotated[AsyncSession, Depends(get_session)]
 ):
     db_obj = await session.get(Organization, organization_id)
     if not db_obj:

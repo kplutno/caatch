@@ -1,9 +1,9 @@
 import os
+from collections.abc import AsyncGenerator
+
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.orm import sessionmaker
 from sqlmodel.ext.asyncio.session import AsyncSession
-
-from typing import AsyncGenerator
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL", "cockroachdb+asyncpg://root@localhost:26257/caatch"

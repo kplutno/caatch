@@ -1,22 +1,26 @@
-from fastapi import APIRouter, Depends, HTTPException
-from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlmodel import select
-from sqlalchemy import text
 import uuid
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import text
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.database import get_session
 from app.models.connection import (
-    get_entity_by_id,
+    Connection,
     get_entities_by_ids,
+    get_entity_by_id,
 )
-from app.models.connection import Connection
 
 router = APIRouter(prefix="/api")
 
 
 @router.get("/entities/{entity_id}/network")
 async def get_entity_network(
-    entity_id: uuid.UUID, depth: int = 2, session: AsyncSession = Depends(get_session)
+    entity_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    depth: int = 2,
 ):
     # Verify entity exists
     entity = await get_entity_by_id(session, entity_id)

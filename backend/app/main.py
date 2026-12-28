@@ -1,16 +1,17 @@
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
 import os
 
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
 from app.api import (
+    connection,
+    event,
+    graph,
+    organization,
+    person,
+    place,
     system,
     user,
-    connection,
-    graph,
-    person,
-    event,
-    place,
-    organization,
 )
 
 app = FastAPI(

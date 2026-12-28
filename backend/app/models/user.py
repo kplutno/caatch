@@ -1,5 +1,3 @@
-from typing import Optional
-
 from pydantic import EmailStr
 from sqlmodel import Field, SQLModel
 
@@ -10,7 +8,7 @@ class UserBase(SQLModel):
 
 
 class User(UserBase, table=True):
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
 
 
 class UserCreate(UserBase):

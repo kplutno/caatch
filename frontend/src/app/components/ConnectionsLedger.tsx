@@ -111,8 +111,28 @@ export default function ConnectionsLedger({
   }, []);
 
   useEffect(() => {
-    fetchPage(currentPage);
-  }, [currentPage, refreshKey, fetchPage]);
+    let cancelled = false;
+    const loadPage = async () => {
+      try {
+        const res = await fetch(`${API_URL}/api/connections?page=${currentPage}&page_size=${PAGE_SIZE}`);
+        if (!res.ok) throw new Error('Failed to fetch connections');
+        const json = await res.json();
+        if (!cancelled) {
+          setData(json);
+        }
+      } catch (err) {
+        console.error(err);
+      } finally {
+        if (!cancelled) {
+          setIsLoading(false);
+        }
+      }
+    };
+    loadPage();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentPage, refreshKey]);
 
   const handleDelete = async (id: string) => {
     await onDeleteConnection(id);

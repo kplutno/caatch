@@ -1,8 +1,9 @@
-import os
 import asyncio
+import os
 import urllib.parse
-from sqlalchemy.ext.asyncio import create_async_engine
+
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
 
 
 async def main():
@@ -34,7 +35,7 @@ async def main():
             await conn.execute(text(f'CREATE DATABASE IF NOT EXISTS "{db_name}"'))
         print(f"Database '{db_name}' created or already exists.")
         await engine.dispose()
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         print(
             f"Database creation check skipped or failed (this is normal if database already exists or credentials limit DDL): {e}"
         )

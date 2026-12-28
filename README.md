@@ -37,7 +37,7 @@ caatch/
 - [Kind](https://kind.sigs.k8s.io/) + [kubectl](https://kubernetes.io/docs/tasks/tools/)
 - [Helm](https://helm.sh/docs/intro/install/)
 - [Poetry](https://python-poetry.org/docs/#installation) (Python 3.12)
-- [Node.js](https://nodejs.org/) 20+
+- [Node.js](https://nodejs.org/) 24+
 
 ### 1. Deploy the full stack
 

@@ -1,19 +1,10 @@
-import { dirname } from 'path';
-import { fileURLToPath } from 'url';
-import { FlatCompat } from '@eslint/eslintrc';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-
-const compat = new FlatCompat({
-  baseDirectory: __dirname,
-});
+import nextVitals from 'eslint-config-next/core-web-vitals';
 
 const eslintConfig = [
   // Extend the official Next.js recommended rule sets:
   //   - eslint-config-next/core-web-vitals  → React, hooks, a11y, import hygiene
   //   - eslint-config-next                  → Next.js specific rules
-  ...compat.extends('next/core-web-vitals'),
+  ...nextVitals,
 
   // Global ignores – never lint generated or vendored output
   {
@@ -22,6 +13,7 @@ const eslintConfig = [
       'out/**',
       'node_modules/**',
       'public/**',
+      'next-env.d.ts',
     ],
   },
 

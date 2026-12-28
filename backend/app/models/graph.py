@@ -1,8 +1,8 @@
 from pydantic import BaseModel
-from typing import List
-from app.models.connection import EntityRead, ConnectionRead
+
+from app.models.connection import ConnectionRead, EntityRead
 
 
 class GraphRead(BaseModel):
-    nodes: List[EntityRead]
-    edges: List[ConnectionRead]
+    nodes: list[EntityRead]
+    edges: list[ConnectionRead]

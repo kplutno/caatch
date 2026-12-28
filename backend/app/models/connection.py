@@ -1,15 +1,16 @@
 import uuid
-from datetime import datetime
-from typing import Optional, Any, List
-from sqlmodel import Field, SQLModel, Column, AutoString, select, col
-from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlalchemy import UUID
 from enum import Enum
+from typing import Any
 
-from app.models.person import Person
+from pydantic import NaiveDatetime
+from sqlalchemy import UUID
+from sqlmodel import AutoString, Column, Field, SQLModel, col, select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
 from app.models.event import Event
-from app.models.place import Place
 from app.models.organization import Organization
+from app.models.person import Person
+from app.models.place import Place
 
 
 class EntityType(str, Enum):
@@ -23,7 +24,7 @@ class EntityRead(SQLModel):
     id: uuid.UUID
     name: str
     type: EntityType
-    description: Optional[str] = None
+    description: str | None = None
 
 
 class ConnectionLabel(str, Enum):
@@ -56,13 +57,13 @@ class ConnectionBase(SQLModel):
     source_id: uuid.UUID = Field(index=True)
     target_id: uuid.UUID = Field(index=True)
     label: ConnectionLabel = Field(sa_type=AutoString, index=True)
-    description: Optional[str] = None
-    start_time: Optional[datetime] = Field(default=None, nullable=True)
-    end_time: Optional[datetime] = Field(default=None, nullable=True)
+    description: str | None = None
+    start_time: NaiveDatetime | None = Field(default=None, nullable=True)
+    end_time: NaiveDatetime | None = Field(default=None, nullable=True)
 
 
 class Connection(ConnectionBase, table=True):
-    id: Optional[uuid.UUID] = Field(
+    id: uuid.UUID = Field(
         default_factory=uuid.uuid4,
         sa_column=Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4),
     )
@@ -78,7 +79,7 @@ class ConnectionRead(ConnectionBase):
 
 async def get_entity_by_id(
     session: AsyncSession, entity_id: uuid.UUID
-) -> Optional[EntityRead]:
+) -> EntityRead | None:
     for model, et in [
         (Person, EntityType.person),
         (Event, EntityType.event),
@@ -94,8 +95,8 @@ async def get_entity_by_id(
 
 
 async def get_entities_by_ids(
-    session: AsyncSession, entity_ids: List[uuid.UUID]
-) -> List[EntityRead]:
+    session: AsyncSession, entity_ids: list[uuid.UUID]
+) -> list[EntityRead]:
     if not entity_ids:
         return []
     results = []

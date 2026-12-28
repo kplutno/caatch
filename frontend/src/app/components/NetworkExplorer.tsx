@@ -24,8 +24,16 @@ export default function NetworkExplorer({
 }: NetworkExplorerProps) {
   const svgRef = useRef<SVGSVGElement | null>(null);
 
-  // Keep track of positions of nodes. Key: node.id, Value: {x, y}
-  const [positions, setPositions] = useState<Record<string, { x: number; y: number }>>({});
+  const networkKey = useMemo(
+    () => `${focusEntityId ?? ''}:${focusNetwork.nodes.map(n => n.id).join(',')}:${focusNetwork.edges.length}`,
+    [focusEntityId, focusNetwork.nodes, focusNetwork.edges.length]
+  );
+
+  // User drag overrides keyed by the current network so layout resets when network changes
+  const [dragOverrides, setDragOverrides] = useState<{
+    key: string;
+    positions: Record<string, { x: number; y: number }>;
+  }>({ key: '', positions: {} });
   // Keep track of which node is currently being dragged
   const [draggedNodeId, setDraggedNodeId] = useState<string | null>(null);
   // Keep track of hovered node for information display overlay
@@ -34,35 +42,19 @@ export default function NetworkExplorer({
   const [selectedType, setSelectedType] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
 
-  // Sync filters with selected focusEntityId
-  useEffect(() => {
-    if (focusEntityId) {
-      const focusedEntity = entities.find(e => e.id === focusEntityId);
-      if (focusedEntity) {
-        if (selectedType !== 'all' && selectedType !== focusedEntity.type) {
-          setSelectedType(focusedEntity.type);
-        }
-        if (searchQuery && !focusedEntity.name.toLowerCase().includes(searchQuery.toLowerCase())) {
-          setSearchQuery('');
-        }
-      }
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focusEntityId, entities]);
-
   const filteredEntities = useMemo(() => {
     return entities.filter(e => {
+      if (focusEntityId && e.id === focusEntityId) return true;
       const matchesType = selectedType === 'all' || e.type === selectedType;
       const matchesQuery = !searchQuery || e.name.toLowerCase().includes(searchQuery.toLowerCase());
       return matchesType && matchesQuery;
     });
-  }, [entities, selectedType, searchQuery]);
+  }, [entities, selectedType, searchQuery, focusEntityId]);
 
-  // Recalculate initial layout only when the focus entity or network nodes change
-  useEffect(() => {
+  // Compute initial layout purely from focusEntityId and focusNetwork
+  const layoutPositions = useMemo(() => {
     if (!focusEntityId || !focusNetwork.nodes || focusNetwork.nodes.length === 0) {
-      setPositions({});
-      return;
+      return {};
     }
 
     const newPositions: Record<string, { x: number; y: number }> = {};
@@ -122,8 +114,13 @@ export default function NetworkExplorer({
     // Layer 3 (Bottom): Persons, Events, Others (y = 400)
     layRow(others, 400);
 
-    setPositions(newPositions);
+    return newPositions;
   }, [focusEntityId, focusNetwork.nodes, focusNetwork.edges]);
+
+  const positions = useMemo(
+    () => (dragOverrides.key === networkKey ? { ...layoutPositions, ...dragOverrides.positions } : layoutPositions),
+    [layoutPositions, dragOverrides, networkKey]
+  );
 
   // Handle Drag Events
   const handleMouseDown = (e: React.MouseEvent<SVGElement> | React.TouchEvent<SVGElement>, nodeId: string) => {
@@ -157,11 +154,14 @@ export default function NetworkExplorer({
     const boundedX = Math.max(20, Math.min(980, svgX));
     const boundedY = Math.max(20, Math.min(480, svgY));
 
-    setPositions(prev => ({
-      ...prev,
-      [draggedNodeId]: { x: boundedX, y: boundedY }
+    setDragOverrides(prev => ({
+      key: networkKey,
+      positions: {
+        ...(prev.key === networkKey ? prev.positions : {}),
+        [draggedNodeId]: { x: boundedX, y: boundedY }
+      }
     }));
-  }, [draggedNodeId]);
+  }, [draggedNodeId, networkKey]);
 
   const handleMouseUp = useCallback(() => {
     setDraggedNodeId(null);

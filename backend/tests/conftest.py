@@ -1,14 +1,15 @@
 import asyncio
+from collections.abc import AsyncGenerator
+
 import pytest_asyncio
-from typing import AsyncGenerator
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
-from httpx import AsyncClient, ASGITransport
 
-from app.main import app
 from app.database import get_session
+from app.main import app
 
 # Use in-memory SQLite for tests
 DATABASE_URL = "sqlite+aiosqlite:///:memory:"

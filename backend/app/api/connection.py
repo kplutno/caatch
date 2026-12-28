@@ -1,17 +1,19 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlmodel import select, func
-import uuid
 import math
+import uuid
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlmodel import func, select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.database import get_session
 from app.models.connection import (
-    get_entity_by_id,
+    ALLOWED_CONNECTIONS,
     Connection,
     ConnectionCreate,
-    ConnectionRead,
     ConnectionLabel,
-    ALLOWED_CONNECTIONS,
+    ConnectionRead,
+    get_entity_by_id,
 )
 from app.models.pagination import PaginatedResponse
 
@@ -26,7 +28,8 @@ async def get_connection_rules():
 
 @router.post("", response_model=ConnectionRead)
 async def create_connection(
-    connection: ConnectionCreate, session: AsyncSession = Depends(get_session)
+    connection: ConnectionCreate,
+    session: Annotated[AsyncSession, Depends(get_session)],
 ):
     # Validate entities exist
     source = await get_entity_by_id(session, connection.source_id)
@@ -62,12 +65,13 @@ async def create_connection(
     }
     label_str = getattr(connection.label, "value", connection.label)
 
-    if label_str not in temporal_labels:
-        if connection.start_time is not None or connection.end_time is not None:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Time information is not allowed for connection label '{label_str}'.",
-            )
+    if label_str not in temporal_labels and (
+        connection.start_time is not None or connection.end_time is not None
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Time information is not allowed for connection label '{label_str}'.",
+        )
 
     db_connection = Connection.model_validate(connection)
     session.add(db_connection)
@@ -78,9 +82,9 @@ async def create_connection(
 
 @router.get("", response_model=PaginatedResponse[ConnectionRead])
 async def read_connections(
+    session: Annotated[AsyncSession, Depends(get_session)],
     page: int = Query(default=1, ge=1, description="1-based page number"),
     page_size: int = Query(default=20, ge=1, le=200, description="Items per page"),
-    session: AsyncSession = Depends(get_session),
 ):
     total = (await session.exec(select(func.count()).select_from(Connection))).one()
     total_pages = max(1, math.ceil(total / page_size))
@@ -99,7 +103,8 @@ async def read_connections(
 
 @router.delete("/{connection_id}")
 async def delete_connection(
-    connection_id: uuid.UUID, session: AsyncSession = Depends(get_session)
+    connection_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
 ):
     db_connection = await session.get(Connection, connection_id)
     if not db_connection:
