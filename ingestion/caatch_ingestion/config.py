@@ -5,6 +5,7 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, Field
 
+from caatch_ingestion.extraction.models import ExtractionConfig
 from caatch_ingestion.filters import IngestionFilterConfig
 
 
@@ -78,6 +79,7 @@ class SeedConfig(BaseModel):
         default_factory=PublicationEngineConfig
     )
     sejm: SejmSourceConfig = Field(default_factory=SejmSourceConfig)
+    extraction: ExtractionConfig = Field(default_factory=ExtractionConfig)
     fetch: FetchConfig = Field(default_factory=FetchConfig)
 
     @classmethod

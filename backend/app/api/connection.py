@@ -18,6 +18,7 @@ from app.models.connection import (
 )
 from app.models.pagination import PaginatedResponse
 from app.models.source import SourceReference
+from app.services.cache import invalidate_entity_caches
 from app.services.freshness import recompute_entity_scores
 
 router = APIRouter(prefix="/api/connections")
@@ -80,6 +81,7 @@ async def create_connection(
     session.add(db_connection)
     await session.commit()
     await session.refresh(db_connection)
+    invalidate_entity_caches()
     await recompute_entity_scores(
         session, [db_connection.source_id, db_connection.target_id]
     )
@@ -126,5 +128,6 @@ async def delete_connection(
     )
     await session.delete(db_connection)
     await session.commit()
+    invalidate_entity_caches()
     await recompute_entity_scores(session, affected_ids)
     return {"message": "Connection deleted successfully"}

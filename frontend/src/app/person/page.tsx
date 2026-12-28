@@ -14,8 +14,14 @@ import {
   PaginatedConnectionsResponse,
   WeightedConnection,
 } from '../types';
+import {
+  API_URL,
+  formatDateSpan,
+  formatFullDate,
+  formatRelationLabel,
+  formatSourceLabel,
+} from '../lib/format';
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
 const CONNECTIONS_PAGE_SIZE = 15;
 
 const TAB_OPTIONS: { id: string; label: string }[] = [
@@ -27,82 +33,6 @@ const TAB_OPTIONS: { id: string; label: string }[] = [
 ];
 
 const VALID_TABS = new Set(TAB_OPTIONS.map((t) => t.id));
-
-function parseDate(iso?: string | null): Date | null {
-  if (!iso) return null;
-  const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? null : date;
-}
-
-function formatFullDate(iso?: string | null): string | null {
-  const d = parseDate(iso);
-  if (!d) return null;
-  return d.toLocaleDateString('en-US', {
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric',
-  });
-}
-
-function formatDateSpan(
-  startIso?: string | null,
-  endIso?: string | null,
-  isOngoing?: boolean
-): string | null {
-  const start = parseDate(startIso);
-  const end = parseDate(endIso);
-  if (isOngoing && start) {
-    return `${start.getFullYear()}–present`;
-  }
-  if (!start && !end) return null;
-  if (start && !end) return formatFullDate(startIso);
-  if (!start && end) return `–${formatFullDate(endIso)}`;
-  if (start && end) {
-    if (
-      start.getFullYear() === end.getFullYear() &&
-      start.getMonth() === end.getMonth() &&
-      start.getDate() === end.getDate()
-    ) {
-      return formatFullDate(startIso);
-    }
-    return `${formatFullDate(startIso)} – ${formatFullDate(endIso)}`;
-  }
-  return null;
-}
-
-function formatRelationLabel(label: string, counterpartType?: string): string {
-  if (counterpartType === 'publication' || label === 'MENTIONS') {
-    return 'Publication';
-  }
-  switch (label) {
-    case 'ATTENDED':
-      return 'Event';
-    case 'MEMBER_OF':
-      return 'Organization';
-    case 'LOCATED_IN':
-      return 'Place';
-    default:
-      return label;
-  }
-}
-
-function formatSourceLabel(sourceName: string, title?: string | null): string {
-  switch (sourceName.toLowerCase()) {
-    case 'wikipedia':
-      return 'Wikipedia';
-    case 'wikidata':
-      return 'Wikidata';
-    case 'wikidata_reference':
-      return 'Reference';
-    case 'gdelt_news':
-      if (title && title.includes(':')) {
-        return title.split(':', 1)[0].trim() || 'News';
-      }
-      return 'News';
-    default:
-      return sourceName;
-  }
-}
 
 function PersonDetailContent() {
   const router = useRouter();

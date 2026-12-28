@@ -22,6 +22,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.models.connection import Connection
 from app.models.entity import Entity, EntityType
+from app.models.resilience import EntityAlias
 from app.models.source import SourceReference
 from app.services.publication_engine import canonicalize_publication_url
 from app.services.weight_pipeline import run_link_weight_pipeline
@@ -217,6 +218,24 @@ _NON_PERSON_KEYWORDS: frozenset[str] = frozenset(
         "press",
     }
 )
+
+
+def is_junk_person_name(name: str, external_id: str | None = None) -> bool:
+    """Return True if a person name is an obvious NER artifact (articles, digits, stutters)."""
+    if external_id and external_id.startswith("Q") and external_id[1:].isdigit():
+        return False
+    raw_words = re.sub(r"[^a-z0-9]+", " ", name.lower()).split()
+    if not raw_words or len(raw_words) < 2:
+        return True
+    if raw_words[0] in {"a", "an", "the"}:
+        return True
+    if any(ch.isdigit() for ch in name):
+        return True
+    if len(set(raw_words)) < len(raw_words):
+        return True
+    norm = normalize_name(name, entity_type=EntityType.place.value)
+    words = norm.split()
+    return norm in _NON_PERSON_EXACT or any(w in _NON_PERSON_KEYWORDS for w in words)
 
 
 @dataclass(frozen=True)
@@ -794,7 +813,32 @@ async def _merge_cluster(
             session.add(src)
             stats.sources_relinked += 1
 
-    # 4. Delete merged duplicate entity rows
+    # 4. Record permanent EntityAlias redirects (updating transitive aliases) & delete losers
+    winner_type = str(getattr(winner.type, "value", winner.type))
+    for loser_id in loser_ids:
+        prior_aliases = (
+            await session.exec(
+                select(EntityAlias).where(col(EntityAlias.canonical_id) == loser_id)
+            )
+        ).all()
+        for prior in prior_aliases:
+            prior.canonical_id = winner.id
+            session.add(prior)
+
+        existing_alias = await session.get(EntityAlias, loser_id)
+        if existing_alias is not None:
+            existing_alias.canonical_id = winner.id
+            session.add(existing_alias)
+        else:
+            session.add(
+                EntityAlias(
+                    alias_id=loser_id,
+                    canonical_id=winner.id,
+                    entity_type=winner_type,
+                    reason="dedup_merge",
+                )
+            )
+
     await session.exec(delete(Entity).where(col(Entity.id).in_(loser_ids)))
     stats.entities_merged += len(loser_ids)
 
@@ -853,12 +897,9 @@ async def _repair_misclassified_gdelt_persons(
     repaired_targets: list[uuid.UUID] = []
     for p in gdelt_persons:
         norm = normalize_name(p.name, entity_type=EntityType.place.value)
-        words = norm.split()
         is_known_place = norm in place_by_norm
         is_known_org = norm in org_norms
-        is_non_person_pattern = norm in _NON_PERSON_EXACT or any(
-            w in _NON_PERSON_KEYWORDS for w in words
-        )
+        is_non_person_pattern = is_junk_person_name(p.name, p.external_id)
         if not (is_known_place or is_known_org or is_non_person_pattern):
             continue
 
@@ -1071,6 +1112,8 @@ async def run_deduplication_pipeline(
             else:
                 await _merge_cluster(session, winner, losers, stats)
                 merged_winner_ids.append(winner.id)
+                if len(merged_winner_ids) % 50 == 0:
+                    await session.commit()
 
     if not dry_run:
         await session.commit()

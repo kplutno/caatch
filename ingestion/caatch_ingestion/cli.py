@@ -9,6 +9,15 @@ from pathlib import Path
 import polars as pl
 
 from caatch_ingestion.config import FetchConfig, SeedConfig
+from caatch_ingestion.extraction import (
+    ArticleLinkExtractor,
+    ExtractionConfig,
+    LLMProviderConfig,
+    evaluate_extractor,
+    export_jsonl_dataset,
+    generate_extraction_dataset,
+    list_llm_providers,
+)
 from caatch_ingestion.geo import BUILTIN_SCOPES, COUNTRIES
 from caatch_ingestion.loader import load_parquet_to_database
 from caatch_ingestion.pipeline import run_ingest, run_refresh, run_transform
@@ -331,6 +340,36 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_wiki_ev.add_argument("--scope", action="append", dest="scopes", default=None)
 
+    # extraction-dataset (reproducible seeded JSONL dataset generation)
+    p_ext_ds = subparsers.add_parser(
+        "extraction-dataset",
+        help="Generate reproducible seeded JSONL train/eval splits + SHA-256 manifest for extraction models.",
+    )
+    p_ext_ds.add_argument(
+        "--output-dir",
+        type=Path,
+        default=DEFAULT_DATA_DIR / "extraction_dataset",
+    )
+    p_ext_ds.add_argument("--seed", type=int, default=42)
+    p_ext_ds.add_argument("--num-examples", type=int, default=40)
+    p_ext_ds.add_argument("--version", type=str, default="v1")
+
+    # extraction-benchmark (evaluate any exchangeable LLM provider reproducibly)
+    p_ext_bench = subparsers.add_parser(
+        "extraction-benchmark",
+        help="Benchmark any exchangeable article extraction provider on the reproducible eval split.",
+    )
+    p_ext_bench.add_argument(
+        "--provider",
+        type=str,
+        default="none",
+        help=f"Provider name ({', '.join(list_llm_providers())}).",
+    )
+    p_ext_bench.add_argument("--model", type=str, default="gemini-2.5-flash-lite")
+    p_ext_bench.add_argument("--api-base", type=str, default=None)
+    p_ext_bench.add_argument("--seed", type=int, default=42)
+    p_ext_bench.add_argument("--num-examples", type=int, default=20)
+
     # scopes
     subparsers.add_parser(
         "scopes",
@@ -519,6 +558,35 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Ignore incremental DB load watermark and upsert all Parquet rows.",
     )
+
+    # quality-check (12-check automated data quality & golden-link evaluation)
+    p_qc = subparsers.add_parser(
+        "quality-check",
+        help="Trigger the 12-check backend data quality & golden-link verification pipeline.",
+    )
+    p_qc.add_argument(
+        "--url",
+        type=str,
+        default=os.getenv(
+            "QUALITY_CHECK_URL",
+            "http://localhost:8000/api/system/quality-check",
+        ),
+        help="Backend quality-check endpoint URL.",
+    )
+    p_qc.add_argument(
+        "--min-score",
+        type=float,
+        default=75.0,
+        help="Minimum passing composite quality score (0-100, default: 75.0).",
+    )
+    p_qc.add_argument(
+        "--fail-on-error",
+        action="store_true",
+        help="Exit non-zero (code 2) if overall_status == 'fail' or score < --min-score.",
+    )
+    p_qc.add_argument("--max-retries", type=int, default=5)
+    p_qc.add_argument("--backoff-base", type=float, default=1.0)
+    p_qc.add_argument("--backoff-max", type=float, default=60.0)
 
     # inspect
     p_inspect = subparsers.add_parser(
@@ -733,6 +801,52 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         print(f"Watch daemon stopped cleanly after {cycles} cycle(s).")
+        return 0
+
+    if args.command == "extraction-dataset":
+        manifest = export_jsonl_dataset(
+            args.output_dir,
+            seed=args.seed,
+            num_examples=args.num_examples,
+            dataset_version=args.version,
+        )
+        print(f"Dataset directory  : {args.output_dir}")
+        print(f"Version / Seed     : {manifest.dataset_version} / {manifest.seed}")
+        print(f"Train / Eval rows  : {manifest.train_count} / {manifest.eval_count}")
+        print(f"Train SHA-256      : {manifest.train_sha256}")
+        print(f"Eval SHA-256       : {manifest.eval_sha256}")
+        return 0
+
+    if args.command == "extraction-benchmark":
+        _, eval_examples = generate_extraction_dataset(
+            seed=args.seed, num_examples=args.num_examples
+        )
+        ext_cfg = ExtractionConfig(
+            enabled=True,
+            llm=LLMProviderConfig(
+                provider=args.provider,
+                model=args.model,
+                api_base=args.api_base,
+            ),
+        )
+
+        async def _run_bench():
+            extractor = ArticleLinkExtractor(ext_cfg)
+            try:
+                return await evaluate_extractor(extractor, eval_examples)
+            finally:
+                await extractor.aclose()
+
+        report = asyncio.run(_run_bench())
+        print(f"Provider           : {report.provider_name}")
+        print(f"Examples evaluated : {report.examples_evaluated}")
+        print(
+            f"Precision / Recall : {report.precision:.3f} / {report.recall:.3f} (F1={report.f1:.3f})"
+        )
+        print(
+            f"TP / FP / FN       : {report.true_positives} / {report.false_positives} / {report.false_negatives}"
+        )
+        print(f"LLM calls / tokens : {report.llm_calls} / {report.total_tokens_est}")
         return 0
 
     if args.command == "wiki-events":
@@ -955,6 +1069,45 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Publications reused  : {pstats.get('publications_reused')}")
         print(f"MENTIONS created     : {pstats.get('mentions_created')}")
         print(f"Duration (ms)        : {pstats.get('duration_ms')}")
+        return 0
+
+    if args.command == "quality-check":
+        policy = RetryPolicy(
+            max_attempts=args.max_retries,
+            base_delay_seconds=args.backoff_base,
+            max_delay_seconds=args.backoff_max,
+        )
+        qreport = asyncio.run(
+            trigger_backend_pipeline(args.url, params={}, retry_policy=policy)
+        )
+        status = str(qreport.get("overall_status", "fail"))
+        raw_score = qreport.get("overall_score", 0.0)
+        score = float(raw_score) if isinstance(raw_score, (int, float, str)) else 0.0
+        print(
+            f"Quality status       : {status.upper()} "
+            f"(score={score:.2f}/100, duration={qreport.get('duration_ms')}ms)"
+        )
+        print(
+            f"Checks summary       : pass={qreport.get('passed_checks')}, "
+            f"warn={qreport.get('warned_checks')}, fail={qreport.get('failed_checks')}"
+        )
+        checks = qreport.get("checks", [])
+        if isinstance(checks, list):
+            for chk in checks:
+                if not isinstance(chk, dict):
+                    continue
+                chk_raw = chk.get("score", 0.0)
+                chk_score = (
+                    float(chk_raw) if isinstance(chk_raw, (int, float, str)) else 0.0
+                )
+                print(
+                    f"  [{str(chk.get('status', '')).upper():4s}] "
+                    f"{chk.get('name', '')!s:32s} "
+                    f"{chk_score:6.1f}/100  "
+                    f"{chk.get('summary', '')}"
+                )
+        if args.fail_on_error and (status == "fail" or score < args.min_score):
+            return 2
         return 0
 
     if args.command == "compact":

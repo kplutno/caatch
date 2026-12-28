@@ -23,9 +23,9 @@ const PAGE_1_RESPONSE = {
       city: 'London',
       occurred_at: '1874-11-30T00:00:00',
       ended_at: '1965-01-24T00:00:00',
-      connection_count: 4,
+      connection_count: 5,
       relevance_score: 3.4,
-      connection_breakdown: { event: 2, organization: 1, place: 1 },
+      connection_breakdown: { event: 4, organization: 1 },
       top_connections: [
         {
           id: 'c-1',
@@ -41,12 +41,43 @@ const PAGE_1_RESPONSE = {
         },
         {
           id: 'c-2',
+          label: 'ATTENDED',
+          counterpart_id: 'ev-2',
+          counterpart_name: 'Potsdam Conference',
+          counterpart_type: 'event',
+          counterpart_occurred_at: '1945-07-17T00:00:00',
+          freshness: 0.70,
+          weight: 1.05,
+          is_ongoing: false,
+        },
+        {
+          id: 'c-3',
+          label: 'ATTENDED',
+          counterpart_id: 'ev-3',
+          counterpart_name: 'Tehran Conference',
+          counterpart_type: 'event',
+          counterpart_occurred_at: '1943-11-28T00:00:00',
+          freshness: 0.65,
+          weight: 0.98,
+          is_ongoing: false,
+        },
+        {
+          id: 'c-4',
+          label: 'ATTENDED',
+          counterpart_id: 'ev-4',
+          counterpart_name: 'Fourth Event Should Be Capped',
+          counterpart_type: 'event',
+          counterpart_occurred_at: '1941-08-14T00:00:00',
+          freshness: 0.60,
+          weight: 0.90,
+          is_ongoing: false,
+        },
+        {
+          id: 'c-5',
           label: 'MEMBER_OF',
           counterpart_id: 'org-1',
           counterpart_name: 'Conservative Party',
           counterpart_type: 'organization',
-          start_time: '1924-01-01T00:00:00',
-          end_time: '1965-01-24T00:00:00',
           freshness: 0.25,
           weight: 0.31,
           is_ongoing: false,
@@ -60,25 +91,6 @@ const PAGE_1_RESPONSE = {
           source_name: 'wikipedia',
           external_id: 'Winston Churchill',
           url: 'https://en.wikipedia.org/wiki/Winston_Churchill',
-          fetched_at: '2026-12-28T12:00:00',
-        },
-        {
-          id: 'src-2',
-          target_type: 'person',
-          target_id: 'p-1',
-          source_name: 'wikidata',
-          external_id: 'Q8016',
-          url: 'https://www.wikidata.org/wiki/Q8016',
-          fetched_at: '2026-12-28T12:00:00',
-        },
-        {
-          id: 'src-3',
-          target_type: 'person',
-          target_id: 'p-1',
-          source_name: 'gdelt_news',
-          external_id: 'g-1',
-          url: 'https://reuters.com/world/churchill',
-          title: 'reuters.com: Historical retrospective',
           fetched_at: '2026-12-28T12:00:00',
         },
       ],
@@ -138,7 +150,7 @@ describe('catch PeopleFeedPage', () => {
     );
   });
 
-  it('renders people ranked by relevance with shareable detail links and simple geo filters', async () => {
+  it('renders simplified person cards with only birthday, description, and up to 3 vertical past events', async () => {
     render(<PeopleFeedPage />);
 
     expect(screen.getByRole('heading', { name: 'catch' })).toBeInTheDocument();
@@ -158,23 +170,30 @@ describe('catch PeopleFeedPage', () => {
     const personLink = screen.getByRole('link', { name: 'Winston Churchill' });
     expect(personLink).toHaveAttribute('href', '/person?id=p-1');
 
-    expect(screen.getByText('1874–1965')).toBeInTheDocument();
-    expect(screen.queryByText('London, United Kingdom')).not.toBeInTheDocument();
-    expect(screen.getByText('3.4')).toBeInTheDocument();
-    expect(screen.getByText('Yalta Conference')).toBeInTheDocument();
-    expect(screen.queryByText('Conservative Party')).not.toBeInTheDocument();
-    expect(screen.getByText('2 events')).toBeInTheDocument();
+    // Birthday + description shown
+    expect(screen.getByText(/Born Nov 30, 1874/i)).toBeInTheDocument();
+    expect(
+      screen.getByText('Prime Minister of the United Kingdom.')
+    ).toBeInTheDocument();
 
-    // First page shows ONLY the Wikipedia link (if available) and NO Wikidata/News/event links
-    const wikiLinks = screen.getAllByRole('link', { name: /wikipedia/i });
-    expect(wikiLinks).toHaveLength(1);
-    expect(wikiLinks[0]).toHaveAttribute(
-      'href',
-      'https://en.wikipedia.org/wiki/Winston_Churchill'
-    );
-    expect(screen.queryByRole('link', { name: /wikidata/i })).not.toBeInTheDocument();
-    expect(screen.queryByRole('link', { name: /reuters/i })).not.toBeInTheDocument();
-    expect(screen.queryByRole('link', { name: /yalta conference/i })).not.toBeInTheDocument();
+    // Vertical list shows up to 3 past events only (4th event & org hidden)
+    const eventList = screen.getByRole('list', {
+      name: /Recent events for Winston Churchill/i,
+    });
+    expect(eventList.querySelectorAll('li')).toHaveLength(3);
+    expect(screen.getByText('Yalta Conference')).toBeInTheDocument();
+    expect(screen.getByText('Potsdam Conference')).toBeInTheDocument();
+    expect(screen.getByText('Tehran Conference')).toBeInTheDocument();
+    expect(
+      screen.queryByText('Fourth Event Should Be Capped')
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText('Conservative Party')).not.toBeInTheDocument();
+
+    // Clutter removed: no location, no score badge, no event count, no external links
+    expect(screen.queryByText('London, United Kingdom')).not.toBeInTheDocument();
+    expect(screen.queryByText('3.4')).not.toBeInTheDocument();
+    expect(screen.queryByText('4 events')).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /wikipedia/i })).not.toBeInTheDocument();
   });
 
   it('loads the next page when Load more is clicked', async () => {

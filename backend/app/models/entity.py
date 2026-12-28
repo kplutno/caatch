@@ -19,6 +19,8 @@ class EntityBase(SQLModel):
     description: str | None = None
     url: str | None = Field(default=None, nullable=True)
     publisher: str | None = Field(default=None, nullable=True)
+    media_leaning: str | None = Field(default=None, nullable=True)
+    media_reliability: float | None = Field(default=None, nullable=True)
     country_code: str | None = Field(default=None, nullable=True, max_length=8)
     country_name: str | None = Field(default=None, nullable=True)
     region: str | None = Field(default=None, nullable=True)

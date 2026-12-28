@@ -59,6 +59,7 @@ ingestion:
     dedup: "15 4 * * *"
     similarity: "30 4 * * *"
     enrich: "0 5 * * *"
+    quality: "45 5 * * *"
   watchIntervalMinutes: 15
   refreshStaleAfterDays: 7
   pruneRawDays: 14
@@ -69,6 +70,7 @@ ingestion:
   similarityTopK: 15
   similarityMinScore: 0.10
   enrichLimit: 400
+  qualityMinScore: 75
   retry:
     maxAttempts: 5
     baseDelaySeconds: 2

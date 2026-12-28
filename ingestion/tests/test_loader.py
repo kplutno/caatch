@@ -139,3 +139,68 @@ async def test_bulk_load_to_sqlite_and_preserve_manual_edits(tmp_path: Path) -> 
     assert noop_stats.entities_loaded == 0
     assert noop_stats.connections_loaded == 0
     assert noop_stats.sources_loaded == 0
+
+
+@pytest.mark.asyncio
+async def test_loader_respects_entity_alias_and_redirects_edges(tmp_path: Path) -> None:
+    store = ParquetStore(tmp_path / "data")
+    db_path = tmp_path / "caatch_alias.sqlite"
+    _init_sqlite_schema(db_path)
+    db_url = f"sqlite:///{db_path}"
+
+    raw = _sample_raw_entities()
+    t1 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    ds1 = transform_wikidata_snapshot(raw, fetched_at=t1)
+    store.append_batch(ds1, run_id="alias-1")
+
+    # Simulate deduplication: Q8016 (Churchill) was merged into Q8007 (FDR)
+    churchill_id = entity_uuid("wikidata", "Q8016")
+    fdr_id = entity_uuid("wikidata", "Q8007")
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE entity_alias (
+            alias_id TEXT PRIMARY KEY,
+            canonical_id TEXT NOT NULL,
+            entity_type TEXT NOT NULL,
+            reason TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO entity_alias VALUES (?, ?, 'person', 'dedup_merge')",
+        (uuid.UUID(churchill_id).hex, uuid.UUID(fdr_id).hex),
+    )
+    conn.commit()
+    conn.close()
+
+    await load_parquet_to_database(store, db_url, batch_size=2, incremental=False)
+
+    conn = sqlite3.connect(db_path)
+    churchill_row = conn.execute(
+        "SELECT id FROM entity WHERE id = ?", (uuid.UUID(churchill_id).hex,)
+    ).fetchone()
+    assert churchill_row is None, (
+        "Aliased duplicate entity must never resurrect on load"
+    )
+
+    # Connections that originally had Churchill as source must now point to FDR
+    churchill_conns = conn.execute(
+        "SELECT count(*) FROM connection WHERE source_id = ? OR target_id = ?",
+        (uuid.UUID(churchill_id).hex, uuid.UUID(churchill_id).hex),
+    ).fetchone()[0]
+    assert churchill_conns == 0
+
+    fdr_conns = conn.execute(
+        "SELECT count(*) FROM connection WHERE source_id = ? OR target_id = ?",
+        (uuid.UUID(fdr_id).hex, uuid.UUID(fdr_id).hex),
+    ).fetchone()[0]
+    assert fdr_conns >= 2
+
+    # Source references for Churchill must be redirected to FDR
+    churchill_srcs = conn.execute(
+        "SELECT count(*) FROM source_reference WHERE target_id = ?",
+        (uuid.UUID(churchill_id).hex,),
+    ).fetchone()[0]
+    assert churchill_srcs == 0
+    conn.close()

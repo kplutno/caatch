@@ -344,11 +344,34 @@ def get_policy(
     return FRESHNESS_POLICIES.get((lbl, ctype), DEFAULT_POLICY)
 
 
-def compute_provenance_multiplier(source_count: int) -> float:
-    """Bounded logarithmic confidence boost [1.0, 1.25] from verified provenance links."""
-    if source_count <= 0:
-        return 1.0
-    return min(1.25, 1.0 + 0.08 * math.log1p(source_count))
+def compute_provenance_multiplier(
+    source_count: int,
+    *,
+    avg_reliability: float | None = None,
+    spectrum_buckets: int = 0,
+) -> float:
+    """Bounded provenance confidence multiplier [0.80, 1.40].
+
+    Combines:
+    - Logarithmic source-count boost (`1.0 .. 1.25`)
+    - Media factual reliability scaling (`0.85 + 0.30 * avg_reliability`) when rated
+    - Cross-spectrum corroboration bonus (`+6%` for 2 buckets, `+12%` for all 3:
+      left + center + right agreeing on the same event/connection)
+    """
+    base = (
+        1.0 if source_count <= 0 else min(1.25, 1.0 + 0.08 * math.log1p(source_count))
+    )
+    reliability_factor = (
+        (0.85 + 0.30 * max(0.0, min(1.0, avg_reliability)))
+        if avg_reliability is not None
+        else 1.0
+    )
+    corroboration_bonus = (
+        1.12 if spectrum_buckets >= 3 else (1.06 if spectrum_buckets == 2 else 1.0)
+    )
+    return round(
+        min(1.40, max(0.80, base * reliability_factor * corroboration_bonus)), 4
+    )
 
 
 def list_weight_policies() -> list[dict[str, object]]:
@@ -402,6 +425,8 @@ def evaluate_connection_freshness(
     *,
     now: datetime | None = None,
     source_count: int = 0,
+    avg_reliability: float | None = None,
+    spectrum_buckets: int = 0,
 ) -> ConnectionScore:
     """Evaluate freshness [0, 1] and weighted score of `conn` between `anchor` and `counterpart`."""
     ref_now = (now or datetime.now(UTC)).replace(tzinfo=None)
@@ -420,7 +445,18 @@ def evaluate_connection_freshness(
             min_freshness=policy.min_freshness,
             unknown_freshness=policy.unknown_freshness,
         )
-    provenance_boost = compute_provenance_multiplier(source_count)
+    effective_reliability = avg_reliability
+    if effective_reliability is None:
+        if anchor.media_reliability is not None:
+            effective_reliability = anchor.media_reliability
+        elif counterpart.media_reliability is not None:
+            effective_reliability = counterpart.media_reliability
+
+    provenance_boost = compute_provenance_multiplier(
+        source_count,
+        avg_reliability=effective_reliability,
+        spectrum_buckets=spectrum_buckets,
+    )
     weight = round(policy.base_weight * freshness * provenance_boost, 4)
     return ConnectionScore(
         freshness=round(freshness, 4),

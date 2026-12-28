@@ -10,6 +10,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.database import get_session
 from app.main import app
+from app.services.cache import invalidate_entity_caches
 
 # Use in-memory SQLite for tests
 DATABASE_URL = "sqlite+aiosqlite:///:memory:"
@@ -36,8 +37,10 @@ async def db_session() -> AsyncGenerator[AsyncSession, None]:
         class_=AsyncSession,
         expire_on_commit=False,  # type: ignore[call-overload]
     )
+    invalidate_entity_caches()
     async with async_session() as session:
         yield session
+    invalidate_entity_caches()
 
     # Drop tables
     async with engine.begin() as conn:

@@ -353,8 +353,15 @@ def _parse_v2_names(
             continue
         if is_person:
             norm_words = norm.split()
-            if norm in _COUNTRY_NAMES_NORM or any(
-                w in _NON_PERSON_KEYWORDS for w in norm_words
+            # Reject leading articles ("A Christmas Carol", "The New York"), digits,
+            # country names, repeated words ("A Boris A Boris"), and non-person keywords.
+            if (
+                len(norm_words) < 2
+                or norm_words[0] in {"a", "an", "the"}
+                or any(ch.isdigit() for ch in norm)
+                or len(set(norm_words)) < len(norm_words)
+                or norm in _COUNTRY_NAMES_NORM
+                or any(w in _NON_PERSON_KEYWORDS for w in norm_words)
             ):
                 continue
         seen.add(norm)

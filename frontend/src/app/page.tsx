@@ -3,19 +3,12 @@
 import { Suspense, useState, useEffect, useCallback } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import {
-  MagnifyingGlassIcon,
-  ArrowUpRightIcon,
-  XMarkIcon,
-} from '@heroicons/react/24/outline';
-import {
-  FeedPerson,
-  PaginatedPeopleResponse,
-  WeightedConnection,
-} from './types';
+import { MagnifyingGlassIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { FeedPerson, PaginatedPeopleResponse } from './types';
+import { API_URL, formatDateSpan, formatFullDate } from './lib/format';
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
 const PAGE_SIZE = 30;
+const MAX_EVENTS_SHOWN = 3;
 
 const SCOPE_OPTIONS: { id: string; label: string }[] = [
   { id: '', label: 'World' },
@@ -25,55 +18,6 @@ const SCOPE_OPTIONS: { id: string; label: string }[] = [
 ];
 
 const VALID_SCOPES = new Set(SCOPE_OPTIONS.map((o) => o.id));
-
-function parseDate(iso?: string | null): Date | null {
-  if (!iso) return null;
-  const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? null : date;
-}
-
-function formatYear(iso?: string | null): string | null {
-  const d = parseDate(iso);
-  return d ? String(d.getFullYear()) : null;
-}
-
-function formatLifespan(
-  birthIso?: string | null,
-  deathIso?: string | null
-): string | null {
-  const born = formatYear(birthIso);
-  const died = formatYear(deathIso);
-  if (!born && !died) return null;
-  if (born && died) return `${born}–${died}`;
-  if (born) return `b. ${born}`;
-  return `d. ${died}`;
-}
-
-function formatConnectionRange(conn: WeightedConnection): string | null {
-  const start = parseDate(conn.start_time || conn.counterpart_occurred_at);
-  const end = parseDate(conn.end_time || conn.counterpart_ended_at);
-
-  if (conn.is_ongoing && start) {
-    return `${start.getFullYear()}–present`;
-  }
-  if (!start && !end) return null;
-  if (start && !end) return String(start.getFullYear());
-  if (!start && end) return `–${end.getFullYear()}`;
-  if (start && end) {
-    const sy = start.getFullYear();
-    const ey = end.getFullYear();
-    if (sy === ey) return String(sy);
-    return `${sy}–${ey}`;
-  }
-  return null;
-}
-
-function formatEventCount(breakdown?: Record<string, number>): string | null {
-  if (!breakdown) return null;
-  const n = breakdown.event || 0;
-  if (n <= 0) return null;
-  return `${n} ${n === 1 ? 'event' : 'events'}`;
-}
 
 function PeopleFeedContent() {
   const router = useRouter();
@@ -119,11 +63,11 @@ function PeopleFeedContent() {
     (targetPage: number, query: string, scope: string) => {
       const params = new URLSearchParams({
         sort: 'relevance',
-        include_sources: 'true',
         include_connections: 'true',
+        include_breakdown: 'false',
         connection_entity_type: 'event',
         dynamic_connections: 'true',
-        max_connections_per_entity: '10',
+        max_connections_per_entity: String(MAX_EVENTS_SHOWN),
         page: String(targetPage),
         page_size: String(PAGE_SIZE),
       });
@@ -210,7 +154,7 @@ function PeopleFeedContent() {
 
   return (
     <div className="min-h-screen bg-[#F7F6F3] text-[#141413] flex flex-col selection:bg-[#E54D2E]/15">
-      {/* Uniform Fixed-Height Top Header */}
+      {/* Minimal Fixed-Height Top Header */}
       <header className="sticky top-0 z-20 h-12 border-b border-[#E5E3DD] bg-white/90 backdrop-blur-md">
         <div className="w-full max-w-3xl h-full mx-auto px-4 sm:px-6 flex items-center justify-between gap-4">
           <div className="flex items-center gap-2 min-w-0">
@@ -225,13 +169,21 @@ function PeopleFeedContent() {
             </span>
           </div>
 
-          <span className="inline-flex items-center h-6 px-2 rounded bg-[#F3F2EE] border border-[#E5E3DD] text-[11px] font-medium tabular-nums text-[#6B6965] leading-none shrink-0">
-            {total.toLocaleString()} {total === 1 ? 'person' : 'people'}
-          </span>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <Link
+              href="/admin"
+              className="text-xs font-medium text-[#6B6965] hover:text-[#141413] transition-colors"
+            >
+              Admin
+            </Link>
+            <span className="inline-flex items-center h-6 px-2 rounded bg-[#F3F2EE] border border-[#E5E3DD] text-[11px] font-medium tabular-nums text-[#6B6965] leading-none">
+              {total.toLocaleString()} {total === 1 ? 'person' : 'people'}
+            </span>
+          </div>
         </div>
       </header>
 
-      {/* Aligned Single-Column People Feed */}
+      {/* Simplified Single-Column People Feed */}
       <main className="flex-1 w-full max-w-3xl mx-auto px-4 sm:px-6 py-5 space-y-4">
         {/* Search + Scope Controls */}
         <section className="space-y-2.5">
@@ -307,15 +259,12 @@ function PeopleFeedContent() {
             aria-label="Loading people"
           >
             {Array.from({ length: 6 }).map((_, idx) => (
-              <div key={idx} className="px-4 py-3.5 space-y-2 animate-pulse">
-                <div className="flex items-center justify-between gap-4">
-                  <div className="h-4 w-2/5 rounded bg-[#EFECE6]" />
-                  <div className="h-5 w-24 rounded bg-[#F3F2EE]" />
-                </div>
+              <div key={idx} className="px-4 py-4 space-y-2 animate-pulse">
+                <div className="h-4 w-1/3 rounded bg-[#EFECE6]" />
                 <div className="h-3.5 w-full rounded bg-[#F5F4F0]" />
-                <div className="flex gap-1.5">
-                  <div className="h-6 w-24 rounded bg-[#F5F4F0]" />
-                  <div className="h-6 w-28 rounded bg-[#F5F4F0]" />
+                <div className="space-y-1.5 pt-1">
+                  <div className="h-3 w-3/4 rounded bg-[#F5F4F0]" />
+                  <div className="h-3 w-2/3 rounded bg-[#F5F4F0]" />
                 </div>
               </div>
             ))}
@@ -334,25 +283,10 @@ function PeopleFeedContent() {
         ) : (
           <ol className="rounded-lg border border-[#E5E3DD] bg-white divide-y divide-[#EFECE6] overflow-hidden shadow-[0_1px_2px_rgba(20,20,19,0.03)]">
             {people.map((person) => {
-              const lifespan = formatLifespan(
-                person.occurred_at,
-                person.ended_at
-              );
-              const eventCountLabel = formatEventCount(
-                person.connection_breakdown
-              );
-              const topConnections = (person.top_connections ?? []).filter(
-                (c) => c.counterpart_type === 'event'
-              );
-              const totalEvents =
-                person.connection_breakdown?.event ?? topConnections.length;
-              const extraCount = Math.max(
-                0,
-                totalEvents - topConnections.length
-              );
-              const wikipediaSource = (person.sources ?? []).find(
-                (s) => s.source_name.toLowerCase() === 'wikipedia'
-              );
+              const birthday = formatFullDate(person.occurred_at);
+              const pastEvents = (person.top_connections ?? [])
+                .filter((c) => c.counterpart_type === 'event')
+                .slice(0, MAX_EVENTS_SHOWN);
               const personHref = `/person?id=${encodeURIComponent(person.id)}`;
 
               return (
@@ -360,92 +294,60 @@ function PeopleFeedContent() {
                   key={person.id}
                   className="px-4 py-3.5 hover:bg-[#FAF9F7] transition-colors space-y-2"
                 >
-                  {/* Top row: strictly aligned left block & right score block */}
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0 flex-1">
-                      <Link
-                        href={personHref}
-                        className="text-[14px] font-semibold tracking-[-0.015em] text-[#141413] hover:text-[#E54D2E] leading-5 truncate transition-colors"
-                      >
-                        {person.name}
-                      </Link>
-                      {lifespan && (
-                        <span className="text-[11px] font-medium tabular-nums text-[#8A8780] leading-5 shrink-0">
-                          {lifespan}
-                        </span>
-                      )}
-                      {wikipediaSource && (
-                        <a
-                          href={wikipediaSource.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center h-5 px-1.5 gap-0.5 rounded text-[11px] font-medium leading-none text-[#6B6965] hover:text-[#E54D2E] bg-[#F5F4F0] hover:bg-[#FFF1ED] border border-[#E5E3DD] hover:border-[#F2C6BC] transition-colors shrink-0"
-                        >
-                          <span>Wikipedia</span>
-                          <ArrowUpRightIcon className="w-2.5 h-2.5 shrink-0" />
-                        </a>
-                      )}
-                    </div>
-
-                    <div className="flex items-center gap-2 shrink-0">
-                      {eventCountLabel && (
-                        <span className="hidden sm:inline text-[11px] text-[#6B6965] tabular-nums leading-5">
-                          {eventCountLabel}
-                        </span>
-                      )}
-                      <span
-                        title={`Freshness-weighted score across ${person.connection_count} links`}
-                        className="inline-flex items-center h-5 px-1.5 rounded text-[11px] font-semibold tabular-nums leading-none text-[#C93B1E] bg-[#FFF1ED] border border-[#F2C6BC]"
-                      >
-                        {person.relevance_score.toFixed(1)}
+                  {/* Name + Birthday */}
+                  <div className="flex items-baseline justify-between gap-3">
+                    <Link
+                      href={personHref}
+                      className="text-[14px] font-semibold tracking-[-0.015em] text-[#141413] hover:text-[#E54D2E] leading-5 truncate transition-colors"
+                    >
+                      {person.name}
+                    </Link>
+                    {birthday && (
+                      <span className="text-[11px] font-medium tabular-nums text-[#8A8780] leading-5 shrink-0">
+                        Born {birthday}
                       </span>
-                    </div>
+                    )}
                   </div>
 
+                  {/* Description */}
                   {person.description && (
                     <p className="text-[13px] text-[#5E5C57] leading-relaxed line-clamp-2">
                       {person.description}
                     </p>
                   )}
 
-                  {/* Dynamic freshest events preview (events only, no external links) */}
-                  {topConnections.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {topConnections.map((conn) => {
-                        const range = formatConnectionRange(conn);
-                        const isFresh = conn.freshness >= 0.30;
+                  {/* Up to 3 past events in a clean vertical list */}
+                  {pastEvents.length > 0 && (
+                    <ul
+                      aria-label={`Recent events for ${person.name}`}
+                      className="pt-0.5 space-y-1 border-t border-[#F3F2EE]"
+                    >
+                      {pastEvents.map((conn) => {
+                        const dateLabel = formatDateSpan(
+                          conn.start_time || conn.counterpart_occurred_at,
+                          conn.end_time || conn.counterpart_ended_at,
+                          conn.is_ongoing
+                        );
                         return (
-                          <span
+                          <li
                             key={conn.id}
-                            title={`Freshness ${Math.round(conn.freshness * 100)}%`}
-                            className={`inline-flex items-center h-6 px-2 gap-1.5 rounded text-[11px] leading-none border ${
-                              isFresh
-                                ? 'bg-[#FFF5F2] border-[#F0C8BD] text-[#141413] font-medium'
-                                : 'bg-[#F5F4F0] border-[#E5E3DD] text-[#5E5C57]'
-                            }`}
+                            className="flex items-baseline justify-between gap-3 pt-1 text-[12px] leading-snug"
                           >
-                            <span
-                              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                                isFresh ? 'bg-[#E54D2E]' : 'bg-[#B7B3AA]'
-                              }`}
-                            />
-                            <span className="truncate max-w-[220px]">
-                              {conn.counterpart_name}
+                            <span className="flex items-center gap-2 min-w-0 text-[#2E2D2A]">
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#D4D1C9] shrink-0" />
+                              <span className="truncate">
+                                {conn.counterpart_name}
+                              </span>
                             </span>
-                            {range && (
-                              <span className="text-[10px] tabular-nums text-[#8A8780]">
-                                {range}
+                            {dateLabel && (
+                              <span className="text-[11px] tabular-nums text-[#8A8780] shrink-0">
+                                {dateLabel}
                               </span>
                             )}
-                          </span>
+                          </li>
                         );
                       })}
-                      {extraCount > 0 && (
-                        <span className="inline-flex items-center h-6 px-1 text-[11px] text-[#8A8780] tabular-nums">
-                          +{extraCount} more
-                        </span>
-                      )}
-                    </div>
+                    </ul>
                   )}
                 </li>
               );

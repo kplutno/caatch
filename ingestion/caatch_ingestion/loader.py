@@ -1,5 +1,7 @@
 """High-throughput bulk loader from partitioned Parquet into CockroachDB/PostgreSQL or SQLite."""
 
+import asyncio
+import random
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -12,6 +14,30 @@ import polars as pl
 from caatch_ingestion.state import SyncStateStore
 from caatch_ingestion.storage import ParquetStore
 from caatch_ingestion.transform import TransformedDataset
+
+
+async def _execute_with_retry(
+    conn: asyncpg.Connection,
+    sql: str,
+    *args: Any,
+    max_attempts: int = 5,
+    base_delay: float = 0.15,
+) -> str:
+    """Execute a chunked SQL statement with exponential backoff on CockroachDB 40001 retries."""
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return str(await conn.execute(sql, *args))
+        except (
+            asyncpg.SerializationError,
+            asyncpg.DeadlockDetectedError,
+            asyncpg.PostgresError,
+        ) as exc:
+            sqlstate = getattr(exc, "sqlstate", None)
+            if sqlstate not in {"40001", "40P01"} or attempt >= max_attempts:
+                raise
+            delay = min(3.0, base_delay * (2 ** (attempt - 1)))
+            await asyncio.sleep(delay + random.uniform(0.0, delay * 0.35))
+    raise RuntimeError("Exhausted DB retry attempts")  # pragma: no cover
 
 
 @dataclass(frozen=True)
@@ -61,246 +87,345 @@ async def _load_postgres_or_cockroach(
     *,
     clear: bool = False,
 ) -> LoadStats:
-    """Bulk-load via single-round-trip UNNEST array UPSERTs (CockroachDB & Postgres)."""
+    """Bulk-load via per-chunk UNNEST array UPSERTs (CockroachDB & Postgres best practice)."""
     dsn = _normalize_asyncpg_dsn(database_url)
     conn = await asyncpg.connect(dsn)
     try:
-        async with conn.transaction():
-            if clear:
+        if clear:
+            async with conn.transaction():
                 await conn.execute("DELETE FROM source_reference")
                 await conn.execute("DELETE FROM connection")
                 await conn.execute("DELETE FROM entity")
 
-            # 1. Entities
-            for chunk in _iter_slices(entities_df, batch_size):
-                ids = [uuid.UUID(v) for v in chunk["id"].to_list()]
-                types = [str(v) for v in chunk["entity_type"].to_list()]
-                ext_ids = chunk["external_id"].to_list()
-                names = chunk["name"].to_list()
-                descs = chunk["description"].to_list()
-                urls = (
-                    chunk["url"].to_list()
-                    if "url" in chunk.columns
-                    else [None] * chunk.height
-                )
-                publishers = (
-                    chunk["publisher"].to_list()
-                    if "publisher" in chunk.columns
-                    else [None] * chunk.height
-                )
-                country_codes = chunk["country_code"].to_list()
-                country_names = chunk["country_name"].to_list()
-                regions = chunk["region"].to_list()
-                cities = chunk["city"].to_list()
-                latitudes = chunk["latitude"].to_list()
-                longitudes = chunk["longitude"].to_list()
-                place_kinds = chunk["place_kind"].to_list()
-                occurred = [_to_naive_utc(v) for v in chunk["occurred_at"].to_list()]
-                ended = [_to_naive_utc(v) for v in chunk["ended_at"].to_list()]
-                published = (
-                    [_to_naive_utc(v) for v in chunk["published_at"].to_list()]
-                    if "published_at" in chunk.columns
-                    else [None] * chunk.height
-                )
-                source_updated = (
-                    [_to_naive_utc(v) for v in chunk["source_updated_at"].to_list()]
-                    if "source_updated_at" in chunk.columns
-                    else [None] * chunk.height
-                )
-                ingested = [_to_naive_utc(v) for v in chunk["ingested_at"].to_list()]
+        # 1. Entities — skip any ID previously deduplicated into entity_alias
+        alias_table_exists = await conn.fetchval(
+            "SELECT to_regclass('entity_alias') IS NOT NULL"
+        )
+        entity_alias_guard = (
+            "WHERE NOT EXISTS (SELECT 1 FROM entity_alias ea WHERE ea.alias_id = u.id)"
+            if alias_table_exists
+            else ""
+        )
+        for chunk in _iter_slices(entities_df, batch_size):
+            ids = [uuid.UUID(v) for v in chunk["id"].to_list()]
+            types = [str(v) for v in chunk["entity_type"].to_list()]
+            ext_ids = chunk["external_id"].to_list()
+            names = chunk["name"].to_list()
+            descs = chunk["description"].to_list()
+            urls = (
+                chunk["url"].to_list()
+                if "url" in chunk.columns
+                else [None] * chunk.height
+            )
+            publishers = (
+                chunk["publisher"].to_list()
+                if "publisher" in chunk.columns
+                else [None] * chunk.height
+            )
+            country_codes = chunk["country_code"].to_list()
+            country_names = chunk["country_name"].to_list()
+            regions = chunk["region"].to_list()
+            cities = chunk["city"].to_list()
+            latitudes = chunk["latitude"].to_list()
+            longitudes = chunk["longitude"].to_list()
+            place_kinds = chunk["place_kind"].to_list()
+            occurred = [_to_naive_utc(v) for v in chunk["occurred_at"].to_list()]
+            ended = [_to_naive_utc(v) for v in chunk["ended_at"].to_list()]
+            published = (
+                [_to_naive_utc(v) for v in chunk["published_at"].to_list()]
+                if "published_at" in chunk.columns
+                else [None] * chunk.height
+            )
+            source_updated = (
+                [_to_naive_utc(v) for v in chunk["source_updated_at"].to_list()]
+                if "source_updated_at" in chunk.columns
+                else [None] * chunk.height
+            )
+            ingested = [_to_naive_utc(v) for v in chunk["ingested_at"].to_list()]
 
-                await conn.execute(
-                    """
-                    INSERT INTO entity (
-                        id, type, external_id, name, description, url, publisher,
-                        country_code, country_name, region, city,
-                        latitude, longitude, place_kind,
-                        occurred_at, ended_at, published_at, source_updated_at,
-                        ingested_at, origin
-                    )
-                    SELECT
-                        u.id, u.type, u.external_id, u.name, u.description, u.url, u.publisher,
-                        u.country_code, u.country_name, u.region, u.city,
-                        u.latitude, u.longitude, u.place_kind,
-                        u.occurred_at, u.ended_at, u.published_at, u.source_updated_at,
-                        u.ingested_at, 'ingested'
-                    FROM unnest(
-                        $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[],
-                        $6::text[], $7::text[],
-                        $8::text[], $9::text[], $10::text[], $11::text[],
-                        $12::float8[], $13::float8[], $14::text[],
-                        $15::timestamp[], $16::timestamp[], $17::timestamp[],
-                        $18::timestamp[], $19::timestamp[]
-                    ) AS u(
-                        id, type, external_id, name, description, url, publisher,
-                        country_code, country_name, region, city,
-                        latitude, longitude, place_kind,
-                        occurred_at, ended_at, published_at, source_updated_at,
-                        ingested_at
-                    )
-                    ON CONFLICT (id) DO UPDATE SET
-                        external_id = EXCLUDED.external_id,
-                        name = EXCLUDED.name,
-                        description = COALESCE(EXCLUDED.description, entity.description),
-                        url = COALESCE(EXCLUDED.url, entity.url),
-                        publisher = COALESCE(EXCLUDED.publisher, entity.publisher),
-                        country_code = COALESCE(EXCLUDED.country_code, entity.country_code),
-                        country_name = COALESCE(EXCLUDED.country_name, entity.country_name),
-                        region = COALESCE(EXCLUDED.region, entity.region),
-                        city = COALESCE(EXCLUDED.city, entity.city),
-                        latitude = COALESCE(EXCLUDED.latitude, entity.latitude),
-                        longitude = COALESCE(EXCLUDED.longitude, entity.longitude),
-                        place_kind = COALESCE(EXCLUDED.place_kind, entity.place_kind),
-                        occurred_at = COALESCE(EXCLUDED.occurred_at, entity.occurred_at),
-                        ended_at = COALESCE(EXCLUDED.ended_at, entity.ended_at),
-                        published_at = COALESCE(EXCLUDED.published_at, entity.published_at),
-                        source_updated_at = CASE
-                            WHEN EXCLUDED.source_updated_at IS NOT NULL
-                                AND (
-                                    entity.source_updated_at IS NULL
-                                    OR EXCLUDED.source_updated_at > entity.source_updated_at
-                                )
-                            THEN EXCLUDED.source_updated_at
-                            WHEN EXCLUDED.ingested_at IS NOT NULL
-                                AND entity.ingested_at IS NOT NULL
-                                AND EXCLUDED.ingested_at > entity.ingested_at
-                            THEN EXCLUDED.ingested_at
-                            ELSE entity.source_updated_at
-                        END,
-                        ingested_at = COALESCE(entity.ingested_at, EXCLUDED.ingested_at)
-                    WHERE entity.origin != 'manual'
-                    """,
-                    ids,
-                    types,
-                    ext_ids,
-                    names,
-                    descs,
-                    urls,
-                    publishers,
-                    country_codes,
-                    country_names,
-                    regions,
-                    cities,
-                    latitudes,
-                    longitudes,
-                    place_kinds,
-                    occurred,
-                    ended,
-                    published,
-                    source_updated,
-                    ingested,
+            await _execute_with_retry(
+                conn,
+                f"""
+                INSERT INTO entity (
+                    id, type, external_id, name, description, url, publisher,
+                    country_code, country_name, region, city,
+                    latitude, longitude, place_kind,
+                    occurred_at, ended_at, published_at, source_updated_at,
+                    ingested_at, origin
                 )
+                SELECT
+                    u.id, u.type, u.external_id, u.name, u.description, u.url, u.publisher,
+                    u.country_code, u.country_name, u.region, u.city,
+                    u.latitude, u.longitude, u.place_kind,
+                    u.occurred_at, u.ended_at, u.published_at, u.source_updated_at,
+                    u.ingested_at, 'ingested'
+                FROM unnest(
+                    $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[],
+                    $6::text[], $7::text[],
+                    $8::text[], $9::text[], $10::text[], $11::text[],
+                    $12::float8[], $13::float8[], $14::text[],
+                    $15::timestamp[], $16::timestamp[], $17::timestamp[],
+                    $18::timestamp[], $19::timestamp[]
+                ) AS u(
+                    id, type, external_id, name, description, url, publisher,
+                    country_code, country_name, region, city,
+                    latitude, longitude, place_kind,
+                    occurred_at, ended_at, published_at, source_updated_at,
+                    ingested_at
+                )
+                {entity_alias_guard}
+                ON CONFLICT (id) DO UPDATE SET
+                    external_id = EXCLUDED.external_id,
+                    name = EXCLUDED.name,
+                    description = COALESCE(EXCLUDED.description, entity.description),
+                    url = COALESCE(EXCLUDED.url, entity.url),
+                    publisher = COALESCE(EXCLUDED.publisher, entity.publisher),
+                    country_code = COALESCE(EXCLUDED.country_code, entity.country_code),
+                    country_name = COALESCE(EXCLUDED.country_name, entity.country_name),
+                    region = COALESCE(EXCLUDED.region, entity.region),
+                    city = COALESCE(EXCLUDED.city, entity.city),
+                    latitude = COALESCE(EXCLUDED.latitude, entity.latitude),
+                    longitude = COALESCE(EXCLUDED.longitude, entity.longitude),
+                    place_kind = COALESCE(EXCLUDED.place_kind, entity.place_kind),
+                    occurred_at = COALESCE(EXCLUDED.occurred_at, entity.occurred_at),
+                    ended_at = COALESCE(EXCLUDED.ended_at, entity.ended_at),
+                    published_at = COALESCE(EXCLUDED.published_at, entity.published_at),
+                    source_updated_at = CASE
+                        WHEN EXCLUDED.source_updated_at IS NOT NULL
+                            AND (
+                                entity.source_updated_at IS NULL
+                                OR EXCLUDED.source_updated_at > entity.source_updated_at
+                            )
+                        THEN EXCLUDED.source_updated_at
+                        WHEN EXCLUDED.ingested_at IS NOT NULL
+                            AND entity.ingested_at IS NOT NULL
+                            AND EXCLUDED.ingested_at > entity.ingested_at
+                        THEN EXCLUDED.ingested_at
+                        ELSE entity.source_updated_at
+                    END,
+                    ingested_at = COALESCE(entity.ingested_at, EXCLUDED.ingested_at)
+                WHERE entity.origin != 'manual'
+                """,
+                ids,
+                types,
+                ext_ids,
+                names,
+                descs,
+                urls,
+                publishers,
+                country_codes,
+                country_names,
+                regions,
+                cities,
+                latitudes,
+                longitudes,
+                place_kinds,
+                occurred,
+                ended,
+                published,
+                source_updated,
+                ingested,
+            )
 
-            # 2. Connections
-            for chunk in _iter_slices(connections_df, batch_size):
-                ids = [uuid.UUID(v) for v in chunk["id"].to_list()]
-                src_ids = [uuid.UUID(v) for v in chunk["source_id"].to_list()]
-                dst_ids = [uuid.UUID(v) for v in chunk["target_id"].to_list()]
-                labels = [str(v) for v in chunk["label"].to_list()]
-                descs = chunk["description"].to_list()
-                starts = [_to_naive_utc(v) for v in chunk["start_time"].to_list()]
-                ends = [_to_naive_utc(v) for v in chunk["end_time"].to_list()]
+        # 2. Connections — redirect endpoints through entity_alias when present
+        conn_sql = (
+            """
+            INSERT INTO connection (
+                id, source_id, target_id, label, description,
+                start_time, end_time, origin
+            )
+            SELECT
+                u.id,
+                COALESCE(ea_src.canonical_id, u.source_id) AS resolved_source_id,
+                COALESCE(ea_dst.canonical_id, u.target_id) AS resolved_target_id,
+                u.label, u.description,
+                u.start_time, u.end_time, 'ingested'
+            FROM unnest(
+                $1::uuid[], $2::uuid[], $3::uuid[], $4::text[],
+                $5::text[], $6::timestamp[], $7::timestamp[]
+            ) AS u(id, source_id, target_id, label, description, start_time, end_time)
+            LEFT JOIN entity_alias ea_src ON ea_src.alias_id = u.source_id
+            LEFT JOIN entity_alias ea_dst ON ea_dst.alias_id = u.target_id
+            WHERE COALESCE(ea_src.canonical_id, u.source_id)
+                  != COALESCE(ea_dst.canonical_id, u.target_id)
+              AND EXISTS (
+                  SELECT 1 FROM entity e
+                  WHERE e.id = COALESCE(ea_src.canonical_id, u.source_id)
+              )
+              AND EXISTS (
+                  SELECT 1 FROM entity e
+                  WHERE e.id = COALESCE(ea_dst.canonical_id, u.target_id)
+              )
+            ON CONFLICT (id) DO UPDATE SET
+                source_id = EXCLUDED.source_id,
+                target_id = EXCLUDED.target_id,
+                description = EXCLUDED.description,
+                start_time = EXCLUDED.start_time,
+                end_time = EXCLUDED.end_time
+            WHERE connection.origin != 'manual'
+            """
+            if alias_table_exists
+            else """
+            INSERT INTO connection (
+                id, source_id, target_id, label, description,
+                start_time, end_time, origin
+            )
+            SELECT
+                u.id, u.source_id, u.target_id, u.label, u.description,
+                u.start_time, u.end_time, 'ingested'
+            FROM unnest(
+                $1::uuid[], $2::uuid[], $3::uuid[], $4::text[],
+                $5::text[], $6::timestamp[], $7::timestamp[]
+            ) AS u(id, source_id, target_id, label, description, start_time, end_time)
+            WHERE EXISTS (SELECT 1 FROM entity e WHERE e.id = u.source_id)
+              AND EXISTS (SELECT 1 FROM entity e WHERE e.id = u.target_id)
+            ON CONFLICT (id) DO UPDATE SET
+                description = EXCLUDED.description,
+                start_time = EXCLUDED.start_time,
+                end_time = EXCLUDED.end_time
+            WHERE connection.origin != 'manual'
+            """
+        )
+        for chunk in _iter_slices(connections_df, batch_size):
+            ids = [uuid.UUID(v) for v in chunk["id"].to_list()]
+            src_ids = [uuid.UUID(v) for v in chunk["source_id"].to_list()]
+            dst_ids = [uuid.UUID(v) for v in chunk["target_id"].to_list()]
+            labels = [str(v) for v in chunk["label"].to_list()]
+            descs = chunk["description"].to_list()
+            starts = [_to_naive_utc(v) for v in chunk["start_time"].to_list()]
+            ends = [_to_naive_utc(v) for v in chunk["end_time"].to_list()]
 
-                await conn.execute(
-                    """
-                    INSERT INTO connection (
-                        id, source_id, target_id, label, description,
-                        start_time, end_time, origin
-                    )
-                    SELECT
-                        u.id, u.source_id, u.target_id, u.label, u.description,
-                        u.start_time, u.end_time, 'ingested'
-                    FROM unnest(
-                        $1::uuid[], $2::uuid[], $3::uuid[], $4::text[],
-                        $5::text[], $6::timestamp[], $7::timestamp[]
-                    ) AS u(id, source_id, target_id, label, description, start_time, end_time)
-                    WHERE EXISTS (SELECT 1 FROM entity e WHERE e.id = u.source_id)
-                      AND EXISTS (SELECT 1 FROM entity e WHERE e.id = u.target_id)
-                    ON CONFLICT (id) DO UPDATE SET
-                        description = EXCLUDED.description,
-                        start_time = EXCLUDED.start_time,
-                        end_time = EXCLUDED.end_time
-                    WHERE connection.origin != 'manual'
-                    """,
-                    ids,
-                    src_ids,
-                    dst_ids,
-                    labels,
-                    descs,
-                    starts,
-                    ends,
-                )
+            await _execute_with_retry(
+                conn,
+                conn_sql,
+                ids,
+                src_ids,
+                dst_ids,
+                labels,
+                descs,
+                starts,
+                ends,
+            )
 
-            # 3. Source references (provenance)
-            for chunk in _iter_slices(sources_df, batch_size):
-                ids = [uuid.UUID(v) for v in chunk["id"].to_list()]
-                target_types = [str(v) for v in chunk["target_type"].to_list()]
-                target_ids = [uuid.UUID(v) for v in chunk["target_id"].to_list()]
-                source_names = [str(v) for v in chunk["source_name"].to_list()]
-                ext_ids = chunk["external_id"].to_list()
-                urls = chunk["url"].to_list()
-                titles = chunk["title"].to_list()
-                revs = chunk["revision_id"].to_list()
-                published = (
-                    [_to_naive_utc(v) for v in chunk["published_at"].to_list()]
-                    if "published_at" in chunk.columns
-                    else [None] * chunk.height
-                )
-                source_updated = (
-                    [_to_naive_utc(v) for v in chunk["source_updated_at"].to_list()]
-                    if "source_updated_at" in chunk.columns
-                    else [None] * chunk.height
-                )
-                fetched = [_to_naive_utc(v) for v in chunk["fetched_at"].to_list()]
+        # 3. Source references (provenance) — redirect entity targets via entity_alias
+        src_sql = (
+            """
+            INSERT INTO source_reference (
+                id, target_type, target_id, source_name,
+                external_id, url, title, revision_id,
+                published_at, source_updated_at, fetched_at
+            )
+            SELECT
+                u.id,
+                u.target_type,
+                CASE
+                    WHEN u.target_type = 'connection' THEN u.target_id
+                    ELSE COALESCE(ea.canonical_id, u.target_id)
+                END,
+                u.source_name,
+                u.external_id, u.url, u.title, u.revision_id,
+                u.published_at, u.source_updated_at, u.fetched_at
+            FROM unnest(
+                $1::uuid[], $2::text[], $3::uuid[], $4::text[],
+                $5::text[], $6::text[], $7::text[], $8::text[],
+                $9::timestamp[], $10::timestamp[], $11::timestamp[]
+            ) AS u(
+                id, target_type, target_id, source_name, external_id,
+                url, title, revision_id, published_at, source_updated_at, fetched_at
+            )
+            LEFT JOIN entity_alias ea
+                ON u.target_type != 'connection' AND ea.alias_id = u.target_id
+            ON CONFLICT (id) DO UPDATE SET
+                target_id = EXCLUDED.target_id,
+                title = EXCLUDED.title,
+                revision_id = COALESCE(EXCLUDED.revision_id, source_reference.revision_id),
+                published_at = COALESCE(source_reference.published_at, EXCLUDED.published_at),
+                source_updated_at = CASE
+                    WHEN EXCLUDED.source_updated_at IS NOT NULL
+                        AND (
+                            source_reference.source_updated_at IS NULL
+                            OR EXCLUDED.source_updated_at > source_reference.source_updated_at
+                        )
+                    THEN EXCLUDED.source_updated_at
+                    WHEN EXCLUDED.fetched_at > source_reference.fetched_at
+                    THEN EXCLUDED.fetched_at
+                    ELSE source_reference.source_updated_at
+                END,
+                fetched_at = source_reference.fetched_at
+            """
+            if alias_table_exists
+            else """
+            INSERT INTO source_reference (
+                id, target_type, target_id, source_name,
+                external_id, url, title, revision_id,
+                published_at, source_updated_at, fetched_at
+            )
+            SELECT
+                u.id, u.target_type, u.target_id, u.source_name,
+                u.external_id, u.url, u.title, u.revision_id,
+                u.published_at, u.source_updated_at, u.fetched_at
+            FROM unnest(
+                $1::uuid[], $2::text[], $3::uuid[], $4::text[],
+                $5::text[], $6::text[], $7::text[], $8::text[],
+                $9::timestamp[], $10::timestamp[], $11::timestamp[]
+            ) AS u(
+                id, target_type, target_id, source_name, external_id,
+                url, title, revision_id, published_at, source_updated_at, fetched_at
+            )
+            ON CONFLICT (id) DO UPDATE SET
+                title = EXCLUDED.title,
+                revision_id = COALESCE(EXCLUDED.revision_id, source_reference.revision_id),
+                published_at = COALESCE(source_reference.published_at, EXCLUDED.published_at),
+                source_updated_at = CASE
+                    WHEN EXCLUDED.source_updated_at IS NOT NULL
+                        AND (
+                            source_reference.source_updated_at IS NULL
+                            OR EXCLUDED.source_updated_at > source_reference.source_updated_at
+                        )
+                    THEN EXCLUDED.source_updated_at
+                    WHEN EXCLUDED.fetched_at > source_reference.fetched_at
+                    THEN EXCLUDED.fetched_at
+                    ELSE source_reference.source_updated_at
+                END,
+                fetched_at = source_reference.fetched_at
+            """
+        )
+        for chunk in _iter_slices(sources_df, batch_size):
+            ids = [uuid.UUID(v) for v in chunk["id"].to_list()]
+            target_types = [str(v) for v in chunk["target_type"].to_list()]
+            target_ids = [uuid.UUID(v) for v in chunk["target_id"].to_list()]
+            source_names = [str(v) for v in chunk["source_name"].to_list()]
+            ext_ids = chunk["external_id"].to_list()
+            urls = chunk["url"].to_list()
+            titles = chunk["title"].to_list()
+            revs = chunk["revision_id"].to_list()
+            published = (
+                [_to_naive_utc(v) for v in chunk["published_at"].to_list()]
+                if "published_at" in chunk.columns
+                else [None] * chunk.height
+            )
+            source_updated = (
+                [_to_naive_utc(v) for v in chunk["source_updated_at"].to_list()]
+                if "source_updated_at" in chunk.columns
+                else [None] * chunk.height
+            )
+            fetched = [_to_naive_utc(v) for v in chunk["fetched_at"].to_list()]
 
-                await conn.execute(
-                    """
-                    INSERT INTO source_reference (
-                        id, target_type, target_id, source_name,
-                        external_id, url, title, revision_id,
-                        published_at, source_updated_at, fetched_at
-                    )
-                    SELECT
-                        u.id, u.target_type, u.target_id, u.source_name,
-                        u.external_id, u.url, u.title, u.revision_id,
-                        u.published_at, u.source_updated_at, u.fetched_at
-                    FROM unnest(
-                        $1::uuid[], $2::text[], $3::uuid[], $4::text[],
-                        $5::text[], $6::text[], $7::text[], $8::text[],
-                        $9::timestamp[], $10::timestamp[], $11::timestamp[]
-                    ) AS u(
-                        id, target_type, target_id, source_name, external_id,
-                        url, title, revision_id, published_at, source_updated_at, fetched_at
-                    )
-                    ON CONFLICT (id) DO UPDATE SET
-                        title = EXCLUDED.title,
-                        revision_id = COALESCE(EXCLUDED.revision_id, source_reference.revision_id),
-                        published_at = COALESCE(source_reference.published_at, EXCLUDED.published_at),
-                        source_updated_at = CASE
-                            WHEN EXCLUDED.source_updated_at IS NOT NULL
-                                AND (
-                                    source_reference.source_updated_at IS NULL
-                                    OR EXCLUDED.source_updated_at > source_reference.source_updated_at
-                                )
-                            THEN EXCLUDED.source_updated_at
-                            WHEN EXCLUDED.fetched_at > source_reference.fetched_at
-                            THEN EXCLUDED.fetched_at
-                            ELSE source_reference.source_updated_at
-                        END,
-                        fetched_at = source_reference.fetched_at
-                    """,
-                    ids,
-                    target_types,
-                    target_ids,
-                    source_names,
-                    ext_ids,
-                    urls,
-                    titles,
-                    revs,
-                    published,
-                    source_updated,
-                    fetched,
-                )
+            await _execute_with_retry(
+                conn,
+                src_sql,
+                ids,
+                target_types,
+                target_ids,
+                source_names,
+                ext_ids,
+                urls,
+                titles,
+                revs,
+                published,
+                source_updated,
+                fetched,
+            )
     finally:
         await conn.close()
 
@@ -335,32 +460,52 @@ def _load_sqlite(
             cur.execute("DELETE FROM source_reference")
             cur.execute("DELETE FROM connection")
             cur.execute("DELETE FROM entity")
+
+        alias_map: dict[str, str] = {}
+        has_alias_tbl = (
+            cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entity_alias'"
+            ).fetchone()
+            is not None
+        )
+        if has_alias_tbl:
+            for a_id, c_id in cur.execute(
+                "SELECT alias_id, canonical_id FROM entity_alias"
+            ).fetchall():
+                alias_map[uuid.UUID(str(a_id)).hex] = uuid.UUID(str(c_id)).hex
+
         for chunk in _iter_slices(entities_df, batch_size):
-            rows: list[tuple[Any, ...]] = [
-                (
-                    uuid.UUID(r["id"]).hex,
-                    str(r["entity_type"]),
-                    r["external_id"],
-                    r["name"],
-                    r["description"],
-                    r.get("url"),
-                    r.get("publisher"),
-                    r["country_code"],
-                    r["country_name"],
-                    r["region"],
-                    r["city"],
-                    r["latitude"],
-                    r["longitude"],
-                    r["place_kind"],
-                    _fmt_dt_sqlite(r["occurred_at"]),
-                    _fmt_dt_sqlite(r["ended_at"]),
-                    _fmt_dt_sqlite(r.get("published_at")),
-                    _fmt_dt_sqlite(r.get("source_updated_at")),
-                    _fmt_dt_sqlite(r["ingested_at"]),
-                    "ingested",
+            rows: list[tuple[Any, ...]] = []
+            for r in chunk.iter_rows(named=True):
+                eid_hex = uuid.UUID(r["id"]).hex
+                if eid_hex in alias_map:
+                    continue
+                rows.append(
+                    (
+                        eid_hex,
+                        str(r["entity_type"]),
+                        r["external_id"],
+                        r["name"],
+                        r["description"],
+                        r.get("url"),
+                        r.get("publisher"),
+                        r["country_code"],
+                        r["country_name"],
+                        r["region"],
+                        r["city"],
+                        r["latitude"],
+                        r["longitude"],
+                        r["place_kind"],
+                        _fmt_dt_sqlite(r["occurred_at"]),
+                        _fmt_dt_sqlite(r["ended_at"]),
+                        _fmt_dt_sqlite(r.get("published_at")),
+                        _fmt_dt_sqlite(r.get("source_updated_at")),
+                        _fmt_dt_sqlite(r["ingested_at"]),
+                        "ingested",
+                    )
                 )
-                for r in chunk.iter_rows(named=True)
-            ]
+            if not rows:
+                continue
             cur.executemany(
                 """
                 INSERT INTO entity (
@@ -406,19 +551,28 @@ def _load_sqlite(
             )
 
         for chunk in _iter_slices(connections_df, batch_size):
-            rows = [
-                (
-                    uuid.UUID(r["id"]).hex,
-                    uuid.UUID(r["source_id"]).hex,
-                    uuid.UUID(r["target_id"]).hex,
-                    str(r["label"]),
-                    r["description"],
-                    _fmt_dt_sqlite(r["start_time"]),
-                    _fmt_dt_sqlite(r["end_time"]),
-                    "ingested",
+            rows = []
+            for r in chunk.iter_rows(named=True):
+                src_hex = uuid.UUID(r["source_id"]).hex
+                dst_hex = uuid.UUID(r["target_id"]).hex
+                src_hex = alias_map.get(src_hex, src_hex)
+                dst_hex = alias_map.get(dst_hex, dst_hex)
+                if src_hex == dst_hex:
+                    continue
+                rows.append(
+                    (
+                        uuid.UUID(r["id"]).hex,
+                        src_hex,
+                        dst_hex,
+                        str(r["label"]),
+                        r["description"],
+                        _fmt_dt_sqlite(r["start_time"]),
+                        _fmt_dt_sqlite(r["end_time"]),
+                        "ingested",
+                    )
                 )
-                for r in chunk.iter_rows(named=True)
-            ]
+            if not rows:
+                continue
             cur.executemany(
                 """
                 INSERT INTO connection (
@@ -426,6 +580,8 @@ def _load_sqlite(
                     start_time, end_time, origin
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
+                    source_id = excluded.source_id,
+                    target_id = excluded.target_id,
                     description = excluded.description,
                     start_time = excluded.start_time,
                     end_time = excluded.end_time
@@ -435,22 +591,27 @@ def _load_sqlite(
             )
 
         for chunk in _iter_slices(sources_df, batch_size):
-            rows = [
-                (
-                    uuid.UUID(r["id"]).hex,
-                    str(r["target_type"]),
-                    uuid.UUID(r["target_id"]).hex,
-                    str(r["source_name"]),
-                    r["external_id"],
-                    r["url"],
-                    r["title"],
-                    r["revision_id"],
-                    _fmt_dt_sqlite(r.get("published_at")),
-                    _fmt_dt_sqlite(r.get("source_updated_at")),
-                    _fmt_dt_sqlite(r["fetched_at"]),
+            rows = []
+            for r in chunk.iter_rows(named=True):
+                t_type = str(r["target_type"])
+                t_hex = uuid.UUID(r["target_id"]).hex
+                if t_type != "connection":
+                    t_hex = alias_map.get(t_hex, t_hex)
+                rows.append(
+                    (
+                        uuid.UUID(r["id"]).hex,
+                        t_type,
+                        t_hex,
+                        str(r["source_name"]),
+                        r["external_id"],
+                        r["url"],
+                        r["title"],
+                        r["revision_id"],
+                        _fmt_dt_sqlite(r.get("published_at")),
+                        _fmt_dt_sqlite(r.get("source_updated_at")),
+                        _fmt_dt_sqlite(r["fetched_at"]),
+                    )
                 )
-                for r in chunk.iter_rows(named=True)
-            ]
             cur.executemany(
                 """
                 INSERT INTO source_reference (
@@ -459,6 +620,7 @@ def _load_sqlite(
                     published_at, source_updated_at, fetched_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
+                    target_id = excluded.target_id,
                     title = excluded.title,
                     revision_id = COALESCE(excluded.revision_id, source_reference.revision_id),
                     published_at = COALESCE(source_reference.published_at, excluded.published_at),

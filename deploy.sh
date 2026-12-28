@@ -155,8 +155,8 @@ if [ "$ENV" = "dev" ] && [ -z "$CI" ]; then
     (cd ingestion && poetry run caatch-ingest load --database-url "cockroachdb+asyncpg://root@localhost:26257/caatch" $LOAD_FLAGS)
     kill "$CRDB_PF_PID" 2>/dev/null || true
 
-    echo "Running link weight calculation pipeline..."
-    curl -sf -X POST http://localhost:8000/api/system/refresh-weights >/dev/null || true
+    echo "Launching incremental link weight calculation job..."
+    curl -sf -X POST "http://localhost:8000/api/system/jobs/refresh_weights?stale_after_hours=6" >/dev/null || true
   fi
 
   if kubectl get svc caatch-kibana >/dev/null 2>&1; then

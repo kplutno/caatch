@@ -116,6 +116,21 @@ publications:
     - https://feeds.bbci.co.uk/news/world/us_and_canada/rss.xml
     - https://www.euronews.com/rss?level=theme&name=news
 
+# Exchangeable 3-tier article link extraction (change `llm.provider` to swap models anytime:
+# none | gemini | openai | anthropic | ollama)
+extraction:
+  enabled: false
+  max_lead_paragraphs: 4
+  max_lead_chars: 2200
+  simhash_max_hamming: 8
+  tier1_min_confidence_to_skip_llm: 0.80
+  require_grounded_evidence: true
+  llm:
+    provider: none
+    model: gemini-2.5-flash-lite
+    temperature: 0.0
+    max_output_tokens: 600
+
 fetch:
   max_neighbor_entities: 8000
   hydrate_person_memberships: true

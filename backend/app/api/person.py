@@ -47,9 +47,21 @@ async def read_persons(
     include_sources: Annotated[
         bool, Query(description="Include clickable provenance source links")
     ] = False,
+    source_name: Annotated[
+        str | None,
+        Query(
+            description="Optional filter for inline sources (e.g. 'wikipedia' for fast feed loads)"
+        ),
+    ] = None,
     include_connections: Annotated[
         bool, Query(description="Include freshness-weighted attached connections")
     ] = False,
+    include_breakdown: Annotated[
+        bool,
+        Query(
+            description="Include per-entity-type connection breakdown counts (set false on simplified feeds for max speed)"
+        ),
+    ] = True,
     connection_entity_type: Annotated[
         EntityType | None,
         Query(description="Optional filter for preview connections (e.g. 'event')"),
@@ -78,7 +90,9 @@ async def read_persons(
         occurred_to=occurred_to,
         sort=sort,
         include_sources=include_sources,
+        source_name=source_name,
         include_connections=include_connections,
+        include_breakdown=include_breakdown,
         connection_entity_type=connection_entity_type,
         dynamic_connections=dynamic_connections,
         max_connections_per_entity=max_connections_per_entity,

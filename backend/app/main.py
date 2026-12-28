@@ -2,8 +2,10 @@ import os
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 
 from app.api import (
+    admin,
     connection,
     event,
     graph,
@@ -27,6 +29,8 @@ app = FastAPI(
 
 # --- Structured Observability & Request Tracing ---
 app.add_middleware(ObservabilityMiddleware)
+# --- HTTP GZip Compression for large JSON payloads (>1KB) ---
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 # --- CORS ---
 origins = os.getenv("ALLOWED_ORIGINS", "*").split(",")
@@ -40,6 +44,7 @@ app.add_middleware(
 )
 
 # --- Routers ---
+app.include_router(admin.router)
 app.include_router(system.router)
 app.include_router(user.router)
 app.include_router(connection.router)

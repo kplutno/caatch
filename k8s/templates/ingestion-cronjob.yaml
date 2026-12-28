@@ -2,9 +2,11 @@
 {{- $fullName := include "caatch.fullname" . -}}
 {{- $dbUrl := printf "cockroachdb+asyncpg://%s%s@%s:%v/%s" .Values.cockroach.user (ternary (printf ":%s" .Values.cockroach.password) "" (ne .Values.cockroach.password "")) (default (printf "%s-cockroach" $fullName) .Values.cockroach.host) .Values.cockroach.port .Values.cockroach.database -}}
 {{- $recomputeUrl := printf "http://%s-backend:%v/api/system/refresh-weights" $fullName .Values.backend.service.port -}}
+{{- $streamRecomputeUrl := printf "http://%s-backend:%v/api/system/jobs/refresh_weights?stale_after_hours=6" $fullName .Values.backend.service.port -}}
 {{- $dedupUrl := printf "http://%s-backend:%v/api/system/deduplicate" $fullName .Values.backend.service.port -}}
 {{- $similarityUrl := printf "http://%s-backend:%v/api/system/compute-similarities" $fullName .Values.backend.service.port -}}
 {{- $enrichUrl := printf "http://%s-backend:%v/api/system/enrich-descriptions" $fullName .Values.backend.service.port -}}
+{{- $qualityUrl := printf "http://%s-backend:%v/api/system/quality-check" $fullName .Values.backend.service.port -}}
 
 {{- if eq .Values.ingestion.mode "cronjob" }}
 # 1. Frequent low-memory streaming CronJob (live delta + automatic failed-window backfill)
@@ -62,7 +64,7 @@ spec:
                 value: {{ $dbUrl | quote }}
               {{- if .Values.ingestion.autoLoad }}
               - name: RECOMPUTE_SCORES_URL
-                value: {{ $recomputeUrl | quote }}
+                value: {{ $streamRecomputeUrl | quote }}
               {{- end }}
               - name: POLARS_MAX_THREADS
                 value: {{ .Values.ingestion.polarsMaxThreads | quote }}
@@ -429,6 +431,63 @@ spec:
               allowPrivilegeEscalation: false
               capabilities:
                 drop: ["ALL"]
+---
+# 8. Nightly Automated Data Quality & Golden-Link Verification CronJob
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullName }}-quality-check
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: ingestion
+    job: quality-check
+spec:
+  schedule: {{ .Values.ingestion.schedules.quality | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 5
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 600
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            {{- include "caatch.selectorLabels" . | nindent 12 }}
+            app: ingestion
+            job: quality-check
+        spec:
+          restartPolicy: OnFailure
+          containers:
+          - name: quality-check
+            image: "{{ .Values.ingestion.image.repository }}:{{ .Values.ingestion.image.tag }}"
+            imagePullPolicy: {{ .Values.ingestion.image.pullPolicy }}
+            args:
+              - quality-check
+              - --url
+              - {{ $qualityUrl | quote }}
+              - --min-score
+              - {{ .Values.ingestion.qualityMinScore | quote }}
+              - --fail-on-error
+              - --max-retries
+              - {{ .Values.ingestion.retry.maxAttempts | quote }}
+              - --backoff-base
+              - {{ .Values.ingestion.retry.baseDelaySeconds | quote }}
+              - --backoff-max
+              - {{ .Values.ingestion.retry.maxDelaySeconds | quote }}
+            resources:
+              requests:
+                cpu: 25m
+                memory: 64Mi
+              limits:
+                cpu: 250m
+                memory: 256Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
 {{- else if eq .Values.ingestion.mode "watch" }}
 # Alternative single-pod continuous streaming watch daemon
 apiVersion: apps/v1
@@ -485,7 +544,7 @@ spec:
             value: {{ $dbUrl | quote }}
           {{- if .Values.ingestion.autoLoad }}
           - name: RECOMPUTE_SCORES_URL
-            value: {{ $recomputeUrl | quote }}
+            value: {{ $streamRecomputeUrl | quote }}
           {{- end }}
           - name: POLARS_MAX_THREADS
             value: {{ .Values.ingestion.polarsMaxThreads | quote }}

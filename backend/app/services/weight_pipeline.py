@@ -23,8 +23,14 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.models.connection import Connection, ConnectionLabel
 from app.models.entity import Entity
+from app.models.media import MediaOutlet
 from app.models.source import SourceReference
 from app.services.freshness import evaluate_connection_freshness
+from app.services.media_registry import (
+    build_outlet_lookup,
+    resolve_outlet,
+    spectrum_bucket,
+)
 
 
 @dataclass(frozen=True)
@@ -87,6 +93,7 @@ async def _aggregate_entity_scores_from_links(
     entity_ids: Sequence[uuid.UUID] | None = None,
     *,
     batch_size: int = 5000,
+    commit_per_chunk: bool = False,
 ) -> int:
     """Recompute entity `connection_count` and `relevance_score` from persisted link weights."""
     out_edges: Any = select(
@@ -149,6 +156,8 @@ async def _aggregate_entity_scores_from_links(
                     "scores": scores,
                 },
             )
+            if commit_per_chunk:
+                await session.commit()
     else:
         for offset in range(0, len(target_ids), batch_size):
             chunk_ids = target_ids[offset : offset + batch_size]
@@ -202,6 +211,10 @@ async def run_link_weight_pipeline(
     batches = 0
     touched_entities: set[uuid.UUID] = set(entity_ids or ())
 
+    # Load media outlet ratings once in memory (O(100) rows) for reliability + cross-spectrum scoring
+    media_outlets = list((await session.exec(select(MediaOutlet))).all())
+    outlets_by_domain, outlets_by_alias = build_outlet_lookup(media_outlets)
+
     while True:
         stmt = select(Connection)
         if last_id is not None:
@@ -242,22 +255,47 @@ async def run_link_weight_pipeline(
         ).all()
         entity_map = {e.id: e for e in ents}
 
-        # Hydrate connection provenance source counts in one grouped SQL query
+        # Hydrate connection provenance sources (counts + media reliability + spectrum buckets)
         chunk_conn_ids = [c.id for c in chunk]
-        src_count_rows = (
+        src_rows = (
             await session.exec(
                 select(
                     col(SourceReference.target_id),
-                    func.count().label("cnt"),
-                )
-                .where(
+                    col(SourceReference.url),
+                    col(SourceReference.source_name),
+                ).where(
                     (col(SourceReference.target_type) == "connection")
                     & (col(SourceReference.target_id).in_(chunk_conn_ids))
                 )
-                .group_by(col(SourceReference.target_id))
             )
         ).all()
-        src_counts: dict[uuid.UUID, int] = {r[0]: int(r[1]) for r in src_count_rows}
+        src_counts: dict[uuid.UUID, int] = {}
+        src_rel_sums: dict[uuid.UUID, list[float]] = {}
+        src_buckets: dict[uuid.UUID, set[str]] = {}
+        for tid, url, sname in src_rows:
+            src_counts[tid] = src_counts.get(tid, 0) + 1
+            if outlets_by_domain:
+                outlet = resolve_outlet(
+                    str(url) if url else None,
+                    str(sname) if sname else None,
+                    outlets_by_domain,
+                    outlets_by_alias,
+                )
+                if outlet is not None:
+                    src_rel_sums.setdefault(tid, []).append(
+                        float(outlet.reliability_score)
+                    )
+                    bkt = spectrum_bucket(
+                        str(
+                            getattr(
+                                outlet.political_leaning,
+                                "value",
+                                outlet.political_leaning,
+                            )
+                        )
+                    )
+                    if bkt:
+                        src_buckets.setdefault(tid, set()).add(bkt)
 
         updates: list[tuple[uuid.UUID, float, float, datetime]] = []
         conns_by_id: dict[uuid.UUID, Connection] = {}
@@ -266,12 +304,16 @@ async def run_link_weight_pipeline(
             dst_ent = entity_map.get(conn.target_id)
             if src_ent is None or dst_ent is None:
                 continue
+            rels = src_rel_sums.get(conn.id)
+            avg_rel = (sum(rels) / len(rels)) if rels else None
             score = evaluate_connection_freshness(
                 src_ent,
                 conn,
                 dst_ent,
                 now=ref_now,
                 source_count=src_counts.get(conn.id, 0),
+                avg_reliability=avg_rel,
+                spectrum_buckets=len(src_buckets.get(conn.id, ())),
             )
             updates.append((conn.id, score.freshness, score.weight, ref_now))
             conns_by_id[conn.id] = conn
@@ -281,17 +323,24 @@ async def run_link_weight_pipeline(
         await _flush_connection_weights(session, updates, conns_by_id)
         links_updated += len(updates)
 
+        # Commit every 2 batches on CockroachDB/PostgreSQL to avoid mega write-intent txns
+        if commit and batches % 2 == 0:
+            await session.commit()
+
         if len(chunk) < batch_size:
             break
 
     # Roll up entity connection_count & relevance_score from persisted link weights
     if mode == "full" and label is None:
         entities_updated = await _aggregate_entity_scores_from_links(
-            session, None, batch_size=batch_size
+            session, None, batch_size=batch_size, commit_per_chunk=commit
         )
     elif touched_entities:
         entities_updated = await _aggregate_entity_scores_from_links(
-            session, list(touched_entities), batch_size=batch_size
+            session,
+            list(touched_entities),
+            batch_size=batch_size,
+            commit_per_chunk=commit,
         )
     else:
         entities_updated = 0

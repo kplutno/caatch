@@ -1,6 +1,8 @@
 # Import all database models to ensure they are registered with SQLModel metadata
 from app.models.connection import Connection
 from app.models.entity import Entity
+from app.models.media import MediaOutlet, PoliticalLeaning, ReliabilityTier
+from app.models.resilience import EntityAlias, PipelineRun
 from app.models.similarity import EntitySimilarity, EntityVector
 from app.models.source import SourceReference
 from app.models.user import User
@@ -8,8 +10,13 @@ from app.models.user import User
 __all__ = [
     "Connection",
     "Entity",
+    "EntityAlias",
     "EntitySimilarity",
     "EntityVector",
+    "MediaOutlet",
+    "PipelineRun",
+    "PoliticalLeaning",
+    "ReliabilityTier",
     "SourceReference",
     "User",
 ]
