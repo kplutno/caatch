@@ -1,14 +1,20 @@
-import math
 import uuid
+from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlmodel import col, select
+from fastapi import APIRouter, Depends, Query
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.api._entity_crud import (
+    create_typed_entity,
+    delete_typed_entity,
+    get_typed_entity,
+    list_typed_entities,
+    update_typed_entity,
+)
 from app.database import get_session
-from app.models.connection import Connection
-from app.models.organization import Organization, OrganizationCreate, OrganizationRead
+from app.models.entity import EntityType
+from app.models.organization import OrganizationCreate, OrganizationRead
 from app.models.pagination import PaginatedResponse
 
 router = APIRouter(prefix="/api/organizations", tags=["organizations"])
@@ -19,46 +25,29 @@ async def create_organization(
     organization: OrganizationCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
 ):
-    db_obj = Organization(name=organization.name, description=organization.description)
-    session.add(db_obj)
-    await session.commit()
-    await session.refresh(db_obj)
-    return db_obj
+    return await create_typed_entity(session, EntityType.organization, organization)
 
 
 @router.get("", response_model=PaginatedResponse[OrganizationRead])
 async def read_organizations(
     session: Annotated[AsyncSession, Depends(get_session)],
     search: str | None = None,
+    occurred_from: datetime | None = None,
+    occurred_to: datetime | None = None,
+    cursor: str | None = None,
     page: int = Query(default=1, ge=1, description="1-based page number"),
     page_size: int = Query(default=20, ge=1, le=200, description="Items per page"),
 ):
-    stmt = select(Organization)
-    if search:
-        stmt = stmt.where(col(Organization.name).ilike(f"%{search}%"))
-
-    # Count total
-    count_res = await session.exec(stmt)
-    all_items = list(count_res.all())
-    all_items.sort(key=lambda x: x.name)
-    total = len(all_items)
-    total_pages = max(1, math.ceil(total / page_size))
-
-    start_idx = (page - 1) * page_size
-    end_idx = page * page_size
-    sliced_items = all_items[start_idx:end_idx]
-
-    items_read = [
-        OrganizationRead(id=x.id, name=x.name, description=x.description)
-        for x in sliced_items
-    ]
-
-    return PaginatedResponse(
-        items=items_read,
-        total=total,
+    return await list_typed_entities(
+        session,
+        EntityType.organization,
+        OrganizationRead,
+        search=search,
+        occurred_from=occurred_from,
+        occurred_to=occurred_to,
         page=page,
         page_size=page_size,
-        total_pages=total_pages,
+        cursor=cursor,
     )
 
 
@@ -66,10 +55,9 @@ async def read_organizations(
 async def read_organization(
     organization_id: uuid.UUID, session: Annotated[AsyncSession, Depends(get_session)]
 ):
-    db_obj = await session.get(Organization, organization_id)
-    if not db_obj:
-        raise HTTPException(status_code=404, detail="Organization not found")
-    return db_obj
+    return await get_typed_entity(
+        session, EntityType.organization, organization_id, "Organization"
+    )
 
 
 @router.put("/{organization_id}", response_model=OrganizationRead)
@@ -78,36 +66,19 @@ async def update_organization(
     organization_data: OrganizationCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
 ):
-    db_obj = await session.get(Organization, organization_id)
-    if not db_obj:
-        raise HTTPException(status_code=404, detail="Organization not found")
-
-    db_obj.name = organization_data.name
-    db_obj.description = organization_data.description
-
-    session.add(db_obj)
-    await session.commit()
-    await session.refresh(db_obj)
-    return db_obj
+    return await update_typed_entity(
+        session,
+        EntityType.organization,
+        organization_id,
+        organization_data,
+        "Organization",
+    )
 
 
 @router.delete("/{organization_id}")
 async def delete_organization(
     organization_id: uuid.UUID, session: Annotated[AsyncSession, Depends(get_session)]
 ):
-    db_obj = await session.get(Organization, organization_id)
-    if not db_obj:
-        raise HTTPException(status_code=404, detail="Organization not found")
-
-    # Cascade delete connections
-    conns_statement = select(Connection).where(
-        (Connection.source_id == organization_id)
-        | (Connection.target_id == organization_id)
+    return await delete_typed_entity(
+        session, EntityType.organization, organization_id, "Organization"
     )
-    conns_result = await session.exec(conns_statement)
-    for conn in conns_result.all():
-        await session.delete(conn)
-
-    await session.delete(db_obj)
-    await session.commit()
-    return {"message": "Organization and associated connections deleted successfully"}

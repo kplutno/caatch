@@ -1,0 +1,110 @@
+"""Tests for the Parquet -> Database bulk loader and manual-edit preservation."""
+
+import sqlite3
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from caatch_ingestion.ids import entity_uuid
+from caatch_ingestion.loader import load_parquet_to_database
+from caatch_ingestion.storage import ParquetStore
+from caatch_ingestion.transform import transform_wikidata_snapshot
+from tests.test_transform import _sample_raw_entities
+
+
+def _init_sqlite_schema(db_path: Path) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE entity (
+                id TEXT PRIMARY KEY,
+                type TEXT NOT NULL,
+                external_id TEXT,
+                name TEXT NOT NULL,
+                description TEXT,
+                occurred_at TEXT,
+                ingested_at TEXT,
+                origin TEXT NOT NULL DEFAULT 'manual'
+            );
+            CREATE TABLE connection (
+                id TEXT PRIMARY KEY,
+                source_id TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                description TEXT,
+                start_time TEXT,
+                end_time TEXT,
+                origin TEXT NOT NULL DEFAULT 'manual'
+            );
+            CREATE TABLE source_reference (
+                id TEXT PRIMARY KEY,
+                target_type TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                source_name TEXT NOT NULL,
+                external_id TEXT NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT,
+                revision_id TEXT,
+                fetched_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_bulk_load_to_sqlite_and_preserve_manual_edits(tmp_path: Path) -> None:
+    store = ParquetStore(tmp_path / "data")
+    db_path = tmp_path / "caatch.sqlite"
+    _init_sqlite_schema(db_path)
+    db_url = f"sqlite:///{db_path}"
+
+    raw = _sample_raw_entities()
+    t1 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    ds1 = transform_wikidata_snapshot(raw, fetched_at=t1)
+    store.append_batch(ds1, run_id="load-1")
+
+    stats = await load_parquet_to_database(store, db_url, batch_size=2)
+    assert stats.entities_loaded == 5
+    assert stats.connections_loaded == 5
+    assert stats.sources_loaded == ds1.sources.height
+
+    # Simulate a user manually editing Yalta Conference in the Caatch UI
+    yalta_hex = uuid.UUID(entity_uuid("wikidata", "Q161227")).hex
+    churchill_hex = uuid.UUID(entity_uuid("wikidata", "Q8016")).hex
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "UPDATE entity SET description = 'User custom note', origin = 'manual' WHERE id = ?",
+        (yalta_hex,),
+    )
+    conn.commit()
+    conn.close()
+
+    # Ingest updated upstream descriptions for both Yalta and Churchill
+    raw["Q161227"]["descriptions"]["en"]["value"] = "Upstream Yalta overwrite attempt"
+    raw["Q8016"]["descriptions"]["en"]["value"] = "Updated upstream Churchill bio"
+    t2 = datetime(2026, 6, 1, 13, 0, tzinfo=UTC)
+    ds2 = transform_wikidata_snapshot(raw, fetched_at=t2)
+    store.append_batch(ds2, run_id="load-2")
+
+    await load_parquet_to_database(store, db_url, batch_size=2)
+
+    conn = sqlite3.connect(db_path)
+    yalta_desc, yalta_origin = conn.execute(
+        "SELECT description, origin FROM entity WHERE id = ?", (yalta_hex,)
+    ).fetchone()
+    churchill_desc, churchill_origin = conn.execute(
+        "SELECT description, origin FROM entity WHERE id = ?", (churchill_hex,)
+    ).fetchone()
+    conn.close()
+
+    # Manual edit on Yalta must be preserved; ingested Churchill must be updated
+    assert yalta_desc == "User custom note"
+    assert yalta_origin == "manual"
+    assert churchill_desc == "Updated upstream Churchill bio"
+    assert churchill_origin == "ingested"

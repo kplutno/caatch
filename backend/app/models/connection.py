@@ -1,30 +1,12 @@
 import uuid
 from enum import Enum
-from typing import Any
 
 from pydantic import NaiveDatetime
-from sqlalchemy import UUID
+from sqlalchemy import UUID, ForeignKey, Index
 from sqlmodel import AutoString, Column, Field, SQLModel, col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.models.event import Event
-from app.models.organization import Organization
-from app.models.person import Person
-from app.models.place import Place
-
-
-class EntityType(str, Enum):
-    person = "person"
-    event = "event"
-    place = "place"
-    organization = "organization"
-
-
-class EntityRead(SQLModel):
-    id: uuid.UUID
-    name: str
-    type: EntityType
-    description: str | None = None
+from app.models.entity import Entity, EntityRead, EntityType
 
 
 class ConnectionLabel(str, Enum):
@@ -54,8 +36,8 @@ ALLOWED_CONNECTIONS = {
 class ConnectionBase(SQLModel):
     model_config = {"use_enum_values": True}
 
-    source_id: uuid.UUID = Field(index=True)
-    target_id: uuid.UUID = Field(index=True)
+    source_id: uuid.UUID
+    target_id: uuid.UUID
     label: ConnectionLabel = Field(sa_type=AutoString, index=True)
     description: str | None = None
     start_time: NaiveDatetime | None = Field(default=None, nullable=True)
@@ -63,10 +45,33 @@ class ConnectionBase(SQLModel):
 
 
 class Connection(ConnectionBase, table=True):
+    __tablename__ = "connection"
+    __table_args__ = (
+        Index("ix_connection_source_target_label", "source_id", "target_id", "label"),
+        Index("ix_connection_target_source_label", "target_id", "source_id", "label"),
+    )
+
     id: uuid.UUID = Field(
         default_factory=uuid.uuid4,
         sa_column=Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4),
     )
+    source_id: uuid.UUID = Field(
+        sa_column=Column(
+            UUID(as_uuid=True),
+            ForeignKey("entity.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        )
+    )
+    target_id: uuid.UUID = Field(
+        sa_column=Column(
+            UUID(as_uuid=True),
+            ForeignKey("entity.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        )
+    )
+    origin: str = Field(default="manual", sa_type=AutoString)
 
 
 class ConnectionCreate(ConnectionBase):
@@ -75,23 +80,16 @@ class ConnectionCreate(ConnectionBase):
 
 class ConnectionRead(ConnectionBase):
     id: uuid.UUID
+    origin: str = "manual"
 
 
 async def get_entity_by_id(
     session: AsyncSession, entity_id: uuid.UUID
 ) -> EntityRead | None:
-    for model, et in [
-        (Person, EntityType.person),
-        (Event, EntityType.event),
-        (Place, EntityType.place),
-        (Organization, EntityType.organization),
-    ]:
-        db_obj: Any = await session.get(model, entity_id)
-        if db_obj:
-            return EntityRead(
-                id=db_obj.id, name=db_obj.name, type=et, description=db_obj.description
-            )
-    return None
+    db_obj = await session.get(Entity, entity_id)
+    if not db_obj:
+        return None
+    return EntityRead.model_validate(db_obj)
 
 
 async def get_entities_by_ids(
@@ -99,23 +97,6 @@ async def get_entities_by_ids(
 ) -> list[EntityRead]:
     if not entity_ids:
         return []
-    results = []
-    for model, et in [
-        (Person, EntityType.person),
-        (Event, EntityType.event),
-        (Place, EntityType.place),
-        (Organization, EntityType.organization),
-    ]:
-        stmt = select(model).where(col(model.id).in_(entity_ids))  # type: ignore
-        res = await session.exec(stmt)
-        for db_obj in res.all():
-            db_obj_any: Any = db_obj
-            results.append(
-                EntityRead(
-                    id=db_obj_any.id,
-                    name=db_obj_any.name,
-                    type=et,
-                    description=db_obj_any.description,
-                )
-            )
-    return results
+    stmt = select(Entity).where(col(Entity.id).in_(entity_ids))
+    res = await session.exec(stmt)
+    return [EntityRead.model_validate(db_obj) for db_obj in res.all()]

@@ -1,0 +1,56 @@
+# Default seed configuration for Caatch historical political data ingestion.
+# Uses verified 20th-century political summits, treaties, and diplomatic conferences
+# plus optional bounded SPARQL discovery to populate Persons, Events, Places,
+# Organizations, validated Connections, and multi-source provenance records.
+
+name: historical-politics-20c
+description: >
+  Curated 20th-century political summits, treaties, international conferences,
+  and their participating leaders, organizations, and locations from Wikidata
+  and Wikipedia.
+
+# Verified seed Event QIDs (guarantees rich, clean historical political networks)
+seed_events:
+  - Q8736      # Treaty of Versailles (1919)
+  - Q199820    # Paris Peace Conference (1919–1920)
+  - Q154255    # Munich Agreement (1938)
+  - Q150974    # Tehran Conference (1943)
+  - Q1194052   # Bretton Woods Conference (1944)
+  - Q161227    # Yalta Conference (1945)
+  - Q151187    # Potsdam Conference (1945)
+  - Q1504861   # United Nations Conference on International Organization (1945)
+  - Q318161    # Helsinki Accords (1975)
+  - Q309204    # Camp David Accords (1978)
+  - Q5533037   # Geneva Summit (1985)
+  - Q11146     # Maastricht Treaty (1992)
+
+# Optional extra seed Person / Organization QIDs to guarantee coverage
+seed_persons: []
+seed_organizations:
+  - Q1065      # United Nations
+  - Q7184      # NATO
+  - Q458       # European Union
+
+# Optional bounded SPARQL discovery queries that return ?event QIDs.
+# Set `enabled: true` to expand beyond the curated seed list.
+sparql_discovery:
+  enabled: false
+  start_year: 1900
+  end_year: 2000
+  limit: 25
+  # Wikidata classes: Q131569 (treaty), Q1072326 (summit), Q2020153 (diplomatic conference)
+  event_classes:
+    - Q131569
+    - Q1072326
+    - Q2020153
+
+# Hydration and enrichment settings
+fetch:
+  max_neighbor_entities: 250
+  hydrate_person_memberships: true
+  enrich_wikipedia: true
+  language: en
+  wikidata_batch_size: 50
+  request_delay_seconds: 0.25
+  timeout_seconds: 30.0
+  user_agent: "CaatchIngestionBot/0.1 (https://github.com/caatch; contact@caatch.local)"

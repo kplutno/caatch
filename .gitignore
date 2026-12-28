@@ -40,3 +40,6 @@ env/
 
 # Helm
 *.tgz
+
+# Local ingestion data storage
+data/

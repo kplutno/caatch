@@ -3,7 +3,8 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlmodel import func, select
+from sqlalchemy import delete
+from sqlmodel import col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.database import get_session
@@ -16,6 +17,7 @@ from app.models.connection import (
     get_entity_by_id,
 )
 from app.models.pagination import PaginatedResponse
+from app.models.source import SourceReference
 
 router = APIRouter(prefix="/api/connections")
 
@@ -89,7 +91,12 @@ async def read_connections(
     total = (await session.exec(select(func.count()).select_from(Connection))).one()
     total_pages = max(1, math.ceil(total / page_size))
 
-    statement = select(Connection).offset((page - 1) * page_size).limit(page_size)
+    statement = (
+        select(Connection)
+        .order_by(col(Connection.id))
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
     result = await session.exec(statement)
 
     return PaginatedResponse(
@@ -109,6 +116,9 @@ async def delete_connection(
     db_connection = await session.get(Connection, connection_id)
     if not db_connection:
         raise HTTPException(status_code=404, detail="Connection not found")
+    await session.exec(
+        delete(SourceReference).where(col(SourceReference.target_id) == connection_id)
+    )
     await session.delete(db_connection)
     await session.commit()
     return {"message": "Connection deleted successfully"}

@@ -10,6 +10,7 @@ from app.api import (
     organization,
     person,
     place,
+    source,
     system,
     user,
 )
@@ -40,3 +41,4 @@ app.include_router(person.router)
 app.include_router(event.router)
 app.include_router(place.router)
 app.include_router(organization.router)
+app.include_router(source.router)

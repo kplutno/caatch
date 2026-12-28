@@ -1,25 +1,13 @@
 import uuid
 
-from sqlalchemy import UUID
-from sqlmodel import Column, Field, SQLModel
+from app.models.entity import EntityBase, EntityType
 
 
-class PlaceBase(SQLModel):
-    name: str = Field(index=True)
-    description: str | None = None
-
-
-class PlaceCreate(PlaceBase):
+class PlaceCreate(EntityBase):
     pass
 
 
-class PlaceRead(PlaceBase):
+class PlaceRead(EntityBase):
     id: uuid.UUID
-    type: str = "place"
-
-
-class Place(PlaceBase, table=True):
-    id: uuid.UUID = Field(
-        default_factory=uuid.uuid4,
-        sa_column=Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4),
-    )
+    type: EntityType = EntityType.place
+    origin: str = "manual"

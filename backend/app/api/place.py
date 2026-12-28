@@ -1,15 +1,21 @@
-import math
 import uuid
+from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlmodel import col, select
+from fastapi import APIRouter, Depends, Query
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.api._entity_crud import (
+    create_typed_entity,
+    delete_typed_entity,
+    get_typed_entity,
+    list_typed_entities,
+    update_typed_entity,
+)
 from app.database import get_session
-from app.models.connection import Connection
+from app.models.entity import EntityType
 from app.models.pagination import PaginatedResponse
-from app.models.place import Place, PlaceCreate, PlaceRead
+from app.models.place import PlaceCreate, PlaceRead
 
 router = APIRouter(prefix="/api/places", tags=["places"])
 
@@ -18,45 +24,29 @@ router = APIRouter(prefix="/api/places", tags=["places"])
 async def create_place(
     place: PlaceCreate, session: Annotated[AsyncSession, Depends(get_session)]
 ):
-    db_obj = Place(name=place.name, description=place.description)
-    session.add(db_obj)
-    await session.commit()
-    await session.refresh(db_obj)
-    return db_obj
+    return await create_typed_entity(session, EntityType.place, place)
 
 
 @router.get("", response_model=PaginatedResponse[PlaceRead])
 async def read_places(
     session: Annotated[AsyncSession, Depends(get_session)],
     search: str | None = None,
+    occurred_from: datetime | None = None,
+    occurred_to: datetime | None = None,
+    cursor: str | None = None,
     page: int = Query(default=1, ge=1, description="1-based page number"),
     page_size: int = Query(default=20, ge=1, le=200, description="Items per page"),
 ):
-    stmt = select(Place)
-    if search:
-        stmt = stmt.where(col(Place.name).ilike(f"%{search}%"))
-
-    # Count total
-    count_res = await session.exec(stmt)
-    all_items = list(count_res.all())
-    all_items.sort(key=lambda x: x.name)
-    total = len(all_items)
-    total_pages = max(1, math.ceil(total / page_size))
-
-    start_idx = (page - 1) * page_size
-    end_idx = page * page_size
-    sliced_items = all_items[start_idx:end_idx]
-
-    items_read = [
-        PlaceRead(id=x.id, name=x.name, description=x.description) for x in sliced_items
-    ]
-
-    return PaginatedResponse(
-        items=items_read,
-        total=total,
+    return await list_typed_entities(
+        session,
+        EntityType.place,
+        PlaceRead,
+        search=search,
+        occurred_from=occurred_from,
+        occurred_to=occurred_to,
         page=page,
         page_size=page_size,
-        total_pages=total_pages,
+        cursor=cursor,
     )
 
 
@@ -64,10 +54,7 @@ async def read_places(
 async def read_place(
     place_id: uuid.UUID, session: Annotated[AsyncSession, Depends(get_session)]
 ):
-    db_obj = await session.get(Place, place_id)
-    if not db_obj:
-        raise HTTPException(status_code=404, detail="Place not found")
-    return db_obj
+    return await get_typed_entity(session, EntityType.place, place_id, "Place")
 
 
 @router.put("/{place_id}", response_model=PlaceRead)
@@ -76,35 +63,13 @@ async def update_place(
     place_data: PlaceCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
 ):
-    db_obj = await session.get(Place, place_id)
-    if not db_obj:
-        raise HTTPException(status_code=404, detail="Place not found")
-
-    db_obj.name = place_data.name
-    db_obj.description = place_data.description
-
-    session.add(db_obj)
-    await session.commit()
-    await session.refresh(db_obj)
-    return db_obj
+    return await update_typed_entity(
+        session, EntityType.place, place_id, place_data, "Place"
+    )
 
 
 @router.delete("/{place_id}")
 async def delete_place(
     place_id: uuid.UUID, session: Annotated[AsyncSession, Depends(get_session)]
 ):
-    db_obj = await session.get(Place, place_id)
-    if not db_obj:
-        raise HTTPException(status_code=404, detail="Place not found")
-
-    # Cascade delete connections
-    conns_statement = select(Connection).where(
-        (Connection.source_id == place_id) | (Connection.target_id == place_id)
-    )
-    conns_result = await session.exec(conns_statement)
-    for conn in conns_result.all():
-        await session.delete(conn)
-
-    await session.delete(db_obj)
-    await session.commit()
-    return {"message": "Place and associated connections deleted successfully"}
+    return await delete_typed_entity(session, EntityType.place, place_id, "Place")

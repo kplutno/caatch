@@ -1,25 +1,13 @@
 import uuid
 
-from sqlalchemy import UUID
-from sqlmodel import Column, Field, SQLModel
+from app.models.entity import EntityBase, EntityType
 
 
-class EventBase(SQLModel):
-    name: str = Field(index=True)
-    description: str | None = None
-
-
-class EventCreate(EventBase):
+class EventCreate(EntityBase):
     pass
 
 
-class EventRead(EventBase):
+class EventRead(EntityBase):
     id: uuid.UUID
-    type: str = "event"
-
-
-class Event(EventBase, table=True):
-    id: uuid.UUID = Field(
-        default_factory=uuid.uuid4,
-        sa_column=Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4),
-    )
+    type: EntityType = EntityType.event
+    origin: str = "manual"
