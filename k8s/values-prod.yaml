@@ -17,3 +17,13 @@ cockroach:
   user: root
   password: ""
   database: caatch_prod
+
+ingestion:
+  enabled: true
+  mode: cronjob
+  autoLoad: false
+  image:
+    tag: prod-stable
+  storage:
+    enabled: true
+    size: 10Gi

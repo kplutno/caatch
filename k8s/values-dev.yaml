@@ -13,3 +13,13 @@ frontend:
 cockroach:
   storage:
     size: 1Gi
+
+ingestion:
+  enabled: true
+  mode: cronjob
+  autoLoad: true
+  image:
+    pullPolicy: IfNotPresent
+  storage:
+    enabled: true
+    size: 2Gi

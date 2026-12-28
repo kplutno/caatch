@@ -221,9 +221,14 @@ async def list_typed_entities(
                     WeightedConnectionRead(
                         id=c.id,
                         label=str(getattr(c.label, "value", c.label)),
+                        description=c.description,
                         counterpart_id=cp_ent.id,
                         counterpart_name=cp_ent.name,
                         counterpart_type=EntityType(cp_type_key),
+                        counterpart_description=cp_ent.description,
+                        counterpart_country_code=cp_ent.country_code,
+                        counterpart_country_name=cp_ent.country_name,
+                        counterpart_city=cp_ent.city,
                         counterpart_occurred_at=cp_ent.occurred_at,
                         counterpart_ended_at=cp_ent.ended_at,
                         start_time=c.start_time,
@@ -273,6 +278,135 @@ async def get_typed_entity(
     if not db_obj or db_obj.type != entity_type:
         raise HTTPException(status_code=404, detail=f"{label} not found")
     return db_obj
+
+
+async def get_typed_entity_detail(
+    session: AsyncSession,
+    entity_type: EntityType,
+    entity_id: uuid.UUID,
+    read_cls: type[TRead],
+    label: str,
+    *,
+    include_sources: bool = False,
+    include_connections: bool = False,
+    max_connections: int = 100,
+) -> TRead:
+    """Return a single entity enriched with optional provenance sources and weighted links."""
+    db_obj = await get_typed_entity(session, entity_type, entity_id, label)
+    item = read_cls.model_validate(db_obj)
+
+    if include_sources and hasattr(item, "sources"):
+        src_rows = (
+            await session.exec(
+                select(SourceReference)
+                .where(
+                    (col(SourceReference.target_id) == entity_id)
+                    & (col(SourceReference.target_type) == entity_type.value)
+                )
+                .order_by(col(SourceReference.source_name), col(SourceReference.url))
+            )
+        ).all()
+        item.sources = [SourceReferenceRead.model_validate(s) for s in src_rows]
+
+    if include_connections and hasattr(item, "top_connections"):
+        conn_rows = list(
+            (
+                await session.exec(
+                    select(Connection).where(
+                        or_(
+                            col(Connection.source_id) == entity_id,
+                            col(Connection.target_id) == entity_id,
+                        )
+                    )
+                )
+            ).all()
+        )
+        counterpart_ids = {
+            c.target_id if c.source_id == entity_id else c.source_id for c in conn_rows
+        } - {entity_id}
+        counterparts_map: dict[uuid.UUID, Entity] = {entity_id: db_obj}
+        if counterpart_ids:
+            cp_rows = (
+                await session.exec(
+                    select(Entity).where(col(Entity.id).in_(list(counterpart_ids)))
+                )
+            ).all()
+            for cp in cp_rows:
+                counterparts_map[cp.id] = cp
+
+        # Batch fetch provenance links for both connections and counterpart entities
+        conn_ids = [c.id for c in conn_rows]
+        source_target_ids = list(set(conn_ids) | set(counterpart_ids))
+        sources_by_target: dict[uuid.UUID, list[SourceReferenceRead]] = {}
+        if include_sources and source_target_ids:
+            rel_srcs = (
+                await session.exec(
+                    select(SourceReference)
+                    .where(col(SourceReference.target_id).in_(source_target_ids))
+                    .order_by(
+                        col(SourceReference.source_name), col(SourceReference.url)
+                    )
+                )
+            ).all()
+            for s in rel_srcs:
+                sources_by_target.setdefault(s.target_id, []).append(
+                    SourceReferenceRead.model_validate(s)
+                )
+
+        breakdown: dict[str, int] = {}
+        weighted: list[WeightedConnectionRead] = []
+        for c in conn_rows:
+            cp_id = c.target_id if c.source_id == entity_id else c.source_id
+            cp_ent = counterparts_map.get(cp_id)
+            if cp_ent is None:
+                continue
+            score = evaluate_connection_freshness(db_obj, c, cp_ent)
+            cp_type_key = str(getattr(cp_ent.type, "value", cp_ent.type))
+            breakdown[cp_type_key] = breakdown.get(cp_type_key, 0) + 1
+
+            merged_sources: list[SourceReferenceRead] = []
+            seen_urls: set[str] = set()
+            for src_read in (
+                *sources_by_target.get(c.id, []),
+                *sources_by_target.get(cp_ent.id, []),
+            ):
+                if src_read.url not in seen_urls:
+                    seen_urls.add(src_read.url)
+                    merged_sources.append(src_read)
+
+            weighted.append(
+                WeightedConnectionRead(
+                    id=c.id,
+                    label=str(getattr(c.label, "value", c.label)),
+                    description=c.description,
+                    counterpart_id=cp_ent.id,
+                    counterpart_name=cp_ent.name,
+                    counterpart_type=EntityType(cp_type_key),
+                    counterpart_description=cp_ent.description,
+                    counterpart_country_code=cp_ent.country_code,
+                    counterpart_country_name=cp_ent.country_name,
+                    counterpart_city=cp_ent.city,
+                    counterpart_occurred_at=cp_ent.occurred_at,
+                    counterpart_ended_at=cp_ent.ended_at,
+                    start_time=c.start_time,
+                    end_time=c.end_time,
+                    effective_at=score.effective_at,
+                    freshness=score.freshness,
+                    weight=score.weight,
+                    is_ongoing=score.is_ongoing,
+                    sources=merged_sources[:6],
+                )
+            )
+
+        weighted.sort(
+            key=lambda x: (x.weight, x.freshness, x.counterpart_name),
+            reverse=True,
+        )
+        if hasattr(item, "connection_breakdown"):
+            item.connection_breakdown = breakdown
+        item.top_connections = weighted[:max_connections]
+
+    return item
 
 
 async def update_typed_entity(

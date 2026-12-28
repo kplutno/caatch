@@ -1,6 +1,8 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { Suspense, useState, useEffect, useCallback } from 'react';
+import Link from 'next/link';
+import { useRouter, useSearchParams } from 'next/navigation';
 import {
   MagnifyingGlassIcon,
   ArrowUpRightIcon,
@@ -18,20 +20,12 @@ const PAGE_SIZE = 30;
 
 const SCOPE_OPTIONS: { id: string; label: string }[] = [
   { id: '', label: 'World' },
-  { id: 'EU,NATO,US,EUROPE', label: 'EU · NATO · US' },
-  { id: 'EU', label: 'EU' },
-  { id: 'NATO', label: 'NATO' },
-  { id: 'US', label: 'US' },
   { id: 'EUROPE', label: 'Europe' },
+  { id: 'US', label: 'US' },
+  { id: 'POLAND', label: 'Poland' },
 ];
 
-function formatLocation(person: FeedPerson): string | null {
-  const parts: string[] = [];
-  if (person.city) parts.push(person.city);
-  if (person.country_name) parts.push(person.country_name);
-  else if (person.country_code) parts.push(person.country_code);
-  return parts.length > 0 ? parts.join(', ') : null;
-}
+const VALID_SCOPES = new Set(SCOPE_OPTIONS.map((o) => o.id));
 
 function parseDate(iso?: string | null): Date | null {
   if (!iso) return null;
@@ -54,6 +48,14 @@ function formatLifespan(
   if (born && died) return `${born}–${died}`;
   if (born) return `b. ${born}`;
   return `d. ${died}`;
+}
+
+function formatLocation(person: FeedPerson): string | null {
+  const parts: string[] = [];
+  if (person.city) parts.push(person.city);
+  if (person.country_name) parts.push(person.country_name);
+  else if (person.country_code) parts.push(person.country_code);
+  return parts.length > 0 ? parts.join(', ') : null;
 }
 
 function formatConnectionRange(conn: WeightedConnection): string | null {
@@ -121,12 +123,17 @@ function formatBreakdown(breakdown?: Record<string, number>): string | null {
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
-export default function PeopleFeedPage() {
-  const [searchInput, setSearchInput] = useState('');
-  const [debouncedSearch, setDebouncedSearch] = useState('');
-  const [activeScope, setActiveScope] = useState('');
-  const [cityInput, setCityInput] = useState('');
-  const [debouncedCity, setDebouncedCity] = useState('');
+function PeopleFeedContent() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+
+  const initialScopeRaw = (searchParams.get('scope') || '').toUpperCase();
+  const initialScope = VALID_SCOPES.has(initialScopeRaw) ? initialScopeRaw : '';
+  const initialQuery = searchParams.get('q') || '';
+
+  const [searchInput, setSearchInput] = useState(initialQuery);
+  const [debouncedSearch, setDebouncedSearch] = useState(initialQuery.trim());
+  const [activeScope, setActiveScope] = useState(initialScope);
 
   const [people, setPeople] = useState<FeedPerson[]>([]);
   const [total, setTotal] = useState(0);
@@ -145,15 +152,20 @@ export default function PeopleFeedPage() {
     return () => clearTimeout(timer);
   }, [searchInput]);
 
+  // Keep feed URL query params in sync so filtered views are shareable
   useEffect(() => {
-    const timer = setTimeout(() => {
-      setDebouncedCity(cityInput.trim());
-    }, 200);
-    return () => clearTimeout(timer);
-  }, [cityInput]);
+    const params = new URLSearchParams();
+    if (activeScope) params.set('scope', activeScope);
+    if (debouncedSearch) params.set('q', debouncedSearch);
+    const qs = params.toString();
+    const currentQs = searchParams.toString();
+    if (qs !== currentQs) {
+      router.replace(qs ? `/?${qs}` : '/', { scroll: false });
+    }
+  }, [activeScope, debouncedSearch, router, searchParams]);
 
   const buildUrl = useCallback(
-    (targetPage: number, query: string, scope: string, city: string) => {
+    (targetPage: number, query: string, scope: string) => {
       const params = new URLSearchParams({
         sort: 'relevance',
         include_sources: 'true',
@@ -167,9 +179,6 @@ export default function PeopleFeedPage() {
       if (scope) {
         params.set('scope', scope);
       }
-      if (city) {
-        params.set('city', city);
-      }
       return `${API_URL}/api/persons?${params.toString()}`;
     },
     []
@@ -181,12 +190,9 @@ export default function PeopleFeedPage() {
 
     const loadInitial = async () => {
       try {
-        const res = await fetch(
-          buildUrl(1, debouncedSearch, activeScope, debouncedCity),
-          {
-            signal: controller.signal,
-          }
-        );
+        const res = await fetch(buildUrl(1, debouncedSearch, activeScope), {
+          signal: controller.signal,
+        });
         if (!res.ok) {
           throw new Error(`Unable to load people (${res.status})`);
         }
@@ -198,10 +204,14 @@ export default function PeopleFeedPage() {
         setTotalPages(data.total_pages);
         setError(null);
       } catch (err: unknown) {
-        if (cancelled || (err instanceof DOMException && err.name === 'AbortError')) {
+        if (
+          cancelled ||
+          (err instanceof DOMException && err.name === 'AbortError')
+        ) {
           return;
         }
-        const message = err instanceof Error ? err.message : 'Failed to load people';
+        const message =
+          err instanceof Error ? err.message : 'Failed to load people';
         setError(message);
       } finally {
         if (!cancelled) {
@@ -215,16 +225,14 @@ export default function PeopleFeedPage() {
       cancelled = true;
       controller.abort();
     };
-  }, [debouncedSearch, activeScope, debouncedCity, buildUrl, reloadTick]);
+  }, [debouncedSearch, activeScope, buildUrl, reloadTick]);
 
   const handleLoadMore = async () => {
     if (isLoadingMore || page >= totalPages) return;
     setIsLoadingMore(true);
     setError(null);
     try {
-      const res = await fetch(
-        buildUrl(page + 1, debouncedSearch, activeScope, debouncedCity)
-      );
+      const res = await fetch(buildUrl(page + 1, debouncedSearch, activeScope));
       if (!res.ok) {
         throw new Error(`Unable to load people (${res.status})`);
       }
@@ -234,7 +242,8 @@ export default function PeopleFeedPage() {
       setPage(data.page);
       setTotalPages(data.total_pages);
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Failed to load people';
+      const message =
+        err instanceof Error ? err.message : 'Failed to load people';
       setError(message);
     } finally {
       setIsLoadingMore(false);
@@ -272,54 +281,30 @@ export default function PeopleFeedPage() {
 
       {/* Tight Single-Column People Feed */}
       <main className="flex-1 max-w-3xl w-full mx-auto px-4 py-4 space-y-2.5">
-        {/* Compact Search + City Bar */}
-        <div className="flex flex-col sm:flex-row gap-2">
-          <div className="relative flex-1">
-            <MagnifyingGlassIcon className="w-3.5 h-3.5 text-[#8A8780] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-              placeholder="Filter people..."
-              aria-label="Search people"
-              className="w-full bg-white border border-[#E5E3DD] rounded-md pl-8 pr-8 py-1.5 text-[13px] text-[#141413] placeholder:text-[#9C988F] focus:outline-none focus:border-[#E54D2E] focus:ring-2 focus:ring-[#E54D2E]/15 transition-all"
-            />
-            {searchInput && (
-              <button
-                type="button"
-                onClick={() => setSearchInput('')}
-                aria-label="Clear search"
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#8A8780] hover:text-[#141413] cursor-pointer"
-              >
-                <XMarkIcon className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </div>
-
-          <div className="relative sm:w-44">
-            <MapPinIcon className="w-3.5 h-3.5 text-[#8A8780] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={cityInput}
-              onChange={(e) => setCityInput(e.target.value)}
-              placeholder="City..."
-              aria-label="Filter by city"
-              className="w-full bg-white border border-[#E5E3DD] rounded-md pl-7 pr-7 py-1.5 text-[13px] text-[#141413] placeholder:text-[#9C988F] focus:outline-none focus:border-[#E54D2E] focus:ring-2 focus:ring-[#E54D2E]/15 transition-all"
-            />
-            {cityInput && (
-              <button
-                type="button"
-                onClick={() => setCityInput('')}
-                aria-label="Clear city"
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-[#8A8780] hover:text-[#141413] cursor-pointer"
-              >
-                <XMarkIcon className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </div>
+        {/* Compact Search Bar */}
+        <div className="relative">
+          <MagnifyingGlassIcon className="w-3.5 h-3.5 text-[#8A8780] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            placeholder="Filter people..."
+            aria-label="Search people"
+            className="w-full bg-white border border-[#E5E3DD] rounded-md pl-8 pr-8 py-1.5 text-[13px] text-[#141413] placeholder:text-[#9C988F] focus:outline-none focus:border-[#E54D2E] focus:ring-2 focus:ring-[#E54D2E]/15 transition-all"
+          />
+          {searchInput && (
+            <button
+              type="button"
+              onClick={() => setSearchInput('')}
+              aria-label="Clear search"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#8A8780] hover:text-[#141413] cursor-pointer"
+            >
+              <XMarkIcon className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
 
-        {/* Compact Scope Filter Pills */}
+        {/* Simple Scope Filter Pills */}
         <div
           role="group"
           aria-label="Geographic scope filters"
@@ -333,7 +318,7 @@ export default function PeopleFeedPage() {
                 type="button"
                 aria-pressed={isActive}
                 onClick={() => setActiveScope(opt.id)}
-                className={`px-2 py-0.5 rounded text-[11px] font-medium border transition-colors cursor-pointer ${
+                className={`px-2.5 py-0.5 rounded text-[11px] font-medium border transition-colors cursor-pointer ${
                   isActive
                     ? 'bg-[#141413] text-white border-[#141413]'
                     : 'bg-white text-[#5E5C57] border-[#E5E3DD] hover:border-[#CFCBC2] hover:text-[#141413]'
@@ -384,17 +369,22 @@ export default function PeopleFeedPage() {
           </div>
         ) : people.length === 0 ? (
           <div className="rounded-lg border border-[#E5E3DD] bg-white px-6 py-10 text-center space-y-1">
-            <p className="text-sm font-semibold text-[#141413]">No people found</p>
+            <p className="text-sm font-semibold text-[#141413]">
+              No people found
+            </p>
             <p className="text-xs text-[#6B6965]">
-              {debouncedSearch
-                ? 'Try another search query.'
+              {debouncedSearch || activeScope
+                ? 'Try another filter or search query.'
                 : 'Ingest data to populate people.'}
             </p>
           </div>
         ) : (
           <ol className="rounded-lg border border-[#E5E3DD] bg-white divide-y divide-[#EFECE6] overflow-hidden shadow-[0_1px_2px_rgba(20,20,19,0.03)]">
             {people.map((person) => {
-              const lifespan = formatLifespan(person.occurred_at, person.ended_at);
+              const lifespan = formatLifespan(
+                person.occurred_at,
+                person.ended_at
+              );
               const location = formatLocation(person);
               const breakdown = formatBreakdown(person.connection_breakdown);
               const topConnections = person.top_connections ?? [];
@@ -403,18 +393,22 @@ export default function PeopleFeedPage() {
                 person.connection_count - topConnections.length
               );
               const sources = person.sources ?? [];
+              const personHref = `/person?id=${encodeURIComponent(person.id)}`;
 
               return (
                 <li
                   key={person.id}
                   className="px-4 py-3 hover:bg-[#FAF9F7] transition-colors"
                 >
-                  {/* Top row: Name + lifespan + location on left, weighted score + link count on right */}
+                  {/* Top row: Clickable Name + lifespan + location on left, score on right */}
                   <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-1 sm:gap-3">
                     <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
-                      <h2 className="text-[14px] font-semibold tracking-[-0.015em] text-[#141413] leading-snug truncate">
+                      <Link
+                        href={personHref}
+                        className="text-[14px] font-semibold tracking-[-0.015em] text-[#141413] hover:text-[#E54D2E] leading-snug truncate transition-colors"
+                      >
                         {person.name}
-                      </h2>
+                      </Link>
                       {lifespan && (
                         <span className="text-[11px] font-medium tabular-nums text-[#8A8780] shrink-0">
                           {lifespan}
@@ -444,9 +438,12 @@ export default function PeopleFeedPage() {
                   </div>
 
                   {person.description && (
-                    <p className="mt-1 text-[13px] text-[#5E5C57] leading-snug line-clamp-2">
+                    <Link
+                      href={personHref}
+                      className="mt-1 block text-[13px] text-[#5E5C57] hover:text-[#141413] leading-snug line-clamp-2 transition-colors"
+                    >
                       {person.description}
-                    </p>
+                    </Link>
                   )}
 
                   {/* Freshness-weighted attached connections */}
@@ -454,15 +451,17 @@ export default function PeopleFeedPage() {
                     <div className="mt-2 flex flex-wrap items-center gap-1.5">
                       {topConnections.map((conn) => {
                         const range = formatConnectionRange(conn);
-                        const isFresh = conn.freshness >= 0.55 || conn.is_ongoing;
+                        const isFresh =
+                          conn.freshness >= 0.55 || conn.is_ongoing;
                         return (
-                          <span
+                          <Link
                             key={conn.id}
+                            href={`${personHref}&tab=${encodeURIComponent(conn.counterpart_type)}`}
                             title={`Weight ${conn.weight.toFixed(2)} · Freshness ${Math.round(conn.freshness * 100)}%`}
-                            className={`inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded border ${
+                            className={`inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded border transition-colors ${
                               isFresh
-                                ? 'bg-[#FFF5F2] border-[#F0C8BD] text-[#141413] font-medium'
-                                : 'bg-[#F5F4F0] border-[#E5E3DD] text-[#5E5C57]'
+                                ? 'bg-[#FFF5F2] border-[#F0C8BD] hover:border-[#E54D2E] text-[#141413] font-medium'
+                                : 'bg-[#F5F4F0] border-[#E5E3DD] hover:border-[#CFCBC2] text-[#5E5C57]'
                             }`}
                           >
                             <span
@@ -481,13 +480,16 @@ export default function PeopleFeedPage() {
                                 {range}
                               </span>
                             )}
-                          </span>
+                          </Link>
                         );
                       })}
                       {extraCount > 0 && (
-                        <span className="text-[11px] text-[#8A8780] tabular-nums px-1">
+                        <Link
+                          href={personHref}
+                          className="text-[11px] text-[#8A8780] hover:text-[#E54D2E] tabular-nums px-1 transition-colors"
+                        >
                           +{extraCount} more
-                        </span>
+                        </Link>
                       )}
                     </div>
                   )}
@@ -503,7 +505,9 @@ export default function PeopleFeedPage() {
                           rel="noopener noreferrer"
                           className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[#6B6965] hover:text-[#E54D2E] bg-[#F5F4F0] hover:bg-[#FFF1ED] border border-[#E5E3DD] hover:border-[#F2C6BC] px-1.5 py-0.5 rounded transition-colors"
                         >
-                          <span>{formatSourceLabel(src.source_name, src.title)}</span>
+                          <span>
+                            {formatSourceLabel(src.source_name, src.title)}
+                          </span>
                           <ArrowUpRightIcon className="w-2.5 h-2.5" />
                         </a>
                       ))}
@@ -532,5 +536,19 @@ export default function PeopleFeedPage() {
         )}
       </main>
     </div>
+  );
+}
+
+export default function PeopleFeedPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="min-h-screen bg-[#F7F6F3] text-[#141413] flex items-center justify-center text-xs text-[#6B6965]">
+          Loading...
+        </div>
+      }
+    >
+      <PeopleFeedContent />
+    </Suspense>
   );
 }

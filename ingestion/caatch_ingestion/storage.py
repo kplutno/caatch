@@ -366,13 +366,13 @@ class ParquetStore:
             out_dir = root / f"ingest_date={idate}"
             _atomic_write_parquet(part_df, out_dir / f"{part_name}.parquet")
 
-    def append_batch(
+    def append_batch_only(
         self,
         incoming: TransformedDataset,
         *,
         run_id: str | None = None,
-    ) -> TransformedDataset:
-        """Append only the incoming batch into Hive-partitioned Parquet files (O(batch))."""
+    ) -> None:
+        """Append incoming micro-batch to Hive-partitioned Parquet in O(batch) RAM."""
         self.ensure_dirs()
         part_name = f"part-{run_id or datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}"
 
@@ -383,9 +383,37 @@ class ParquetStore:
             incoming.connections, self.connections_dir, part_name
         )
         self._write_partitioned_by_date(incoming.sources, self.sources_dir, part_name)
-        self._upsert_catalog(incoming.catalog)
+        if incoming.catalog.height > 0:
+            self._upsert_catalog(incoming.catalog)
 
+    def append_batch(
+        self,
+        incoming: TransformedDataset,
+        *,
+        run_id: str | None = None,
+    ) -> TransformedDataset:
+        """Append only the incoming batch into Hive-partitioned Parquet files (O(batch))."""
+        self.append_batch_only(incoming, run_id=run_id)
         return self.read_dataset()
+
+    def prune_raw_snapshots(
+        self, *, max_age_days: float = 14.0, keep_latest: int = 3
+    ) -> int:
+        """Delete old raw snapshot directories beyond retention to cap disk usage."""
+        if not self.raw_dir.exists():
+            return 0
+        cutoff_ts = datetime.now(UTC).timestamp() - (max_age_days * 86400.0)
+        removed = 0
+        for source_dir in self.raw_dir.iterdir():
+            if not source_dir.is_dir():
+                continue
+            snaps = sorted(p for p in source_dir.iterdir() if p.is_dir())
+            candidates = snaps[:-keep_latest] if keep_latest > 0 else snaps
+            for snap in candidates:
+                if snap.stat().st_mtime < cutoff_ts:
+                    shutil.rmtree(snap, ignore_errors=True)
+                    removed += 1
+        return removed
 
     def write_dataset(
         self,

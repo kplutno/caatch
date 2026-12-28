@@ -11,6 +11,7 @@ import polars as pl
 
 from caatch_ingestion.state import SyncStateStore
 from caatch_ingestion.storage import ParquetStore
+from caatch_ingestion.transform import TransformedDataset
 
 
 @dataclass(frozen=True)
@@ -372,6 +373,59 @@ def _load_sqlite(
         entities_loaded=entities_df.height,
         connections_loaded=connections_df.height,
         sources_loaded=sources_df.height,
+    )
+
+
+async def load_dataset_to_database(
+    dataset: TransformedDataset,
+    database_url: str,
+    *,
+    batch_size: int = 2000,
+    clear: bool = False,
+) -> LoadStats:
+    """Directly upsert an in-memory TransformedDataset micro-batch into the database."""
+    if (
+        not clear
+        and dataset.entities.height == 0
+        and dataset.connections.height == 0
+        and dataset.sources.height == 0
+    ):
+        return LoadStats(0, 0, 0, incremental=True)
+
+    if database_url.startswith(("sqlite:///", "sqlite+aiosqlite:///")):
+        stats = _load_sqlite(
+            dataset.entities,
+            dataset.connections,
+            dataset.sources,
+            database_url,
+            batch_size,
+            clear=clear,
+        )
+    elif database_url.startswith(
+        (
+            "cockroachdb+asyncpg://",
+            "cockroachdb://",
+            "postgresql+asyncpg://",
+            "postgresql://",
+            "postgres://",
+        )
+    ):
+        stats = await _load_postgres_or_cockroach(
+            dataset.entities,
+            dataset.connections,
+            dataset.sources,
+            database_url,
+            batch_size,
+            clear=clear,
+        )
+    else:
+        raise ValueError(f"Unsupported database URL scheme: {database_url}")
+
+    return LoadStats(
+        entities_loaded=stats.entities_loaded,
+        connections_loaded=stats.connections_loaded,
+        sources_loaded=stats.sources_loaded,
+        incremental=True,
     )
 
 

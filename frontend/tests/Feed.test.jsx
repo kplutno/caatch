@@ -3,6 +3,14 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import PeopleFeedPage from '../src/app/page';
 
+const mockReplace = vi.fn();
+let mockSearchParams = new URLSearchParams();
+
+vi.mock('next/navigation', () => ({
+  useRouter: () => ({ replace: mockReplace }),
+  useSearchParams: () => mockSearchParams,
+}));
+
 const PAGE_1_RESPONSE = {
   items: [
     {
@@ -100,6 +108,8 @@ const PAGE_2_RESPONSE = {
 
 describe('catch PeopleFeedPage', () => {
   beforeEach(() => {
+    mockReplace.mockReset();
+    mockSearchParams = new URLSearchParams();
     vi.stubGlobal(
       'fetch',
       vi.fn().mockResolvedValue({
@@ -109,15 +119,25 @@ describe('catch PeopleFeedPage', () => {
     );
   });
 
-  it('renders people ranked by relevance with weighted connections, lifespan, and sources', async () => {
+  it('renders people ranked by relevance with shareable detail links and simple geo filters', async () => {
     render(<PeopleFeedPage />);
 
     expect(screen.getByRole('heading', { name: 'catch' })).toBeInTheDocument();
+    expect(screen.queryByPlaceholderText(/city/i)).not.toBeInTheDocument();
+
+    // Only World, Europe, US, Poland filters exist
+    expect(screen.getByRole('button', { name: 'World' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Europe' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'US' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Poland' })).toBeInTheDocument();
 
     await waitFor(() => {
       expect(screen.getByText('Winston Churchill')).toBeInTheDocument();
       expect(screen.getByText('Harry S. Truman')).toBeInTheDocument();
     });
+
+    const personLink = screen.getByRole('link', { name: 'Winston Churchill' });
+    expect(personLink).toHaveAttribute('href', '/person?id=p-1');
 
     expect(screen.getByText('1874–1965')).toBeInTheDocument();
     expect(screen.getByText('London, United Kingdom')).toBeInTheDocument();
@@ -125,19 +145,6 @@ describe('catch PeopleFeedPage', () => {
     expect(screen.getByText('Yalta Conference')).toBeInTheDocument();
     expect(screen.getByText('Conservative Party')).toBeInTheDocument();
     expect(screen.getByText('2 events · 1 org · 1 place')).toBeInTheDocument();
-
-    expect(global.fetch).toHaveBeenCalledWith(
-      expect.stringContaining(
-        '/api/persons?sort=relevance&include_sources=true&include_connections=true'
-      ),
-      expect.any(Object)
-    );
-
-    const wikiLink = screen.getByRole('link', { name: /wikipedia/i });
-    expect(wikiLink).toHaveAttribute(
-      'href',
-      'https://en.wikipedia.org/wiki/Winston_Churchill'
-    );
   });
 
   it('loads the next page when Load more is clicked', async () => {
@@ -165,34 +172,21 @@ describe('catch PeopleFeedPage', () => {
     );
   });
 
-  it('filters people by search query', async () => {
+  it('syncs Poland scope filter to API and URL query params', async () => {
     const user = userEvent.setup();
     render(<PeopleFeedPage />);
     await screen.findByText('Winston Churchill');
 
-    const input = screen.getByPlaceholderText(/filter people/i);
-    await user.type(input, 'Churchill');
+    await user.click(screen.getByRole('button', { name: 'Poland' }));
 
     await waitFor(() => {
       expect(global.fetch).toHaveBeenCalledWith(
-        expect.stringContaining('search=Churchill'),
+        expect.stringContaining('scope=POLAND'),
         expect.any(Object)
       );
-    });
-  });
-
-  it('filters people by geographic scope pill', async () => {
-    const user = userEvent.setup();
-    render(<PeopleFeedPage />);
-    await screen.findByText('Winston Churchill');
-
-    await user.click(screen.getByRole('button', { name: 'EU' }));
-
-    await waitFor(() => {
-      expect(global.fetch).toHaveBeenCalledWith(
-        expect.stringContaining('scope=EU'),
-        expect.any(Object)
-      );
+      expect(mockReplace).toHaveBeenCalledWith('/?scope=POLAND', {
+        scroll: false,
+      });
     });
   });
 });

@@ -12,6 +12,8 @@ from caatch_ingestion.config import FetchConfig, SeedConfig
 from caatch_ingestion.geo import BUILTIN_SCOPES, COUNTRIES
 from caatch_ingestion.loader import load_parquet_to_database
 from caatch_ingestion.pipeline import run_ingest, run_refresh, run_transform
+from caatch_ingestion.retry import RetryPolicy
+from caatch_ingestion.runner import run_backfill, run_stream_cycle, run_watch_daemon
 from caatch_ingestion.schemas import ENTITY_TYPES
 from caatch_ingestion.storage import ParquetStore
 
@@ -141,6 +143,143 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override max GDELT events to ingest.",
     )
+    p_ingest.add_argument(
+        "--stream",
+        action="store_true",
+        help="Stream each micro-batch directly to --sink in constant O(slice) memory with retries and auto-backfill.",
+    )
+    p_ingest.add_argument(
+        "--sink",
+        action="append",
+        dest="sinks",
+        default=None,
+        help="Streaming destination URI (repeatable): 'parquet', 'jsonl://-', 'jsonl:///path', 'https://...', or a database URL.",
+    )
+    p_ingest.add_argument(
+        "--auto-load",
+        action="store_true",
+        help="With --stream, also stream micro-batches directly into --database-url.",
+    )
+    p_ingest.add_argument(
+        "--database-url",
+        type=str,
+        default=os.getenv(
+            "DATABASE_URL", "cockroachdb+asyncpg://root@localhost:26257/caatch"
+        ),
+        help="Target database URL when --auto-load is enabled.",
+    )
+    p_ingest.add_argument(
+        "--recompute-url",
+        type=str,
+        default=os.getenv("RECOMPUTE_SCORES_URL"),
+        help="Optional backend URL (e.g. http://caatch-backend:8000/api/system/recompute-scores) called after ingest.",
+    )
+    p_ingest.add_argument(
+        "--include-wikidata",
+        action="store_true",
+        help="When using --stream, also run incremental Wikidata discovery.",
+    )
+    p_ingest.add_argument(
+        "--max-retries",
+        type=int,
+        default=5,
+        help="Exponential backoff max retry attempts (default: 5).",
+    )
+    p_ingest.add_argument(
+        "--backoff-base",
+        type=float,
+        default=1.0,
+        help="Initial exponential backoff delay in seconds (default: 1.0).",
+    )
+    p_ingest.add_argument(
+        "--backoff-max",
+        type=float,
+        default=60.0,
+        help="Maximum exponential backoff delay in seconds (default: 60.0).",
+    )
+
+    # watch (continuous resilient daemon)
+    p_watch = subparsers.add_parser(
+        "watch",
+        help="Run continuous low-memory streaming ingestion daemon with backoff, auto-backfill, and periodic compaction.",
+    )
+    p_watch.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    p_watch.add_argument("--scope", action="append", dest="scopes", default=None)
+    p_watch.add_argument("--country", action="append", dest="countries", default=None)
+    p_watch.add_argument("--interval-minutes", type=float, default=15.0)
+    p_watch.add_argument(
+        "--sink",
+        action="append",
+        dest="sinks",
+        default=None,
+        help="Destination sink URI (repeatable): parquet, jsonl://-, https://..., or DB URL.",
+    )
+    p_watch.add_argument("--auto-load", action="store_true")
+    p_watch.add_argument(
+        "--database-url",
+        type=str,
+        default=os.getenv(
+            "DATABASE_URL", "cockroachdb+asyncpg://root@localhost:26257/caatch"
+        ),
+    )
+    p_watch.add_argument(
+        "--recompute-url",
+        type=str,
+        default=os.getenv("RECOMPUTE_SCORES_URL"),
+    )
+    p_watch.add_argument("--wikidata-every", type=int, default=24)
+    p_watch.add_argument("--compact-every", type=int, default=24)
+    p_watch.add_argument("--prune-raw-days", type=float, default=14.0)
+    p_watch.add_argument("--max-retries", type=int, default=5)
+    p_watch.add_argument("--backoff-base", type=float, default=1.0)
+    p_watch.add_argument("--backoff-max", type=float, default=60.0)
+    p_watch.add_argument("--max-cycles", type=int, default=None)
+
+    # backfill (automatic failed-window drain or explicit historical range)
+    p_backfill = subparsers.add_parser(
+        "backfill",
+        help="Backfill failed/missed ingestion windows or an explicit GDELT time window.",
+    )
+    p_backfill.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    p_backfill.add_argument("--scope", action="append", dest="scopes", default=None)
+    p_backfill.add_argument(
+        "--country", action="append", dest="countries", default=None
+    )
+    p_backfill.add_argument(
+        "--from-ts",
+        type=str,
+        default=None,
+        help="Start timestamp (YYYYMMDDHHMMSS UTC). Omit with --to-ts to auto-drain pending failed/missed windows.",
+    )
+    p_backfill.add_argument(
+        "--to-ts",
+        type=str,
+        default=None,
+        help="End timestamp (YYYYMMDDHHMMSS UTC).",
+    )
+    p_backfill.add_argument(
+        "--max-slices",
+        type=int,
+        default=48,
+        help="Max 15-min slices processed per backfill run (default: 48 = 12 hours).",
+    )
+    p_backfill.add_argument("--sink", action="append", dest="sinks", default=None)
+    p_backfill.add_argument("--auto-load", action="store_true")
+    p_backfill.add_argument(
+        "--database-url",
+        type=str,
+        default=os.getenv(
+            "DATABASE_URL", "cockroachdb+asyncpg://root@localhost:26257/caatch"
+        ),
+    )
+    p_backfill.add_argument(
+        "--recompute-url",
+        type=str,
+        default=os.getenv("RECOMPUTE_SCORES_URL"),
+    )
+    p_backfill.add_argument("--max-retries", type=int, default=5)
+    p_backfill.add_argument("--backoff-base", type=float, default=1.0)
+    p_backfill.add_argument("--backoff-max", type=float, default=60.0)
 
     # scopes
     subparsers.add_parser(
@@ -194,9 +333,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     # compact
-    subparsers.add_parser(
+    p_compact = subparsers.add_parser(
         "compact",
         help="Lazily deduplicate partitions, prune tombstones, and compact Parquet files.",
+    )
+    p_compact.add_argument(
+        "--prune-raw-days",
+        type=float,
+        default=None,
+        help="Optionally delete raw snapshot directories older than N days.",
     )
 
     # load
@@ -356,6 +501,39 @@ def main(argv: list[str] | None = None) -> int:
         if args.gdelt_max_events is not None:
             cfg.gdelt.max_events = args.gdelt_max_events
 
+        if args.stream:
+            policy = RetryPolicy(
+                max_attempts=args.max_retries,
+                base_delay_seconds=args.backoff_base,
+                max_delay_seconds=args.backoff_max,
+            )
+            stream_res = asyncio.run(
+                run_stream_cycle(
+                    cfg,
+                    store,
+                    sink_specs=args.sinks,
+                    include_wikidata=args.include_wikidata,
+                    auto_backfill=True,
+                    database_url=args.database_url,
+                    auto_load=args.auto_load,
+                    recompute_url=args.recompute_url,
+                    retry_policy=policy,
+                )
+            )
+            print(f"Active filter      : {stream_res.filter_summary}")
+            print(f"Stream sink        : {stream_res.sink_name}")
+            print(
+                f"Slices processed   : {stream_res.slices_processed} "
+                f"(backfill={stream_res.backfill_slices_processed}, failed={stream_res.slices_failed})"
+            )
+            print(f"Matched events     : {stream_res.events_matched}")
+            print(
+                f"Emitted rows       : entities={stream_res.entities_emitted}, "
+                f"connections={stream_res.connections_emitted}, sources={stream_res.sources_emitted}"
+            )
+            print(f"Latest watermark   : {stream_res.latest_watermark}")
+            return 0 if stream_res.slices_failed == 0 else 2
+
         result = asyncio.run(
             run_ingest(
                 cfg,
@@ -380,6 +558,75 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Provenance links   : {result.dataset.sources.height}")
         print(f"Partition files    : {store.partition_file_counts()}")
         return 0
+
+    if args.command == "watch":
+        cfg = SeedConfig.from_yaml(args.config)
+        if args.scopes is not None:
+            cfg.filter.scopes = args.scopes
+        if args.countries is not None:
+            cfg.filter.countries = args.countries
+        policy = RetryPolicy(
+            max_attempts=args.max_retries,
+            base_delay_seconds=args.backoff_base,
+            max_delay_seconds=args.backoff_max,
+        )
+        cycles = asyncio.run(
+            run_watch_daemon(
+                cfg,
+                store,
+                interval_minutes=args.interval_minutes,
+                sink_specs=args.sinks,
+                include_wikidata_every=args.wikidata_every,
+                compact_every=args.compact_every,
+                prune_raw_days=args.prune_raw_days,
+                database_url=args.database_url,
+                auto_load=args.auto_load,
+                recompute_url=args.recompute_url,
+                retry_policy=policy,
+                max_cycles=args.max_cycles,
+            )
+        )
+        print(f"Watch daemon stopped cleanly after {cycles} cycle(s).")
+        return 0
+
+    if args.command == "backfill":
+        cfg = SeedConfig.from_yaml(args.config)
+        if args.scopes is not None:
+            cfg.filter.scopes = args.scopes
+        if args.countries is not None:
+            cfg.filter.countries = args.countries
+        sinks = list(args.sinks or ["parquet"])
+        if args.auto_load and args.database_url and args.database_url not in sinks:
+            sinks.append(args.database_url)
+        policy = RetryPolicy(
+            max_attempts=args.max_retries,
+            base_delay_seconds=args.backoff_base,
+            max_delay_seconds=args.backoff_max,
+        )
+        bf_res = asyncio.run(
+            run_backfill(
+                cfg,
+                store,
+                sink_specs=sinks,
+                from_ts=args.from_ts,
+                to_ts=args.to_ts,
+                max_slices=args.max_slices,
+                retry_policy=policy,
+                recompute_url=args.recompute_url,
+            )
+        )
+        print(f"Backfill filter    : {bf_res.filter_summary}")
+        print(f"Backfill sink      : {bf_res.sink_name}")
+        print(
+            f"Backfill slices    : {bf_res.slices_processed} ok, {bf_res.slices_failed} failed"
+        )
+        print(f"Matched events     : {bf_res.events_matched}")
+        print(
+            f"Emitted rows       : entities={bf_res.entities_emitted}, "
+            f"connections={bf_res.connections_emitted}, sources={bf_res.sources_emitted}"
+        )
+        print(f"Latest watermark   : {bf_res.latest_watermark}")
+        return 0 if bf_res.slices_failed == 0 else 2
 
     if args.command == "transform":
         dataset = run_transform(store, run_dir=args.run_dir, overwrite=args.overwrite)
@@ -421,6 +668,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Entities         : {stats.entity_rows}")
         print(f"Connections      : {stats.connection_rows}")
         print(f"Sources          : {stats.source_rows}")
+        if args.prune_raw_days is not None:
+            pruned = store.prune_raw_snapshots(max_age_days=args.prune_raw_days)
+            print(f"Pruned raw snaps : {pruned}")
         return 0
 
     if args.command == "load":

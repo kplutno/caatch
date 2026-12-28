@@ -83,11 +83,16 @@ docker build -t caatch-frontend:$TAG \
   --build-arg NEXT_PUBLIC_IMAGE_TAG=$TAG \
   ./frontend
 
+# Build ingestion worker image
+echo "Building ingestion image..."
+docker build -t caatch-ingestion:$TAG ./ingestion
+
 # Load images into Kind cluster (dev environment)
 if [ "$ENV" = "dev" ] && command -v kind >/dev/null 2>&1; then
   echo "Loading new images into Kind cluster 'desktop'..."
   kind load docker-image caatch-backend:$TAG --name desktop
   kind load docker-image caatch-frontend:$TAG --name desktop
+  kind load docker-image caatch-ingestion:$TAG --name desktop
 fi
 
 # Deploy Helm chart
@@ -95,7 +100,8 @@ echo "Deploying Helm chart with values from $VALUES_FILE..."
 helm upgrade --install caatch ./k8s \
   -f $VALUES_FILE \
   --set backend.image.tag=$TAG \
-  --set frontend.image.tag=$TAG
+  --set frontend.image.tag=$TAG \
+  --set ingestion.image.tag=$TAG
 
 # Automatically expose ports and load local Parquet data in dev environment ONLY.
 # In staging and prod, database seeding/loading must always be executed manually.

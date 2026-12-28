@@ -36,3 +36,45 @@ cockroach:
 ingress:
   enabled: true
   className: nginx
+
+ingestion:
+  enabled: true
+  # "cronjob" (3 sturdy CronJobs: stream, refresh, compact) or "watch" (single streaming daemon)
+  mode: cronjob
+  image:
+    repository: caatch-ingestion
+    tag: latest
+    pullPolicy: IfNotPresent
+  configPath: /app/config/eu_nato_us_europe.yaml
+  # Streaming destination sinks: parquet, jsonl://-, https://..., or DB URL
+  sinks:
+    - parquet
+  # Dev-only auto-load into DB; staging/prod keep false for manual DB loading
+  autoLoad: false
+  schedules:
+    stream: "*/15 * * * *"
+    refresh: "15 3 * * *"
+    compact: "45 3 * * *"
+  watchIntervalMinutes: 15
+  refreshStaleAfterDays: 7
+  pruneRawDays: 14
+  retry:
+    maxAttempts: 5
+    baseDelaySeconds: 2
+    maxDelaySeconds: 60
+  backoffLimit: 3
+  startingDeadlineSeconds: 600
+  activeDeadlineSeconds: 900
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  polarsMaxThreads: "2"
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  storage:
+    enabled: true
+    size: 2Gi

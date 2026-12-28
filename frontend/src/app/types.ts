@@ -13,9 +13,14 @@ export interface SourceLink {
 export interface WeightedConnection {
   id: string;
   label: string;
+  description?: string | null;
   counterpart_id: string;
   counterpart_name: string;
   counterpart_type: 'person' | 'event' | 'place' | 'organization' | string;
+  counterpart_description?: string | null;
+  counterpart_country_code?: string | null;
+  counterpart_country_name?: string | null;
+  counterpart_city?: string | null;
   counterpart_occurred_at?: string | null;
   counterpart_ended_at?: string | null;
   start_time?: string | null;
@@ -24,6 +29,7 @@ export interface WeightedConnection {
   freshness: number;
   weight: number;
   is_ongoing: boolean;
+  sources?: SourceLink[];
 }
 
 export interface FeedPerson {

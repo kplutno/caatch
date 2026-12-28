@@ -17,3 +17,10 @@ cockroach:
   user: root
   password: ""
   database: caatch_staging
+
+ingestion:
+  enabled: true
+  mode: cronjob
+  autoLoad: false
+  image:
+    tag: staging-stable

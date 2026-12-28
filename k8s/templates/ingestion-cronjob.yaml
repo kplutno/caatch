@@ -1,0 +1,277 @@
+{{- if .Values.ingestion.enabled }}
+{{- $fullName := include "caatch.fullname" . -}}
+{{- $dbUrl := printf "cockroachdb+asyncpg://%s%s@%s:%v/%s" .Values.cockroach.user (ternary (printf ":%s" .Values.cockroach.password) "" (ne .Values.cockroach.password "")) (default (printf "%s-cockroach" $fullName) .Values.cockroach.host) .Values.cockroach.port .Values.cockroach.database -}}
+{{- $recomputeUrl := printf "http://%s-backend:%v/api/system/recompute-scores" $fullName .Values.backend.service.port -}}
+
+{{- if eq .Values.ingestion.mode "cronjob" }}
+# 1. Frequent low-memory streaming CronJob (live delta + automatic failed-window backfill)
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullName }}-ingest-stream
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: ingestion
+    job: stream
+spec:
+  schedule: {{ .Values.ingestion.schedules.stream | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: {{ .Values.ingestion.startingDeadlineSeconds }}
+  successfulJobsHistoryLimit: {{ .Values.ingestion.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.ingestion.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: {{ .Values.ingestion.backoffLimit }}
+      activeDeadlineSeconds: {{ .Values.ingestion.activeDeadlineSeconds }}
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            {{- include "caatch.selectorLabels" . | nindent 12 }}
+            app: ingestion
+            job: stream
+        spec:
+          restartPolicy: OnFailure
+          containers:
+          - name: ingest-stream
+            image: "{{ .Values.ingestion.image.repository }}:{{ .Values.ingestion.image.tag }}"
+            imagePullPolicy: {{ .Values.ingestion.image.pullPolicy }}
+            args:
+              - ingest
+              - --config
+              - {{ .Values.ingestion.configPath | quote }}
+              - --stream
+              - --max-retries
+              - {{ .Values.ingestion.retry.maxAttempts | quote }}
+              - --backoff-base
+              - {{ .Values.ingestion.retry.baseDelaySeconds | quote }}
+              - --backoff-max
+              - {{ .Values.ingestion.retry.maxDelaySeconds | quote }}
+              {{- range .Values.ingestion.sinks }}
+              - --sink
+              - {{ . | quote }}
+              {{- end }}
+              {{- if .Values.ingestion.autoLoad }}
+              - --auto-load
+              {{- end }}
+            env:
+              - name: DATABASE_URL
+                value: {{ $dbUrl | quote }}
+              {{- if .Values.ingestion.autoLoad }}
+              - name: RECOMPUTE_SCORES_URL
+                value: {{ $recomputeUrl | quote }}
+              {{- end }}
+              - name: POLARS_MAX_THREADS
+                value: {{ .Values.ingestion.polarsMaxThreads | quote }}
+            resources:
+              {{- toYaml .Values.ingestion.resources | nindent 14 }}
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+            volumeMounts:
+              - name: ingestion-data
+                mountPath: /data
+          volumes:
+            - name: ingestion-data
+              {{- if .Values.ingestion.storage.enabled }}
+              persistentVolumeClaim:
+                claimName: {{ $fullName }}-ingestion-data
+              {{- else }}
+              emptyDir: {}
+              {{- end }}
+---
+# 2. Daily Wikidata TTL refresh & incremental discovery CronJob
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullName }}-ingest-refresh
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: ingestion
+    job: refresh
+spec:
+  schedule: {{ .Values.ingestion.schedules.refresh | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: {{ .Values.ingestion.backoffLimit }}
+      activeDeadlineSeconds: 1800
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            {{- include "caatch.selectorLabels" . | nindent 12 }}
+            app: ingestion
+            job: refresh
+        spec:
+          restartPolicy: OnFailure
+          containers:
+          - name: ingest-refresh
+            image: "{{ .Values.ingestion.image.repository }}:{{ .Values.ingestion.image.tag }}"
+            imagePullPolicy: {{ .Values.ingestion.image.pullPolicy }}
+            args:
+              - refresh
+              - --config
+              - {{ .Values.ingestion.configPath | quote }}
+              - --stale-after-days
+              - {{ .Values.ingestion.refreshStaleAfterDays | quote }}
+            env:
+              - name: POLARS_MAX_THREADS
+                value: {{ .Values.ingestion.polarsMaxThreads | quote }}
+            resources:
+              {{- toYaml .Values.ingestion.resources | nindent 14 }}
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+            volumeMounts:
+              - name: ingestion-data
+                mountPath: /data
+          volumes:
+            - name: ingestion-data
+              {{- if .Values.ingestion.storage.enabled }}
+              persistentVolumeClaim:
+                claimName: {{ $fullName }}-ingestion-data
+              {{- else }}
+              emptyDir: {}
+              {{- end }}
+---
+# 3. Nightly Parquet compaction, raw snapshot pruning & score decay maintenance
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullName }}-ingest-compact
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: ingestion
+    job: compact
+spec:
+  schedule: {{ .Values.ingestion.schedules.compact | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 900
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            {{- include "caatch.selectorLabels" . | nindent 12 }}
+            app: ingestion
+            job: compact
+        spec:
+          restartPolicy: OnFailure
+          containers:
+          - name: ingest-compact
+            image: "{{ .Values.ingestion.image.repository }}:{{ .Values.ingestion.image.tag }}"
+            imagePullPolicy: {{ .Values.ingestion.image.pullPolicy }}
+            args:
+              - compact
+              - --prune-raw-days
+              - {{ .Values.ingestion.pruneRawDays | quote }}
+            env:
+              - name: POLARS_MAX_THREADS
+                value: {{ .Values.ingestion.polarsMaxThreads | quote }}
+            resources:
+              {{- toYaml .Values.ingestion.resources | nindent 14 }}
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+            volumeMounts:
+              - name: ingestion-data
+                mountPath: /data
+          volumes:
+            - name: ingestion-data
+              {{- if .Values.ingestion.storage.enabled }}
+              persistentVolumeClaim:
+                claimName: {{ $fullName }}-ingestion-data
+              {{- else }}
+              emptyDir: {}
+              {{- end }}
+{{- else if eq .Values.ingestion.mode "watch" }}
+# Alternative single-pod continuous streaming watch daemon
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullName }}-ingest-watch
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: ingestion
+    job: watch
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "caatch.selectorLabels" . | nindent 6 }}
+      app: ingestion
+      job: watch
+  template:
+    metadata:
+      labels:
+        {{- include "caatch.selectorLabels" . | nindent 8 }}
+        app: ingestion
+        job: watch
+    spec:
+      containers:
+      - name: ingest-watch
+        image: "{{ .Values.ingestion.image.repository }}:{{ .Values.ingestion.image.tag }}"
+        imagePullPolicy: {{ .Values.ingestion.image.pullPolicy }}
+        args:
+          - watch
+          - --config
+          - {{ .Values.ingestion.configPath | quote }}
+          - --interval-minutes
+          - {{ .Values.ingestion.watchIntervalMinutes | quote }}
+          - --max-retries
+          - {{ .Values.ingestion.retry.maxAttempts | quote }}
+          - --backoff-base
+          - {{ .Values.ingestion.retry.baseDelaySeconds | quote }}
+          - --backoff-max
+          - {{ .Values.ingestion.retry.maxDelaySeconds | quote }}
+          - --prune-raw-days
+          - {{ .Values.ingestion.pruneRawDays | quote }}
+          {{- range .Values.ingestion.sinks }}
+          - --sink
+          - {{ . | quote }}
+          {{- end }}
+          {{- if .Values.ingestion.autoLoad }}
+          - --auto-load
+          {{- end }}
+        env:
+          - name: DATABASE_URL
+            value: {{ $dbUrl | quote }}
+          {{- if .Values.ingestion.autoLoad }}
+          - name: RECOMPUTE_SCORES_URL
+            value: {{ $recomputeUrl | quote }}
+          {{- end }}
+          - name: POLARS_MAX_THREADS
+            value: {{ .Values.ingestion.polarsMaxThreads | quote }}
+        resources:
+          {{- toYaml .Values.ingestion.resources | nindent 10 }}
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+          - name: ingestion-data
+            mountPath: /data
+      volumes:
+        - name: ingestion-data
+          {{- if .Values.ingestion.storage.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ $fullName }}-ingestion-data
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+{{- end }}
+{{- end }}

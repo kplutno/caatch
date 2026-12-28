@@ -9,7 +9,7 @@ from app.api._entity_crud import (
     SortOrder,
     create_typed_entity,
     delete_typed_entity,
-    get_typed_entity,
+    get_typed_entity_detail,
     list_typed_entities,
     update_typed_entity,
 )
@@ -73,9 +73,26 @@ async def read_persons(
 
 @router.get("/{person_id}", response_model=PersonRead)
 async def read_person(
-    person_id: uuid.UUID, session: Annotated[AsyncSession, Depends(get_session)]
+    person_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    include_sources: Annotated[
+        bool, Query(description="Include clickable provenance source links")
+    ] = False,
+    include_connections: Annotated[
+        bool, Query(description="Include freshness-weighted attached connections")
+    ] = False,
+    max_connections: int = Query(default=100, ge=1, le=500),
 ):
-    return await get_typed_entity(session, EntityType.person, person_id, "Person")
+    return await get_typed_entity_detail(
+        session,
+        EntityType.person,
+        person_id,
+        PersonRead,
+        "Person",
+        include_sources=include_sources,
+        include_connections=include_connections,
+        max_connections=max_connections,
+    )
 
 
 @router.put("/{person_id}", response_model=PersonRead)

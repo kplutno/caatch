@@ -23,6 +23,7 @@ from caatch_ingestion.config import FetchConfig, GdeltSourceConfig
 from caatch_ingestion.filters import ResolvedFilter
 from caatch_ingestion.geo import resolve_country_by_fips
 from caatch_ingestion.ids import connection_uuid, content_hash, entity_uuid, source_uuid
+from caatch_ingestion.retry import RetryPolicy, retry_async
 from caatch_ingestion.schemas import (
     CATALOG_SCHEMA,
     CONNECTION_SCHEMA,
@@ -322,18 +323,43 @@ def generate_slice_timestamps(
     return slices
 
 
+def generate_slice_timestamps_for_window(
+    start_ts: str,
+    end_ts: str,
+    *,
+    max_slices: int = 96,
+) -> list[str]:
+    """Generate 15-minute GDELT timestamps oldest-first within (start_ts, end_ts]."""
+    start_dt = datetime.strptime(start_ts, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
+    end_dt = datetime.strptime(end_ts, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
+    if end_dt <= start_dt:
+        return []
+
+    # Snap cursor to the next 15-minute boundary after start_dt
+    cursor = start_dt + timedelta(minutes=15)
+    slices: list[str] = []
+    while cursor <= end_dt and len(slices) < max_slices:
+        slices.append(cursor.strftime("%Y%m%d%H%M%S"))
+        cursor += timedelta(minutes=15)
+    return slices
+
+
 class GdeltClient:
-    """Async client for GDELT 2.0 15-minute Events and GKG feeds."""
+    """Async client for GDELT 2.0 15-minute Events and GKG feeds with backoff retries."""
 
     def __init__(
         self,
         fetch_config: FetchConfig,
         *,
         http_client: httpx.AsyncClient | None = None,
+        retry_policy: RetryPolicy | None = None,
         lastupdate_url: str = GDELT_LASTUPDATE_URL,
         base_url: str = GDELT_BASE_URL,
     ) -> None:
         self._cfg = fetch_config
+        self._retry_policy = retry_policy or RetryPolicy(
+            max_attempts=4, base_delay_seconds=1.0, max_delay_seconds=20.0
+        )
         self._lastupdate_url = lastupdate_url
         self._base_url = base_url.rstrip("/")
         self._owns_client = http_client is None
@@ -354,20 +380,139 @@ class GdeltClient:
             await self._client.aclose()
 
     async def fetch_latest_timestamp(self) -> str | None:
-        resp = await self._client.get(self._lastupdate_url)
-        resp.raise_for_status()
-        match = _TIMESTAMP_RE.search(resp.text)
-        return match.group(1) if match else None
+        async def _get() -> str | None:
+            resp = await self._client.get(self._lastupdate_url)
+            resp.raise_for_status()
+            match = _TIMESTAMP_RE.search(resp.text)
+            return match.group(1) if match else None
+
+        return await retry_async(
+            _get,
+            policy=self._retry_policy,
+            retry_on=(httpx.HTTPError, httpx.TimeoutException),
+        )
 
     async def _download_bytes(self, url: str) -> bytes | None:
-        try:
+        async def _get() -> bytes | None:
             resp = await self._client.get(url)
             if resp.status_code == 404:
                 return None
+            if resp.status_code == 429 or resp.status_code >= 500:
+                resp.raise_for_status()
             resp.raise_for_status()
             return resp.content
+
+        try:
+            return await retry_async(
+                _get,
+                policy=self._retry_policy,
+                retry_on=(httpx.HTTPError, httpx.TimeoutException),
+            )
         except (httpx.HTTPError, httpx.TimeoutException):
             return None
+
+    async def fetch_single_slice_dataset(
+        self,
+        slice_ts: str,
+        gdelt_cfg: GdeltSourceConfig,
+        resolved_filter: ResolvedFilter,
+        *,
+        known_by_name: dict[tuple[str, str], str] | None = None,
+        fetched_at: datetime | None = None,
+    ) -> tuple[TransformedDataset, int]:
+        """Fetch and transform a single 15-min GDELT slice for low-RAM streaming."""
+        now = fetched_at or datetime.now(UTC)
+        raw_export = await self._download_bytes(
+            f"{self._base_url}/{slice_ts}.export.CSV.zip"
+        )
+        if not raw_export:
+            return (
+                TransformedDataset(
+                    entities=empty_frame(ENTITY_SCHEMA),
+                    connections=empty_frame(CONNECTION_SCHEMA),
+                    sources=empty_frame(SOURCE_SCHEMA),
+                    catalog=empty_frame(CATALOG_SCHEMA),
+                ),
+                0,
+            )
+
+        df = parse_gdelt_export_csv(raw_export)
+        if df.height == 0:
+            return (
+                TransformedDataset(
+                    entities=empty_frame(ENTITY_SCHEMA),
+                    connections=empty_frame(CONNECTION_SCHEMA),
+                    sources=empty_frame(SOURCE_SCHEMA),
+                    catalog=empty_frame(CATALOG_SCHEMA),
+                ),
+                0,
+            )
+
+        df = df.with_columns(pl.lit(slice_ts).alias("slice_ts"))
+        filtered = df.filter(
+            pl.col("source_url").is_not_null()
+            & pl.col("source_url").str.starts_with("http")
+            & (pl.col("num_mentions").fill_null(0) >= gdelt_cfg.min_mentions)
+        )
+        if not resolved_filter.is_worldwide:
+            fips_list = list(resolved_filter.country_fips)
+            iso3_list = list(resolved_filter.country_iso3)
+            filtered = filtered.filter(
+                pl.col("geo_fips").is_in(fips_list)
+                | pl.col("actor1_country").is_in(iso3_list)
+                | pl.col("actor2_country").is_in(iso3_list)
+            )
+
+        filtered = (
+            filtered.sort(["num_mentions", "dateadded"], descending=True)
+            .unique(subset=["source_url"], keep="first")
+            .head(gdelt_cfg.max_events)
+        )
+
+        selected_rows: list[dict[str, object]] = []
+        urls: set[str] = set()
+        for row in filtered.iter_rows(named=True):
+            c_code, c_name, region, city = _parse_gdelt_geo(
+                row["geo_fullname"], row["geo_fips"]
+            )
+            if not resolved_filter.matches_location(
+                country_code=c_code, region=region, city=city
+            ):
+                continue
+            row["parsed_country_code"] = c_code
+            row["parsed_country_name"] = c_name
+            row["parsed_region"] = region
+            row["parsed_city"] = city
+            selected_rows.append(row)
+            urls.add(str(row["source_url"]))
+
+        if not selected_rows:
+            return (
+                TransformedDataset(
+                    entities=empty_frame(ENTITY_SCHEMA),
+                    connections=empty_frame(CONNECTION_SCHEMA),
+                    sources=empty_frame(SOURCE_SCHEMA),
+                    catalog=empty_frame(CATALOG_SCHEMA),
+                ),
+                0,
+            )
+
+        gkg_by_url: dict[str, dict[str, str]] = {}
+        if gdelt_cfg.include_gkg_entities and urls:
+            raw_gkg = await self._download_bytes(
+                f"{self._base_url}/{slice_ts}.gkg.csv.zip"
+            )
+            if raw_gkg:
+                gkg_by_url = parse_gdelt_gkg_csv(raw_gkg, urls)
+
+        ds = transform_gdelt_rows(
+            selected_rows,
+            gkg_by_url=gkg_by_url,
+            gdelt_cfg=gdelt_cfg,
+            known_by_name=known_by_name,
+            fetched_at=now,
+        )
+        return ds, len(selected_rows)
 
     async def fetch_filtered_dataset(
         self,
