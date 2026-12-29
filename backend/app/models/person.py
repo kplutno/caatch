@@ -31,6 +31,11 @@ class WeightedConnectionRead(BaseModel):
     counterpart_ended_at: NaiveDatetime | None = None
     counterpart_published_at: NaiveDatetime | None = None
     counterpart_source_updated_at: NaiveDatetime | None = None
+    counterpart_is_parent_event: bool = False
+    counterpart_parent_event_id: uuid.UUID | None = None
+    counterpart_event_size: str | None = None
+    counterpart_event_scope: str | None = None
+    counterpart_subevent_count: int = 0
     start_time: NaiveDatetime | None = None
     end_time: NaiveDatetime | None = None
     effective_at: NaiveDatetime | None = None

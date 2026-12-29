@@ -394,6 +394,11 @@ function PersonDetailContent() {
                       >
                         <div className="flex items-start justify-between gap-3">
                           <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+                            {conn.counterpart_is_parent_event && (
+                              <span className="inline-flex items-center h-5 px-1.5 rounded text-[10px] uppercase tracking-wider font-medium leading-none text-[#5E5C57] bg-[#F5F4F0] border border-[#E5E3DD] shrink-0">
+                                Parent
+                              </span>
+                            )}
                             {detailHref ? (
                               <Link
                                 href={detailHref}
@@ -405,6 +410,25 @@ function PersonDetailContent() {
                               <h2 className="text-[13.5px] font-semibold text-[#141413] leading-5">
                                 {decodeDisplayText(conn.counterpart_name)}
                               </h2>
+                            )}
+                            {conn.counterpart_is_parent_event && (
+                              <span className="text-[11px] tabular-nums text-[#8A8780] leading-5 shrink-0">
+                                {[
+                                  conn.counterpart_event_size
+                                    ? conn.counterpart_event_size[0].toUpperCase() +
+                                      conn.counterpart_event_size.slice(1)
+                                    : null,
+                                  conn.counterpart_event_scope
+                                    ? conn.counterpart_event_scope[0].toUpperCase() +
+                                      conn.counterpart_event_scope.slice(1)
+                                    : null,
+                                  (conn.counterpart_subevent_count || 0) > 0
+                                    ? `${conn.counterpart_subevent_count} sub-events`
+                                    : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                              </span>
                             )}
                             {conn.counterpart_publisher && (
                               <span className="text-[11px] font-medium text-[#8A8780] leading-5 shrink-0">

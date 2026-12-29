@@ -398,9 +398,20 @@ function PeopleFeedContent() {
                             >
                               <span className="flex items-center gap-2 min-w-0 text-[#2E2D2A] hover:text-[#E54D2E] hover:underline">
                                 <span className="w-1.5 h-1.5 rounded-full bg-[#D4D1C9] shrink-0" />
+                                {conn.counterpart_is_parent_event && (
+                                  <span className="inline-flex items-center h-4 px-1.5 rounded text-[10px] font-medium text-[#5E5C57] bg-[#F5F4F0] border border-[#E5E3DD] shrink-0">
+                                    Parent
+                                  </span>
+                                )}
                                 <span className="truncate">
                                   {decodeDisplayText(conn.counterpart_name)}
                                 </span>
+                                {conn.counterpart_is_parent_event &&
+                                  (conn.counterpart_subevent_count || 0) > 0 && (
+                                    <span className="text-[10px] tabular-nums text-[#8A8780] shrink-0">
+                                      ({conn.counterpart_subevent_count})
+                                    </span>
+                                  )}
                               </span>
                               {dateLabel && (
                                 <span className="text-[11px] tabular-nums text-[#8A8780] shrink-0">

@@ -35,6 +35,11 @@ class EntityBase(SQLModel):
     external_id: str | None = Field(default=None, nullable=True)
     is_fictional: bool = Field(default=False)
     is_journalist: bool = Field(default=False)
+    is_parent_event: bool = Field(default=False)
+    parent_event_id: uuid.UUID | None = Field(default=None, nullable=True)
+    event_size: str | None = Field(default=None, nullable=True, max_length=16)
+    event_scope: str | None = Field(default=None, nullable=True, max_length=16)
+    subevent_count: int = Field(default=0)
 
 
 class EntityCreate(EntityBase):
@@ -73,6 +78,18 @@ class Entity(EntityBase, table=True):
         Index("ix_entity_external_id", "external_id"),
         Index("ix_entity_url", "url"),
         Index("ix_entity_published_at", "published_at"),
+        Index(
+            "ix_entity_parent_event_id",
+            "parent_event_id",
+            "relevance_score",
+            "id",
+        ),
+        Index(
+            "ix_entity_is_parent_event",
+            "type",
+            "is_parent_event",
+            "occurred_at",
+        ),
     )
 
     id: uuid.UUID = Field(

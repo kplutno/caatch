@@ -100,6 +100,11 @@ async def create_typed_entity(
         external_id=data.external_id,
         is_fictional=data.is_fictional,
         is_journalist=data.is_journalist,
+        is_parent_event=data.is_parent_event,
+        parent_event_id=data.parent_event_id,
+        event_size=data.event_size,
+        event_scope=data.event_scope,
+        subevent_count=data.subevent_count,
         origin="manual",
     )
     session.add(db_obj)
@@ -644,6 +649,11 @@ async def _list_typed_entities_once(
                         counterpart_ended_at=cp_ent.ended_at,
                         counterpart_published_at=cp_ent.published_at,
                         counterpart_source_updated_at=cp_ent.source_updated_at,
+                        counterpart_is_parent_event=cp_ent.is_parent_event,
+                        counterpart_parent_event_id=cp_ent.parent_event_id,
+                        counterpart_event_size=cp_ent.event_size,
+                        counterpart_event_scope=cp_ent.event_scope,
+                        counterpart_subevent_count=cp_ent.subevent_count,
                         start_time=c.start_time,
                         end_time=c.end_time,
                         effective_at=score.effective_at,
@@ -654,6 +664,20 @@ async def _list_typed_entities_once(
                 )
 
             for eid, items_list in scored_by_anchor.items():
+                present_parent_ids = {
+                    x.counterpart_id
+                    for x in items_list
+                    if x.counterpart_is_parent_event
+                }
+                if present_parent_ids:
+                    items_list = [
+                        x
+                        for x in items_list
+                        if not (
+                            x.counterpart_parent_event_id is not None
+                            and x.counterpart_parent_event_id in present_parent_ids
+                        )
+                    ]
                 if dynamic_connections:
                     # Under the dual-horizon curve, freshness >= 0.18 cleanly covers ~7 days
                     # of recent news while filtering out archival/historical items to the fallback cap.
@@ -727,6 +751,11 @@ async def get_typed_entity_detail(
     """Return a single entity enriched with optional provenance sources and weighted links."""
     db_obj = await get_typed_entity(session, entity_type, entity_id, label)
     item = read_cls.model_validate(db_obj)
+
+    if db_obj.parent_event_id is not None and hasattr(item, "parent_event_name"):
+        parent_ent = await session.get(Entity, db_obj.parent_event_id)
+        if parent_ent is not None:
+            item.parent_event_name = parent_ent.name
 
     if include_sources and hasattr(item, "sources"):
         src_rows = (
@@ -823,6 +852,11 @@ async def get_typed_entity_detail(
                     counterpart_city=cp_ent.city,
                     counterpart_occurred_at=cp_ent.occurred_at,
                     counterpart_ended_at=cp_ent.ended_at,
+                    counterpart_is_parent_event=cp_ent.is_parent_event,
+                    counterpart_parent_event_id=cp_ent.parent_event_id,
+                    counterpart_event_size=cp_ent.event_size,
+                    counterpart_event_scope=cp_ent.event_scope,
+                    counterpart_subevent_count=cp_ent.subevent_count,
                     start_time=c.start_time,
                     end_time=c.end_time,
                     effective_at=score.effective_at,
@@ -961,6 +995,82 @@ async def _list_entity_connections_paginated_once(
                 page=page,
                 page_size=page_size,
                 total_pages=max(1, math.ceil(proj_total / page_size)),
+            )
+
+        # Fallback for unprojected Parent Events: aggregate publications across direct + child sub-events
+        if db_obj.is_parent_event:
+            child_ids = list(
+                (
+                    await session.exec(
+                        select(col(Entity.id)).where(
+                            and_(
+                                col(Entity.type) == EntityType.event,
+                                col(Entity.parent_event_id) == entity_id,
+                            )
+                        )
+                    )
+                ).all()
+            )
+            member_ids = [entity_id, *child_ids]
+            pub_rows = (
+                await session.execute(
+                    sa_select(Connection, Entity)
+                    .join(Entity, col(Entity.id) == col(Connection.source_id))
+                    .where(
+                        and_(
+                            col(Connection.target_id).in_(member_ids),
+                            col(Entity.type) == EntityType.publication,
+                        )
+                    )
+                    .order_by(
+                        col(Connection.weight).desc(),
+                        col(Connection.freshness).desc(),
+                        col(Connection.effective_at).desc().nulls_last(),
+                    )
+                    .limit(250)
+                )
+            ).all()
+            seen_pubs: set[uuid.UUID] = set()
+            parent_items: list[WeightedConnectionRead] = []
+            for c_row, pub_ent in pub_rows:
+                if pub_ent.id in seen_pubs:
+                    continue
+                seen_pubs.add(pub_ent.id)
+                sc = evaluate_connection_freshness(db_obj, c_row, pub_ent)
+                parent_items.append(
+                    WeightedConnectionRead(
+                        id=c_row.id,
+                        label=str(getattr(c_row.label, "value", c_row.label)),
+                        description=c_row.description,
+                        counterpart_id=pub_ent.id,
+                        counterpart_name=pub_ent.name,
+                        counterpart_type=EntityType.publication,
+                        counterpart_description=pub_ent.description,
+                        counterpart_url=pub_ent.url,
+                        counterpart_publisher=pub_ent.publisher,
+                        counterpart_country_code=pub_ent.country_code,
+                        counterpart_country_name=pub_ent.country_name,
+                        counterpart_city=pub_ent.city,
+                        counterpart_occurred_at=pub_ent.occurred_at,
+                        counterpart_ended_at=pub_ent.ended_at,
+                        counterpart_published_at=pub_ent.published_at,
+                        counterpart_source_updated_at=pub_ent.source_updated_at,
+                        start_time=c_row.start_time,
+                        end_time=c_row.end_time,
+                        effective_at=sc.effective_at,
+                        freshness=round(float(c_row.freshness or sc.freshness), 4),
+                        weight=round(float(c_row.weight or sc.weight), 4),
+                        is_ongoing=sc.is_ongoing,
+                    )
+                )
+            grouped_parent = group_article_mentions(parent_items)
+            p_total = len(grouped_parent)
+            return PaginatedResponse(
+                items=grouped_parent[offset : offset + page_size],
+                total=p_total,
+                page=page,
+                page_size=page_size,
+                total_pages=max(1, math.ceil(p_total / page_size)),
             )
 
     use_precomputed_smart_rank = False
@@ -1360,6 +1470,11 @@ async def _list_entity_connections_paginated_once(
                 counterpart_ended_at=cp_ent.ended_at,
                 counterpart_published_at=cp_ent.published_at,
                 counterpart_source_updated_at=cp_ent.source_updated_at,
+                counterpart_is_parent_event=cp_ent.is_parent_event,
+                counterpart_parent_event_id=cp_ent.parent_event_id,
+                counterpart_event_size=cp_ent.event_size,
+                counterpart_event_scope=cp_ent.event_scope,
+                counterpart_subevent_count=cp_ent.subevent_count,
                 start_time=c.start_time,
                 end_time=c.end_time,
                 effective_at=score.effective_at,
@@ -1369,6 +1484,20 @@ async def _list_entity_connections_paginated_once(
                 sources=merged_sources[:6],
             )
         )
+
+    if entity_type == EntityType.person and counterpart_type == EntityType.event:
+        present_parent_ids = {
+            x.counterpart_id for x in items if x.counterpart_is_parent_event
+        }
+        if present_parent_ids:
+            items = [
+                x
+                for x in items
+                if not (
+                    x.counterpart_parent_event_id is not None
+                    and x.counterpart_parent_event_id in present_parent_ids
+                )
+            ]
 
     if use_article_grouping:
         raw_count = len(items)

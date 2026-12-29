@@ -197,6 +197,17 @@
             </p>
           </div>
 
+          <h3>Parent Event Grouping, Event Size &amp; Scope</h3>
+          <p>
+            Major breaking stories generate dozens of separate sub-events across angles and countries (for example,
+            military action, diplomatic reactions, protests, and parliamentary responses). After embedding active
+            events, <code>precompute</code> runs a two-pass centroid clustering step over active events:
+          </p>
+          <ul>
+            <li><strong>Event size &amp; scope:</strong> every active event is classified by scale (<code>minor</code>, <code>medium</code>, <code>major</code> based on sub-events and mention volume) and geographic reach (<code>local</code>, <code>national</code>, <code>international</code>, <code>global</code> based on country and macro-region spread).</li>
+            <li><strong>Automatic Parent Events (&ge; 10 sub-events):</strong> when at least 10 active sub-events coalesce around the same macro story, the worker creates or incrementally grows a single <strong>Parent</strong> event linked via <code>PART_OF</code> edges, rolling up participating people, sub-events, and deduplicated cross-page publications so feeds display one clear umbrella story instead of fragmented duplicates.</li>
+          </ul>
+
           <h3>Cross-Page Identical Article Grouping</h3>
           <p>
             News wires (PAP, Reuters, AFP, AP, DPA) frequently syndicate the exact same article onto many portals with

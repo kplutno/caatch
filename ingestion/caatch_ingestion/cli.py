@@ -621,6 +621,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pc.add_argument("--max-publications", type=int, default=1000)
     p_pc.add_argument("--limit-event-projections", type=int, default=2000)
     p_pc.add_argument("--limit-person-projections", type=int, default=3000)
+    p_pc.add_argument("--min-parent-subevents", type=int, default=10)
     p_pc.add_argument(
         "--dirty-only",
         action="store_true",
@@ -1194,6 +1195,8 @@ def main(argv: list[str] | None = None) -> int:
                 limit_person_projections=(
                     0 if args.dirty_only else args.limit_person_projections
                 ),
+                group_parent_events=not args.dirty_only,
+                min_parent_subevents=args.min_parent_subevents,
             )
         )
         print(f"Queue items drained  : {pc_stats.queue_items_drained}")
@@ -1202,6 +1205,10 @@ def main(argv: list[str] | None = None) -> int:
             f"Pubs / Evs embedded  : {pc_stats.publications_embedded} / {pc_stats.events_embedded}"
         )
         print(f"Event links created  : {pc_stats.event_links_created}")
+        print(
+            f"Parents / Subevents  : {pc_stats.parent_events_upserted} / {pc_stats.subevents_grouped} "
+            f"(classified={pc_stats.events_classified})"
+        )
         print(f"Event projections    : {pc_stats.event_projections_written}")
         print(f"Person projections   : {pc_stats.person_projections_written}")
         print(f"Smart ranks updated  : {pc_stats.smart_ranks_updated}")

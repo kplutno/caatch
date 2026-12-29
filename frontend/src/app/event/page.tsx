@@ -12,6 +12,7 @@ import { LoadingSpinner } from '../components/LoadingSpinner';
 import {
   EventDetail,
   PaginatedConnectionsResponse,
+  PaginatedEventsResponse,
   WeightedConnection,
 } from '../types';
 import {
@@ -23,6 +24,14 @@ import {
 } from '../lib/format';
 
 const MENTIONS_PAGE_SIZE = 15;
+const SUBEVENTS_PAGE_SIZE = 10;
+
+function formatMetaWord(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const clean = value.trim();
+  if (!clean) return null;
+  return clean[0].toUpperCase() + clean.slice(1).toLowerCase();
+}
 
 function EventDetailContent() {
   const router = useRouter();
@@ -47,6 +56,12 @@ function EventDetailContent() {
   const [isLoadingMentions, setIsLoadingMentions] = useState(Boolean(eventId));
   const [mentionsError, setMentionsError] = useState<string | null>(null);
   const [mentionsReloadTick, setMentionsReloadTick] = useState(0);
+
+  const [subevents, setSubevents] = useState<EventDetail[]>([]);
+  const [subeventsTotal, setSubeventsTotal] = useState(0);
+  const [subeventsPage, setSubeventsPage] = useState(1);
+  const [subeventsTotalPages, setSubeventsTotalPages] = useState(1);
+  const [isLoadingSubevents, setIsLoadingSubevents] = useState(false);
 
   const buildMentionsUrl = useCallback(
     (targetEventId: string, page: number) => {
@@ -153,6 +168,45 @@ function EventDetailContent() {
     };
   }, [eventId, currentPage, mentionsReloadTick, buildMentionsUrl]);
 
+  useEffect(() => {
+    if (!eventId || !event?.is_parent_event) {
+      return;
+    }
+    const controller = new AbortController();
+    let cancelled = false;
+
+    const loadSubevents = async () => {
+      try {
+        const params = new URLSearchParams({
+          page: String(subeventsPage),
+          page_size: String(SUBEVENTS_PAGE_SIZE),
+        });
+        const res = await fetch(
+          `${API_URL}/api/events/${encodeURIComponent(eventId)}/subevents?${params.toString()}`,
+          { signal: controller.signal, cache: 'no-store' }
+        );
+        if (!res.ok) return;
+        const data: PaginatedEventsResponse = await res.json();
+        if (cancelled) return;
+        setSubevents(data.items);
+        setSubeventsTotal(data.total);
+        setSubeventsTotalPages(data.total_pages);
+      } catch {
+        // Non-fatal: mentions still render
+      } finally {
+        if (!cancelled) {
+          setIsLoadingSubevents(false);
+        }
+      }
+    };
+
+    loadSubevents();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [eventId, event?.is_parent_event, subeventsPage]);
+
   const navigateToPage = (nextPage: number) => {
     const params = new URLSearchParams();
     if (eventId) params.set('id', eventId);
@@ -251,8 +305,31 @@ function EventDetailContent() {
           </div>
         ) : (
           <>
-            {/* Event Overview Card: Title + Short Description */}
+            {/* Event Overview Card: Title + Size/Scope/Parent Meta + Short Description */}
             <section className="rounded-lg border border-[#E5E3DD] bg-white px-4 py-4 space-y-2 shadow-[0_1px_2px_rgba(20,20,19,0.03)]">
+              {(event.is_parent_event ||
+                event.event_size ||
+                event.event_scope) && (
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#6B6965]">
+                  {event.is_parent_event && (
+                    <span className="inline-flex items-center h-5 px-1.5 rounded text-[10px] uppercase tracking-wider font-medium leading-none text-[#5E5C57] bg-[#F5F4F0] border border-[#E5E3DD]">
+                      Parent
+                    </span>
+                  )}
+                  <span className="tabular-nums">
+                    {[
+                      formatMetaWord(event.event_size),
+                      formatMetaWord(event.event_scope),
+                      event.is_parent_event && (event.subevent_count || subeventsTotal) > 0
+                        ? `${event.subevent_count || subeventsTotal} sub-events`
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                </div>
+              )}
+
               <div className="flex items-start justify-between gap-3">
                 <h1 className="text-lg font-bold tracking-[-0.025em] text-[#141413] leading-snug">
                   {decodeDisplayText(event.name)}
@@ -263,12 +340,127 @@ function EventDetailContent() {
                   </span>
                 )}
               </div>
+
+              {event.parent_event_id && !event.is_parent_event && (
+                <div className="text-xs text-[#6B6965]">
+                  <span>Parent event: </span>
+                  <Link
+                    href={`/event?id=${encodeURIComponent(event.parent_event_id)}${fromPersonId ? `&from_person=${encodeURIComponent(fromPersonId)}` : ''}`}
+                    className="font-medium text-[#141413] hover:text-[#E54D2E] underline decoration-[#D4D1C9] underline-offset-2 transition-colors"
+                  >
+                    {decodeDisplayText(
+                      event.parent_event_name || 'View parent event'
+                    )}
+                  </Link>
+                </div>
+              )}
+
               {eventSummary && (
                 <p className="text-[13.5px] text-[#3F3E3B] leading-relaxed">
                   {decodeDisplayText(eventSummary)}
                 </p>
               )}
             </section>
+
+            {/* Grouped Sub-events Section (Parent Events only) */}
+            {event.is_parent_event && (
+              <section className="space-y-2.5" aria-label="Sub-events">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-xs font-semibold uppercase tracking-wider text-[#6B6965]">
+                      Sub-events
+                    </h2>
+                    {isLoadingSubevents && (
+                      <LoadingSpinner label="Loading sub-events" />
+                    )}
+                  </div>
+                  {!isLoadingSubevents && subeventsTotal > 0 && (
+                    <span className="text-[11px] tabular-nums text-[#8A8780]">
+                      {subeventsTotal}{' '}
+                      {subeventsTotal === 1 ? 'sub-event' : 'sub-events'}
+                    </span>
+                  )}
+                </div>
+
+                {subevents.length > 0 && (
+                  <ol
+                    className={`rounded-lg border border-[#E5E3DD] bg-white divide-y divide-[#EFECE6] overflow-hidden shadow-[0_1px_2px_rgba(20,20,19,0.03)] transition-opacity ${
+                      isLoadingSubevents ? 'opacity-60' : 'opacity-100'
+                    }`}
+                  >
+                    {subevents.map((sub) => {
+                      const subDate = formatDateSpan(
+                        sub.occurred_at,
+                        sub.ended_at,
+                        false
+                      );
+                      const subHref = `/event?id=${encodeURIComponent(sub.id)}${fromPersonId ? `&from_person=${encodeURIComponent(fromPersonId)}` : ''}`;
+                      return (
+                        <li key={sub.id}>
+                          <Link
+                            href={subHref}
+                            className="group block px-4 py-2.5 hover:bg-[#FAF9F7] focus:outline-none focus:bg-[#FAF9F7] transition-colors"
+                          >
+                            <div className="flex items-baseline justify-between gap-3">
+                              <span className="text-[13px] font-medium text-[#141413] group-hover:text-[#E54D2E] leading-snug transition-colors">
+                                {decodeDisplayText(sub.name)}
+                              </span>
+                              {(subDate || sub.country_code) && (
+                                <span className="text-[11px] tabular-nums text-[#8A8780] shrink-0">
+                                  {[sub.country_code, subDate]
+                                    .filter(Boolean)
+                                    .join(' · ')}
+                                </span>
+                              )}
+                            </div>
+                          </Link>
+                        </li>
+                      );
+                    })}
+                  </ol>
+                )}
+
+                {subeventsTotalPages > 1 && (
+                  <nav
+                    aria-label="Sub-events pagination"
+                    className="pt-0.5 flex items-center justify-between gap-3"
+                  >
+                    <button
+                      type="button"
+                      disabled={subeventsPage <= 1 || isLoadingSubevents}
+                      onClick={() => {
+                        setIsLoadingSubevents(true);
+                        setSubeventsPage((p) => Math.max(1, p - 1));
+                      }}
+                      className="inline-flex items-center h-7 px-2.5 gap-1 rounded-md bg-white hover:bg-[#F3F2EE] disabled:opacity-40 disabled:cursor-not-allowed border border-[#D8D5CD] text-[#141413] text-xs font-medium leading-none cursor-pointer transition-colors"
+                    >
+                      <ChevronLeftIcon className="w-3.5 h-3.5 shrink-0" />
+                      <span>Previous</span>
+                    </button>
+                    <span className="text-xs tabular-nums text-[#6B6965]">
+                      Page {subeventsPage} of {subeventsTotalPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={
+                        subeventsPage >= subeventsTotalPages ||
+                        isLoadingSubevents
+                      }
+                      onClick={() => {
+                        setIsLoadingSubevents(true);
+                        setSubeventsPage((p) =>
+                          Math.min(subeventsTotalPages, p + 1)
+                        );
+                      }}
+                      className="inline-flex items-center h-7 px-2.5 gap-1 rounded-md bg-white hover:bg-[#F3F2EE] disabled:opacity-40 disabled:cursor-not-allowed border border-[#D8D5CD] text-[#141413] text-xs font-medium leading-none cursor-pointer transition-colors"
+                    >
+                      <span>Next</span>
+                      <ChevronRightIcon className="w-3.5 h-3.5 shrink-0" />
+                    </button>
+                  </nav>
+                )}
+              </section>
+            )}
 
             {/* Mentions Section */}
             <section className="space-y-2.5">

@@ -41,6 +41,7 @@ from caatch_ingestion.embeddings import (
     get_default_embedder,
 )
 from caatch_ingestion.ids import connection_uuid
+from caatch_ingestion.parent_events import group_parent_events_sql
 
 PUB_VECTOR_DIM = DEFAULT_EMBEDDING_DIM
 
@@ -146,6 +147,9 @@ class PrecomputeStats:
     publications_embedded: int = 0
     events_embedded: int = 0
     event_links_created: int = 0
+    events_classified: int = 0
+    parent_events_upserted: int = 0
+    subevents_grouped: int = 0
     event_projections_written: int = 0
     person_projections_written: int = 0
     smart_ranks_updated: int = 0
@@ -588,6 +592,17 @@ def _serialize_connection_row(r: dict[str, Any]) -> dict[str, Any]:
         "counterpart_ended_at": _iso(r.get("counterpart_ended_at")),
         "counterpart_published_at": _iso(r.get("counterpart_published_at")),
         "counterpart_source_updated_at": _iso(r.get("counterpart_source_updated_at")),
+        "counterpart_is_parent_event": bool(
+            r.get("counterpart_is_parent_event", False)
+        ),
+        "counterpart_parent_event_id": (
+            str(r["counterpart_parent_event_id"])
+            if r.get("counterpart_parent_event_id") is not None
+            else None
+        ),
+        "counterpart_event_size": r.get("counterpart_event_size"),
+        "counterpart_event_scope": r.get("counterpart_event_scope"),
+        "counterpart_subevent_count": int(r.get("counterpart_subevent_count") or 0),
         "start_time": _iso(r.get("start_time")),
         "end_time": _iso(r.get("end_time")),
         "effective_at": _iso(r.get("effective_at")),
@@ -1017,46 +1032,102 @@ async def precompute_event_mention_projections(
     if not target_eids:
         return 0
 
+    has_parent_col = bool(
+        await conn.fetchval(
+            "SELECT COUNT(*) = 1 FROM information_schema.columns "
+            "WHERE table_name = 'entity' AND column_name = 'parent_event_id'"
+        )
+    )
+
     total_written = 0
     for off in range(0, len(target_eids), 250):
         batch_eids = target_eids[off : off + 250]
-        raw_rows = await conn.fetch(
-            """
-            SELECT
-                c.target_id AS event_id,
-                c.id,
-                c.label,
-                c.description,
-                c.start_time,
-                c.end_time,
-                c.effective_at,
-                c.freshness,
-                c.weight,
-                pub.id AS counterpart_id,
-                pub.name AS counterpart_name,
-                pub.type AS counterpart_type,
-                pub.description AS counterpart_description,
-                pub.url AS counterpart_url,
-                pub.publisher AS counterpart_publisher,
-                pub.country_code AS counterpart_country_code,
-                pub.country_name AS counterpart_country_name,
-                pub.city AS counterpart_city,
-                pub.occurred_at AS counterpart_occurred_at,
-                pub.ended_at AS counterpart_ended_at,
-                pub.published_at AS counterpart_published_at,
-                pub.source_updated_at AS counterpart_source_updated_at
-            FROM connection c
-            JOIN entity pub ON pub.id = c.source_id
-            WHERE c.target_id = ANY($1::uuid[])
-              AND c.source_type = 'publication'
-            ORDER BY c.target_id, c.weight DESC, c.freshness DESC, c.effective_at DESC NULLS LAST, c.id DESC
-            """,
-            batch_eids,
-        )
+        if has_parent_col:
+            # For Parent Events, roll up mentions from both direct links AND all child sub-events
+            raw_rows = await conn.fetch(
+                """
+                WITH target_map AS (
+                    SELECT unnest($1::uuid[]) AS root_event_id, unnest($1::uuid[]) AS member_event_id
+                    UNION ALL
+                    SELECT e.parent_event_id AS root_event_id, e.id AS member_event_id
+                    FROM entity e
+                    WHERE e.parent_event_id = ANY($1::uuid[])
+                )
+                SELECT
+                    tm.root_event_id AS event_id,
+                    c.id,
+                    c.label,
+                    c.description,
+                    c.start_time,
+                    c.end_time,
+                    c.effective_at,
+                    c.freshness,
+                    c.weight,
+                    pub.id AS counterpart_id,
+                    pub.name AS counterpart_name,
+                    pub.type AS counterpart_type,
+                    pub.description AS counterpart_description,
+                    pub.url AS counterpart_url,
+                    pub.publisher AS counterpart_publisher,
+                    pub.country_code AS counterpart_country_code,
+                    pub.country_name AS counterpart_country_name,
+                    pub.city AS counterpart_city,
+                    pub.occurred_at AS counterpart_occurred_at,
+                    pub.ended_at AS counterpart_ended_at,
+                    pub.published_at AS counterpart_published_at,
+                    pub.source_updated_at AS counterpart_source_updated_at
+                FROM target_map tm
+                JOIN connection c ON c.target_id = tm.member_event_id
+                JOIN entity pub ON pub.id = c.source_id
+                WHERE c.source_type = 'publication'
+                ORDER BY tm.root_event_id, c.weight DESC, c.freshness DESC, c.effective_at DESC NULLS LAST, c.id DESC
+                """,
+                batch_eids,
+            )
+        else:
+            raw_rows = await conn.fetch(
+                """
+                SELECT
+                    c.target_id AS event_id,
+                    c.id,
+                    c.label,
+                    c.description,
+                    c.start_time,
+                    c.end_time,
+                    c.effective_at,
+                    c.freshness,
+                    c.weight,
+                    pub.id AS counterpart_id,
+                    pub.name AS counterpart_name,
+                    pub.type AS counterpart_type,
+                    pub.description AS counterpart_description,
+                    pub.url AS counterpart_url,
+                    pub.publisher AS counterpart_publisher,
+                    pub.country_code AS counterpart_country_code,
+                    pub.country_name AS counterpart_country_name,
+                    pub.city AS counterpart_city,
+                    pub.occurred_at AS counterpart_occurred_at,
+                    pub.ended_at AS counterpart_ended_at,
+                    pub.published_at AS counterpart_published_at,
+                    pub.source_updated_at AS counterpart_source_updated_at
+                FROM connection c
+                JOIN entity pub ON pub.id = c.source_id
+                WHERE c.target_id = ANY($1::uuid[])
+                  AND c.source_type = 'publication'
+                ORDER BY c.target_id, c.weight DESC, c.freshness DESC, c.effective_at DESC NULLS LAST, c.id DESC
+                """,
+                batch_eids,
+            )
         by_event: dict[uuid.UUID, list[dict[str, Any]]] = defaultdict(list)
+        seen_pub_per_ev: dict[uuid.UUID, set[uuid.UUID]] = defaultdict(set)
         for r in raw_rows:
-            if len(by_event[r["event_id"]]) < 200:
-                by_event[r["event_id"]].append(dict(r))
+            ev_key = r["event_id"]
+            pub_key = r["counterpart_id"]
+            if pub_key in seen_pub_per_ev[ev_key]:
+                continue
+            if len(by_event[ev_key]) < 250:
+                seen_pub_per_ev[ev_key].add(pub_key)
+                by_event[ev_key].append(dict(r))
 
         proj_eids: list[uuid.UUID] = []
         proj_ranks: list[int] = []
@@ -1132,6 +1203,23 @@ async def precompute_person_feed_projections(
     if not target_pids:
         return 0, 0
 
+    has_parent_cols = bool(
+        await conn.fetchval(
+            "SELECT COUNT(*) = 5 FROM information_schema.columns "
+            "WHERE table_name = 'entity' AND column_name IN "
+            "('is_parent_event', 'parent_event_id', 'event_size', 'event_scope', 'subevent_count')"
+        )
+    )
+    parent_select_sql = (
+        ", e.is_parent_event AS counterpart_is_parent_event"
+        ", e.parent_event_id AS counterpart_parent_event_id"
+        ", e.event_size AS counterpart_event_size"
+        ", e.event_scope AS counterpart_event_scope"
+        ", e.subevent_count AS counterpart_subevent_count"
+        if has_parent_cols
+        else ""
+    )
+
     projections_written = 0
     smart_ranks_updated = 0
 
@@ -1159,9 +1247,9 @@ async def precompute_person_feed_projections(
         for r in bd_rows:
             breakdowns[r["anchor_id"]][str(r["cp_type"])] = int(r["cnt"])
 
-        # 2. Top 40 candidate events per person in 1 windowed query
+        # 2. Top 60 candidate events per person in 1 windowed query
         ev_rows = await conn.fetch(
-            """
+            f"""
             WITH ranked AS (
                 SELECT
                     c.source_id AS person_id,
@@ -1191,9 +1279,10 @@ async def precompute_person_feed_projections(
                 e.country_name AS counterpart_country_name, e.city AS counterpart_city,
                 e.occurred_at AS counterpart_occurred_at, e.ended_at AS counterpart_ended_at,
                 e.published_at AS counterpart_published_at, e.source_updated_at AS counterpart_source_updated_at
+                {parent_select_sql}
             FROM ranked r
             JOIN entity e ON e.id = r.event_id
-            WHERE r.rn <= 40
+            WHERE r.rn <= 60
             """,
             batch_pids,
         )
@@ -1210,10 +1299,29 @@ async def precompute_person_feed_projections(
 
         for pid in batch_pids:
             cands = by_person.get(pid, [])
-            ranked_all = _rank_events_mmr(cands)
+            # Collapse child sub-events when their Parent Event is already linked to this person
+            present_parent_ids = {
+                c["counterpart_id"]
+                for c in cands
+                if c.get("counterpart_is_parent_event")
+            }
+            primary_cands: list[dict[str, Any]] = []
+            suppressed_cands: list[dict[str, Any]] = []
+            for c in cands:
+                peid = c.get("counterpart_parent_event_id")
+                if peid is not None and peid in present_parent_ids:
+                    suppressed_cands.append(c)
+                else:
+                    primary_cands.append(c)
+
+            ranked_all = _rank_events_mmr(primary_cands)
             for item_dict, score_val in ranked_all:
                 conn_rank_ids.append(item_dict["id"])
                 conn_rank_scores.append(score_val)
+            # Push folded child sub-events cleanly below primary/parent events in SQL ordering
+            for sup in suppressed_cands:
+                conn_rank_ids.append(sup["id"])
+                conn_rank_scores.append(0.0001)
 
             fresh_only = [
                 item_dict
@@ -1285,6 +1393,8 @@ async def run_ingestion_precompute(
     max_publications: int = 1000,
     limit_event_projections: int = 2000,
     limit_person_projections: int = 3000,
+    group_parent_events: bool = True,
+    min_parent_subevents: int = 10,
     embedder: EmbeddingProvider | None = None,
 ) -> PrecomputeStats:
     """Execute one offline/nearline precomputation pass directly from `caatch-ingestion`."""
@@ -1377,6 +1487,23 @@ async def run_ingestion_precompute(
             queued_event_ids.update(te)
             queued_person_ids.update(tp)
 
+        events_classified = 0
+        parent_events_upserted = 0
+        subevents_grouped = 0
+        if group_parent_events and cluster_unembedded:
+            enc_for_parents = embedder or get_default_embedder()
+            p_stats, p_touched_events, p_touched_people = await group_parent_events_sql(
+                conn,
+                event_vector_version=enc_for_parents.event_vector_version,
+                lookback_hours=max(lookback_hours, 120.0),
+                min_parent_subevents=min_parent_subevents,
+            )
+            events_classified = p_stats.events_classified
+            parent_events_upserted = p_stats.parent_events_upserted
+            subevents_grouped = p_stats.subevents_linked
+            queued_event_ids.update(p_touched_events)
+            queued_person_ids.update(p_touched_people)
+
         ev_proj_written = 0
         person_proj_written = 0
         smart_ranks = 0
@@ -1420,6 +1547,9 @@ async def run_ingestion_precompute(
             publications_embedded=pubs_emb,
             events_embedded=evs_emb,
             event_links_created=links_created,
+            events_classified=events_classified,
+            parent_events_upserted=parent_events_upserted,
+            subevents_grouped=subevents_grouped,
             event_projections_written=ev_proj_written,
             person_projections_written=person_proj_written,
             smart_ranks_updated=smart_ranks,

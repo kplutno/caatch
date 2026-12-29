@@ -37,6 +37,11 @@ export interface WeightedConnection {
   counterpart_ended_at?: string | null;
   counterpart_published_at?: string | null;
   counterpart_source_updated_at?: string | null;
+  counterpart_is_parent_event?: boolean;
+  counterpart_parent_event_id?: string | null;
+  counterpart_event_size?: 'minor' | 'medium' | 'major' | string | null;
+  counterpart_event_scope?: 'local' | 'national' | 'international' | 'global' | string | null;
+  counterpart_subevent_count?: number;
   start_time?: string | null;
   end_time?: string | null;
   effective_at?: string | null;
@@ -116,11 +121,26 @@ export interface EventDetail {
   external_id?: string | null;
   is_fictional?: boolean;
   is_journalist?: boolean;
+  is_parent_event?: boolean;
+  parent_event_id?: string | null;
+  parent_event_name?: string | null;
+  event_size?: 'minor' | 'medium' | 'major' | string | null;
+  event_scope?: 'local' | 'national' | 'international' | 'global' | string | null;
+  subevent_count?: number;
   media_leaning?: string | null;
   media_reliability?: number | null;
   origin?: string;
   connection_count?: number;
+  relevance_score?: number;
   sources?: SourceLink[];
+}
+
+export interface PaginatedEventsResponse {
+  items: EventDetail[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
 }
 
 export type EntityDetail = EventDetail;

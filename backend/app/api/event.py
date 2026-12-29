@@ -1,21 +1,25 @@
+import math
 import uuid
 from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
+from sqlalchemy import and_, func
+from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api._entity_crud import (
     SortOrder,
     create_typed_entity,
     delete_typed_entity,
+    get_typed_entity,
     get_typed_entity_detail,
     list_entity_connections_paginated,
     list_typed_entities,
     update_typed_entity,
 )
 from app.database import get_session
-from app.models.entity import EntityType
+from app.models.entity import Entity, EntityType
 from app.models.event import EventCreate, EventRead
 from app.models.pagination import PaginatedResponse
 from app.models.person import WeightedConnectionRead
@@ -84,6 +88,48 @@ async def read_event(
         EventRead,
         "Event",
         include_sources=include_sources,
+    )
+
+
+@router.get(
+    "/{event_id}/subevents",
+    response_model=PaginatedResponse[EventRead],
+)
+async def read_event_subevents(
+    event_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=15, ge=1, le=100),
+):
+    """Return SQL-paginated child sub-events grouped under a Parent Event."""
+    await get_typed_entity(session, EntityType.event, event_id, "Event")
+    cond = and_(
+        col(Entity.type) == EntityType.event,
+        col(Entity.parent_event_id) == event_id,
+    )
+    total = int(
+        (await session.exec(select(func.count()).select_from(Entity).where(cond))).one()
+    )
+    offset = (page - 1) * page_size
+    rows = (
+        await session.exec(
+            select(Entity)
+            .where(cond)
+            .order_by(
+                col(Entity.relevance_score).desc(),
+                col(Entity.occurred_at).desc().nulls_last(),
+                col(Entity.id).desc(),
+            )
+            .offset(offset)
+            .limit(page_size)
+        )
+    ).all()
+    return PaginatedResponse(
+        items=[EventRead.model_validate(r) for r in rows],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=max(1, math.ceil(total / page_size)),
     )
 
 

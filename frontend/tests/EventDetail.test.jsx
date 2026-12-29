@@ -231,4 +231,69 @@ describe('EventDetailPage', () => {
       ).toBeInTheDocument();
     });
   });
+
+  it('renders Parent badge, size/scope metadata, and clickable Sub-events list for Parent Events', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((url) => {
+        const s = String(url);
+        if (s.includes('/subevents')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () =>
+              Promise.resolve({
+                items: [
+                  {
+                    id: 'sub-1',
+                    name: 'World leaders condemn US strike on Cuba',
+                    type: 'event',
+                    country_code: 'GB',
+                    occurred_at: '2026-12-29T10:30:00',
+                  },
+                ],
+                total: 12,
+                page: 1,
+                page_size: 10,
+                total_pages: 2,
+              }),
+          });
+        }
+        if (s.includes('/publications')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve(MENTIONS_PAGE),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              ...EVENT_DETAIL,
+              name: 'US Military Strikes on Cuba',
+              is_parent_event: true,
+              event_size: 'major',
+              event_scope: 'global',
+              subevent_count: 12,
+            }),
+        });
+      })
+    );
+
+    render(<EventDetailPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Parent')).toBeInTheDocument();
+      expect(
+        screen.getByText('Major · Global · 12 sub-events')
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole('link', {
+          name: /World leaders condemn US strike on Cuba/i,
+        })
+      ).toHaveAttribute('href', '/event?id=sub-1&from_person=p-1');
+    });
+  });
 });
