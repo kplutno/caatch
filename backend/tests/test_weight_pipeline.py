@@ -102,8 +102,16 @@ async def test_link_weight_pipeline_persists_pair_weights_and_supports_increment
     }
     assert conns_after[c_attend["id"]]["weight"] > w_attend_base
 
-    # Person's relevance_score matches the persisted weight of their link
+    # Person's relevance_score reflects the category-saturated + trending rollup of their link
+    from app.services.freshness import compute_entity_relevance_score
+
+    w_after = conns_after[c_attend["id"]]["weight"]
     person_data = (await client.get(f"/api/persons/{pid}")).json()
-    assert person_data["relevance_score"] == pytest.approx(
-        conns_after[c_attend["id"]]["weight"]
+    expected_score = compute_entity_relevance_score(
+        event_weight_sum=w_after,
+        mention_weight_sum=0.0,
+        structural_weight_sum=0.0,
+        weight_24h=w_after,
+        weight_14d=w_after,
     )
+    assert person_data["relevance_score"] == pytest.approx(expected_score, rel=1e-3)

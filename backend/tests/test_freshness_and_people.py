@@ -6,7 +6,11 @@ from httpx import AsyncClient
 
 from app.models.connection import Connection, ConnectionLabel
 from app.models.entity import Entity, EntityType
-from app.services.freshness import evaluate_connection_freshness
+from app.services.freshness import (
+    compute_entity_relevance_score,
+    compute_provenance_multiplier,
+    evaluate_connection_freshness,
+)
 
 
 def test_freshness_policy_weights_recent_event_heavier_than_old_event() -> None:
@@ -47,12 +51,127 @@ def test_freshness_policy_weights_recent_event_heavier_than_old_event() -> None:
     )
     s_old = evaluate_connection_freshness(person, c_old, old_ev, now=now)
 
-    # Exponential hour curve (e^2 - 1)/(e^(x/24 + 2) - 1): today ~ 0.96, 24h ~ 0.37, 1945 ~ 0.05
-    assert s_today.freshness > 0.90
-    assert 0.30 < s_yesterday.freshness < 0.45
-    assert s_old.freshness <= 0.06
-    assert s_today.weight > s_yesterday.weight * 2
-    assert s_today.weight > s_old.weight * 10
+    # Dual-horizon curve (18h fast + 168h weekly) with neutral reliability prior (0.822):
+    # 1h ~ 0.79, 24h ~ 0.44, 1945 ~ 0.03
+    assert s_today.freshness > 0.75
+    assert 0.35 < s_yesterday.freshness < 0.55
+    assert s_old.freshness <= 0.05
+    assert s_today.weight > s_yesterday.weight * 1.5
+    assert s_today.weight > s_old.weight * 15
+
+
+def test_dual_horizon_preserves_weekly_summits_and_fixes_unrated_domain_prior() -> None:
+    now = datetime(2026, 12, 29, 12, 0, 0)
+    person = Entity(id=uuid.uuid4(), type=EntityType.person, name="Donald Tusk")
+    three_day_ev = Entity(
+        id=uuid.uuid4(),
+        type=EntityType.event,
+        name="EU Council Summit",
+        occurred_at=datetime(2026, 12, 26, 12, 0, 0),
+    )
+    conn = Connection(
+        source_id=person.id, target_id=three_day_ev.id, label=ConnectionLabel.ATTENDED
+    )
+
+    # 3-day-old summit stays well above the 0.18 weekly preview threshold
+    s_rated = evaluate_connection_freshness(
+        person, conn, three_day_ev, now=now, source_count=2, avg_reliability=0.84
+    )
+    s_unrated = evaluate_connection_freshness(
+        person, conn, three_day_ev, now=now, source_count=2, avg_reliability=None
+    )
+    s_tabloid = evaluate_connection_freshness(
+        person, conn, three_day_ev, now=now, source_count=2, avg_reliability=0.35
+    )
+
+    assert s_rated.freshness > 0.25
+    # Rated mainstream newsroom (0.84) MUST outscore unrated blog (None -> 0.62 prior) > tabloid (0.35)
+    assert s_rated.freshness > s_unrated.freshness > s_tabloid.freshness
+    assert s_rated.weight > s_unrated.weight > s_tabloid.weight
+
+
+def test_post_mortem_fictional_and_structural_saturation_prevent_ranking_distortion() -> (
+    None
+):
+    now = datetime(2026, 12, 29, 12, 0, 0)
+    living = Entity(id=uuid.uuid4(), type=EntityType.person, name="Living Leader")
+    deceased = Entity(
+        id=uuid.uuid4(),
+        type=EntityType.person,
+        name="Historical Figure",
+        ended_at=datetime(2016, 11, 25),
+    )
+    modern_ev = Entity(
+        id=uuid.uuid4(),
+        type=EntityType.event,
+        name="2026 Diplomatic News",
+        occurred_at=datetime(2026, 12, 29, 10, 0, 0),
+    )
+    c_living = Connection(
+        source_id=living.id, target_id=modern_ev.id, label=ConnectionLabel.ATTENDED
+    )
+    c_deceased = Connection(
+        source_id=deceased.id, target_id=modern_ev.id, label=ConnectionLabel.ATTENDED
+    )
+    s_living = evaluate_connection_freshness(living, c_living, modern_ev, now=now)
+    s_deceased = evaluate_connection_freshness(deceased, c_deceased, modern_ev, now=now)
+    assert s_deceased.weight < s_living.weight * 0.30
+
+    # Backbench MP with 8 ongoing committees (structural_w ~ 2.4) MUST score far below
+    # an active minister with 5 recent events (event_w ~ 6.5)
+    backbench_score = compute_entity_relevance_score(
+        event_weight_sum=0.25,
+        mention_weight_sum=0.0,
+        structural_weight_sum=2.5,
+    )
+    minister_score = compute_entity_relevance_score(
+        event_weight_sum=6.5,
+        mention_weight_sum=4.0,
+        structural_weight_sum=0.5,
+        weight_24h=3.0,
+        weight_14d=5.0,
+    )
+    assert backbench_score < 2.5
+    assert minister_score > backbench_score * 4
+
+    # Trending burst velocity boosts an entity spiking today vs steady stale baseline
+    steady = compute_entity_relevance_score(
+        event_weight_sum=12.0,
+        mention_weight_sum=6.0,
+        structural_weight_sum=1.0,
+        weight_24h=0.0,
+        weight_14d=12.0,
+    )
+    spiking = compute_entity_relevance_score(
+        event_weight_sum=12.0,
+        mention_weight_sum=6.0,
+        structural_weight_sum=1.0,
+        weight_24h=8.0,
+        weight_14d=12.0,
+    )
+    assert spiking > steady * 1.15
+
+    # Fictional dampener lowers default public-affairs ranking cleanly
+    fictional = compute_entity_relevance_score(
+        event_weight_sum=12.0,
+        mention_weight_sum=6.0,
+        structural_weight_sum=1.0,
+        is_fictional=True,
+    )
+    assert fictional == pytest.approx(steady * 0.35, rel=1e-3)
+
+    # Distinct-outlet & multi-country reach boost outperforms single-domain syndication
+    syndicated = compute_provenance_multiplier(
+        10, avg_reliability=0.85, distinct_outlets=1, distinct_countries=1
+    )
+    diverse = compute_provenance_multiplier(
+        10,
+        avg_reliability=0.85,
+        distinct_outlets=6,
+        spectrum_buckets=3,
+        distinct_countries=3,
+    )
+    assert diverse > syndicated * 1.25
 
 
 def test_ongoing_org_membership_scores_heavier_than_ended_membership() -> None:
@@ -79,9 +198,9 @@ def test_ongoing_org_membership_scores_heavier_than_ended_membership() -> None:
     s_ended = evaluate_connection_freshness(alive_person, c_ended, org, now=now)
 
     assert s_ongoing.is_ongoing is True
-    assert s_ongoing.freshness == 1.0
+    assert s_ongoing.freshness == pytest.approx(0.42, rel=1e-3)
     assert s_ended.is_ongoing is False
-    assert s_ongoing.weight > s_ended.weight
+    assert s_ongoing.weight > s_ended.weight * 3
 
 
 @pytest.mark.asyncio

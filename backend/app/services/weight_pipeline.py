@@ -20,7 +20,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, func, or_, text, tuple_, union_all
+from sqlalchemy import and_, case, func, or_, text, tuple_, union_all
+from sqlalchemy import select as sa_select
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -30,9 +31,13 @@ from app.models.media import MediaOutlet
 from app.models.source import SourceReference
 from app.services.cache import invalidate_entity_caches
 from app.services.db_resilience import run_with_db_retry
-from app.services.freshness import evaluate_connection_freshness
+from app.services.freshness import (
+    compute_entity_relevance_score,
+    evaluate_connection_freshness,
+)
 from app.services.media_registry import (
     build_outlet_lookup,
+    extract_domain,
     resolve_outlet,
     spectrum_bucket,
 )
@@ -109,17 +114,26 @@ async def _aggregate_entity_scores_from_links(
     session: AsyncSession,
     entity_ids: Sequence[uuid.UUID] | None = None,
     *,
+    now: datetime | None = None,
     batch_size: int = 500,
     commit_per_chunk: bool = False,
 ) -> int:
-    """Recompute entity `connection_count` and `relevance_score` from persisted link weights."""
+    """Recompute entity `connection_count` and category-saturated `relevance_score`."""
+    ref_now = (now or datetime.now(UTC)).replace(tzinfo=None)
+    cutoff_24h = ref_now - timedelta(hours=24)
+    cutoff_14d = ref_now - timedelta(days=14)
+
     out_edges: Any = select(
         col(Connection.source_id).label("eid"),
+        col(Connection.label).label("lbl"),
         col(Connection.weight).label("w"),
+        col(Connection.effective_at).label("eff_at"),
     )
     in_edges: Any = select(
         col(Connection.target_id).label("eid"),
+        col(Connection.label).label("lbl"),
         col(Connection.weight).label("w"),
+        col(Connection.effective_at).label("eff_at"),
     )
     if entity_ids is not None:
         id_list = list(dict.fromkeys(entity_ids))
@@ -129,16 +143,100 @@ async def _aggregate_entity_scores_from_links(
         in_edges = in_edges.where(col(Connection.target_id).in_(id_list))
 
     all_edges = union_all(out_edges, in_edges).subquery()
-    agg_stmt = select(
+    is_news_lbl = all_edges.c.lbl.in_(
+        [ConnectionLabel.ATTENDED.value, ConnectionLabel.MENTIONS.value]
+    )
+    agg_stmt = sa_select(
         all_edges.c.eid,
         func.count().label("cc"),
-        func.coalesce(func.sum(all_edges.c.w), 0.0).label("rs"),
+        func.coalesce(
+            func.sum(
+                case(
+                    (all_edges.c.lbl == ConnectionLabel.ATTENDED.value, all_edges.c.w),
+                    else_=0.0,
+                )
+            ),
+            0.0,
+        ).label("ev_w"),
+        func.coalesce(
+            func.sum(
+                case(
+                    (all_edges.c.lbl == ConnectionLabel.MENTIONS.value, all_edges.c.w),
+                    else_=0.0,
+                )
+            ),
+            0.0,
+        ).label("men_w"),
+        func.coalesce(
+            func.sum(
+                case(
+                    (
+                        all_edges.c.lbl.in_(
+                            [
+                                ConnectionLabel.MEMBER_OF.value,
+                                ConnectionLabel.LOCATED_IN.value,
+                            ]
+                        ),
+                        all_edges.c.w,
+                    ),
+                    else_=0.0,
+                )
+            ),
+            0.0,
+        ).label("struct_w"),
+        func.coalesce(
+            func.sum(
+                case(
+                    (
+                        and_(
+                            is_news_lbl,
+                            all_edges.c.eff_at.is_not(None),
+                            all_edges.c.eff_at >= cutoff_24h,
+                        ),
+                        all_edges.c.w,
+                    ),
+                    else_=0.0,
+                )
+            ),
+            0.0,
+        ).label("w_24h"),
+        func.coalesce(
+            func.sum(
+                case(
+                    (
+                        and_(
+                            is_news_lbl,
+                            all_edges.c.eff_at.is_not(None),
+                            all_edges.c.eff_at >= cutoff_14d,
+                        ),
+                        all_edges.c.w,
+                    ),
+                    else_=0.0,
+                )
+            ),
+            0.0,
+        ).label("w_14d"),
     ).group_by(all_edges.c.eid)
 
-    agg_rows = (await session.exec(agg_stmt)).all()
-    score_map: dict[uuid.UUID, tuple[int, float]] = {
-        row[0]: (int(row[1]), round(float(row[2]), 4)) for row in agg_rows
-    }
+    agg_rows = (await session.execute(agg_stmt)).all()
+
+    # Load fictional entity IDs once so default public-affairs ranking applies the fictional prior
+    fic_stmt = select(col(Entity.id)).where(col(Entity.is_fictional).is_(True))
+    if entity_ids is not None:
+        fic_stmt = fic_stmt.where(col(Entity.id).in_(list(dict.fromkeys(entity_ids))))
+    fictional_ids: set[uuid.UUID] = set((await session.exec(fic_stmt)).all())
+
+    score_map: dict[uuid.UUID, tuple[int, float]] = {}
+    for eid, cc, ev_w, men_w, struct_w, w_24h, w_14d in agg_rows:
+        score = compute_entity_relevance_score(
+            event_weight_sum=float(ev_w),
+            mention_weight_sum=float(men_w),
+            structural_weight_sum=float(struct_w),
+            weight_24h=float(w_24h),
+            weight_14d=float(w_14d),
+            is_fictional=eid in fictional_ids,
+        )
+        score_map[eid] = (int(cc), score)
 
     if entity_ids is not None:
         target_ids = list(dict.fromkeys(entity_ids))
@@ -350,8 +448,13 @@ async def run_link_weight_pipeline(
             src_counts: dict[uuid.UUID, int] = {}
             src_rel_sums: dict[uuid.UUID, list[float]] = {}
             src_buckets: dict[uuid.UUID, set[str]] = {}
+            src_domains: dict[uuid.UUID, set[str]] = {}
+            src_countries: dict[uuid.UUID, set[str]] = {}
             for tid, url, sname in src_rows:
                 src_counts[tid] = src_counts.get(tid, 0) + 1
+                dom = extract_domain(str(url) if url else None)
+                if dom:
+                    src_domains.setdefault(tid, set()).add(dom)
                 if outlets_by_domain:
                     outlet = resolve_outlet(
                         str(url) if url else None,
@@ -363,6 +466,10 @@ async def run_link_weight_pipeline(
                         src_rel_sums.setdefault(tid, []).append(
                             float(outlet.reliability_score)
                         )
+                        if outlet.country_code:
+                            src_countries.setdefault(tid, set()).add(
+                                outlet.country_code
+                            )
                         bkt = spectrum_bucket(
                             str(
                                 getattr(
@@ -375,35 +482,43 @@ async def run_link_weight_pipeline(
                         if bkt:
                             src_buckets.setdefault(tid, set()).add(bkt)
 
-            # Gather Publication -[MENTIONS]-> target_event ratings so event links
-            # inherit source reliability & cross-spectrum corroboration from citing articles
+            # Gather Publication -[MENTIONS]-> target_event ratings & outlet diversity so
+            # event links inherit source reliability, cross-spectrum & multi-country reach
             event_ids = [
                 e.id for e in ents if str(getattr(e.type, "value", e.type)) == "event"
             ]
             event_rel_sums: dict[uuid.UUID, list[float]] = {}
             event_buckets: dict[uuid.UUID, set[str]] = {}
+            event_domains: dict[uuid.UUID, set[str]] = {}
+            event_countries: dict[uuid.UUID, set[str]] = {}
             if event_ids:
                 pub_rows = (
-                    await session.exec(
-                        select(
+                    await session.execute(
+                        sa_select(
                             col(Connection.target_id),
                             col(Entity.media_reliability),
                             col(Entity.media_leaning),
+                            col(Entity.url),
+                            col(Entity.country_code),
                         )
                         .join(Entity, col(Entity.id) == col(Connection.source_id))
                         .where(
                             (col(Connection.label) == ConnectionLabel.MENTIONS.value)
                             & (col(Connection.target_id).in_(event_ids))
-                            & (col(Entity.media_reliability).is_not(None))
                         )
                     )
                 ).all()
-                for ev_id, pub_rel, pub_lean in pub_rows:
+                for ev_id, pub_rel, pub_lean, pub_url, pub_cc in pub_rows:
                     if pub_rel is not None:
                         event_rel_sums.setdefault(ev_id, []).append(float(pub_rel))
                     bkt = spectrum_bucket(str(pub_lean) if pub_lean else None)
                     if bkt:
                         event_buckets.setdefault(ev_id, set()).add(bkt)
+                    dom = extract_domain(str(pub_url) if pub_url else None)
+                    if dom:
+                        event_domains.setdefault(ev_id, set()).add(dom)
+                    if pub_cc:
+                        event_countries.setdefault(ev_id, set()).add(str(pub_cc))
 
             updates: list[
                 tuple[uuid.UUID, float, float, datetime, str, str, datetime | None]
@@ -416,21 +531,32 @@ async def run_link_weight_pipeline(
                     continue
                 rels = list(src_rel_sums.get(conn.id, ()))
                 buckets = set(src_buckets.get(conn.id, ()))
-                if conn.target_id in event_rel_sums:
-                    rels.extend(event_rel_sums[conn.target_id])
+                domains = set(src_domains.get(conn.id, ()))
+                countries = set(src_countries.get(conn.id, ()))
+                if conn.target_id in event_domains or conn.target_id in event_rel_sums:
+                    rels.extend(event_rel_sums.get(conn.target_id, ()))
                     buckets.update(event_buckets.get(conn.target_id, ()))
-                elif conn.source_id in event_rel_sums:
-                    rels.extend(event_rel_sums[conn.source_id])
+                    domains.update(event_domains.get(conn.target_id, ()))
+                    countries.update(event_countries.get(conn.target_id, ()))
+                elif (
+                    conn.source_id in event_domains or conn.source_id in event_rel_sums
+                ):
+                    rels.extend(event_rel_sums.get(conn.source_id, ()))
                     buckets.update(event_buckets.get(conn.source_id, ()))
+                    domains.update(event_domains.get(conn.source_id, ()))
+                    countries.update(event_countries.get(conn.source_id, ()))
                 avg_rel = (sum(rels) / len(rels)) if rels else None
+                raw_src_count = src_counts.get(conn.id, 0) + len(rels)
                 score = evaluate_connection_freshness(
                     src_ent,
                     conn,
                     dst_ent,
                     now=ref_now,
-                    source_count=src_counts.get(conn.id, 0) + len(rels),
+                    source_count=raw_src_count,
                     avg_reliability=avg_rel,
                     spectrum_buckets=len(buckets),
+                    distinct_outlets=len(domains) if domains else raw_src_count,
+                    distinct_countries=len(countries),
                 )
                 eff_at = score.effective_at or (
                     conn.end_time
@@ -481,12 +607,17 @@ async def run_link_weight_pipeline(
     # Roll up entity connection_count & relevance_score from persisted link weights
     if mode == "full" and label is None:
         entities_updated = await _aggregate_entity_scores_from_links(
-            session, None, batch_size=effective_batch_size, commit_per_chunk=commit
+            session,
+            None,
+            now=ref_now,
+            batch_size=effective_batch_size,
+            commit_per_chunk=commit,
         )
     elif touched_entities:
         entities_updated = await _aggregate_entity_scores_from_links(
             session,
             list(touched_entities),
+            now=ref_now,
             batch_size=effective_batch_size,
             commit_per_chunk=commit,
         )

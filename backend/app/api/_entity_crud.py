@@ -582,6 +582,10 @@ async def _list_typed_entities_once(
             if dynamic_connections:
                 items_list.sort(
                     key=lambda x: (
+                        round(
+                            0.65 * x.freshness + 0.35 * min(1.0, x.weight / 2.0),
+                            4,
+                        ),
                         x.freshness,
                         x.weight,
                         x.effective_at or datetime.min,
@@ -589,7 +593,9 @@ async def _list_typed_entities_once(
                     ),
                     reverse=True,
                 )
-                fresh_items = [x for x in items_list if x.freshness >= 0.15]
+                # Under the dual-horizon curve, freshness >= 0.18 cleanly covers ~7 days
+                # of recent news while filtering out archival/historical items to the fallback cap.
+                fresh_items = [x for x in items_list if x.freshness >= 0.18]
                 if fresh_items:
                     top_conns_by_id[eid] = fresh_items[:max_connections_per_entity]
                 else:
