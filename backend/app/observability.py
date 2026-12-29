@@ -111,17 +111,28 @@ class _AsyncLogstashShipper:
         await self._client.aclose()
 
 
-_shipper: _AsyncLogstashShipper | None = None
+class _ShipperRegistry:
+    """Lazily manages a single HTTP Logstash shipper keyed by URL without globals."""
+
+    def __init__(self) -> None:
+        self._url: str = ""
+        self._shipper: _AsyncLogstashShipper | None = None
+
+    def get(self) -> _AsyncLogstashShipper | None:
+        url = os.getenv("LOGSTASH_HTTP_URL", "").strip()
+        if not url:
+            return None
+        if self._shipper is None or self._url != url:
+            self._url = url
+            self._shipper = _AsyncLogstashShipper(url)
+        return self._shipper
+
+
+_shipper_registry = _ShipperRegistry()
 
 
 def _get_shipper() -> _AsyncLogstashShipper | None:
-    global _shipper
-    url = os.getenv("LOGSTASH_HTTP_URL", "").strip()
-    if not url:
-        return None
-    if _shipper is None:
-        _shipper = _AsyncLogstashShipper(url)
-    return _shipper
+    return _shipper_registry.get()
 
 
 def _schedule_ship(event: dict[str, Any]) -> None:

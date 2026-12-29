@@ -205,4 +205,36 @@ describe('PersonDetailPage', () => {
     // Entity type badge remains hidden when filtered to Publications tab
     expect(screen.queryByText('Publication')).not.toBeInTheDocument();
   });
+
+  it('prefetches tab connections on hover without duplicate requests', async () => {
+    const user = userEvent.setup();
+    render(<PersonDetailPage />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText('European Council Summit 2025')
+      ).toBeInTheDocument();
+    });
+
+    const eventsTab = screen.getByRole('tab', { name: 'Events' });
+    await user.hover(eventsTab);
+
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith(
+        expect.stringContaining(
+          '/api/persons/p-1/connections?page=1&page_size=15&include_sources=true&entity_type=event'
+        )
+      );
+    });
+
+    const eventFetchesAfterFirstHover = global.fetch.mock.calls.filter(([u]) =>
+      String(u).includes('entity_type=event')
+    ).length;
+    await user.unhover(eventsTab);
+    await user.hover(eventsTab);
+    const eventFetchesAfterSecondHover = global.fetch.mock.calls.filter(([u]) =>
+      String(u).includes('entity_type=event')
+    ).length;
+    expect(eventFetchesAfterSecondHover).toBe(eventFetchesAfterFirstHover);
+  });
 });

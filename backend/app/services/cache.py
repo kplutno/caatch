@@ -1,4 +1,4 @@
-"""Lightweight bounded TTL cache for expensive read-path SQL aggregations (e.g. COUNT(*))."""
+"""Lightweight bounded TTL caches & mutation tracking for fast read-path queries."""
 
 import time
 from collections import OrderedDict
@@ -40,13 +40,44 @@ class TTLCache:
         return len(self._store)
 
 
-entity_count_cache = TTLCache(max_size=2048, default_ttl_seconds=30.0)
-connection_count_cache = TTLCache(max_size=4096, default_ttl_seconds=30.0)
+class _MutationClock:
+    """Tracks the timestamp of the most recent local API mutation."""
+
+    def __init__(self) -> None:
+        self._last_monotonic: float = 0.0
+
+    def record(self) -> None:
+        self._last_monotonic = time.monotonic()
+
+    def is_quiet_for(self, grace_seconds: float) -> bool:
+        if self._last_monotonic <= 0.0:
+            return True
+        return (time.monotonic() - self._last_monotonic) >= grace_seconds
+
+
+entity_count_cache = TTLCache(max_size=2048, default_ttl_seconds=60.0)
+connection_count_cache = TTLCache(max_size=4096, default_ttl_seconds=60.0)
+denorm_status_cache = TTLCache(max_size=4096, default_ttl_seconds=120.0)
+connection_page_cache = TTLCache(max_size=1024, default_ttl_seconds=15.0)
 admin_dashboard_cache = TTLCache(max_size=64, default_ttl_seconds=30.0)
+_mutation_clock = _MutationClock()
+
+
+def can_use_bounded_staleness_read(*, grace_seconds: float = 5.0) -> bool:
+    """Return True when no local API mutation happened within `grace_seconds`.
+
+    Allows read-only CockroachDB endpoints to use `AS OF SYSTEM TIME '-1s'` to
+    bypass active background write intents (ingestion / weight refresh) while
+    preserving strict read-your-own-writes immediately after API mutations.
+    """
+    return _mutation_clock.is_quiet_for(grace_seconds)
 
 
 def invalidate_entity_caches() -> None:
-    """Invalidate all cached COUNT(*) totals and admin snapshots after mutations/pipelines."""
+    """Invalidate all cached read-path snapshots & counts after mutations/pipelines."""
+    _mutation_clock.record()
     entity_count_cache.clear()
     connection_count_cache.clear()
+    denorm_status_cache.clear()
+    connection_page_cache.clear()
     admin_dashboard_cache.clear()

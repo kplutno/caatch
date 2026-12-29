@@ -236,6 +236,14 @@ async def promote_sources_to_publications(
                     id=conn_id,
                     source_id=pub_id,
                     target_id=target_ent.id,
+                    source_type=EntityType.publication.value,
+                    target_type=str(getattr(target_ent.type, "value", target_ent.type)),
+                    effective_at=(
+                        src.published_at
+                        or target_ent.ended_at
+                        or target_ent.published_at
+                        or target_ent.occurred_at
+                    ),
                     label=ConnectionLabel.MENTIONS,
                     description=f"Mentions {getattr(target_ent.type, 'value', target_ent.type)}",
                     origin="ingested",

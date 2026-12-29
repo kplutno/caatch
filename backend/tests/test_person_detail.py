@@ -151,3 +151,49 @@ async def test_person_connections_database_pagination_and_type_filter(
     assert ev_data["total"] == 3
     assert ev_data["total_pages"] == 2
     assert [i["counterpart_name"] for i in ev_data["items"]] == ["Event 2", "Event 3"]
+
+    # Incoming MENTIONS from a publication + bidirectional "all" tab + mutation cache invalidation
+    pub_resp = await client.post(
+        "/api/publications",
+        json={
+            "name": "Breaking Summit Analysis",
+            "url": "https://example.org/breaking-summit",
+            "publisher": "Example News",
+            "published_at": "2026-06-15T12:00:00",
+        },
+    )
+    assert pub_resp.status_code == 200
+    pub_id = pub_resp.json()["id"]
+    assert (
+        await client.post(
+            "/api/connections",
+            json={
+                "source_id": pub_id,
+                "target_id": pid,
+                "label": "MENTIONS",
+            },
+        )
+    ).status_code == 200
+
+    # Cache must be invalidated by POST /api/connections -> total now 5
+    all_after = await client.get(
+        f"/api/persons/{pid}/connections?page=1&page_size=15&include_sources=true"
+    )
+    assert all_after.status_code == 200
+    assert all_after.json()["total"] == 5
+
+    # Publications tab (incoming-only pruned path) returns the publication with 0 COUNT query
+    pub_only = await client.get(
+        f"/api/persons/{pid}/connections?entity_type=publication&page=1&page_size=15"
+    )
+    assert pub_only.status_code == 200
+    assert pub_only.json()["total"] == 1
+    assert pub_only.json()["items"][0]["counterpart_name"] == "Breaking Summit Analysis"
+
+    # Impossible pair (person -> person) short-circuits cleanly to empty page
+    person_only = await client.get(
+        f"/api/persons/{pid}/connections?entity_type=person&page=1&page_size=15"
+    )
+    assert person_only.status_code == 200
+    assert person_only.json()["total"] == 0
+    assert person_only.json()["items"] == []

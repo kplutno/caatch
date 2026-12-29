@@ -576,6 +576,15 @@ async def run_description_enrichment_pipeline(
                                 id=conn_id,
                                 source_id=ent.id,
                                 target_id=target_ent.id,
+                                source_type=str(getattr(ent.type, "value", ent.type)),
+                                target_type=target_etype.value,
+                                effective_at=(
+                                    end_dt
+                                    or start_dt
+                                    or target_ent.ended_at
+                                    or target_ent.occurred_at
+                                    or ent.occurred_at
+                                ),
                                 label=conn_label,
                                 description=rel_desc,
                                 start_time=(

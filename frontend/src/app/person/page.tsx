@@ -1,6 +1,6 @@
 'use client';
 
-import { Suspense, useEffect, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
@@ -59,6 +59,53 @@ function PersonDetailContent() {
   );
   const [connectionsError, setConnectionsError] = useState<string | null>(null);
   const [connectionsReloadTick, setConnectionsReloadTick] = useState(0);
+  const connectionsCacheRef = useRef<Map<string, PaginatedConnectionsResponse>>(
+    new Map()
+  );
+  const prefetchingKeysRef = useRef<Set<string>>(new Set());
+
+  const buildConnectionsUrl = useCallback(
+    (targetPersonId: string, tab: string, page: number) => {
+      const params = new URLSearchParams({
+        page: String(page),
+        page_size: String(CONNECTIONS_PAGE_SIZE),
+        include_sources: 'true',
+      });
+      if (tab !== 'all') {
+        params.set('entity_type', tab);
+      }
+      return `${API_URL}/api/persons/${encodeURIComponent(targetPersonId)}/connections?${params.toString()}`;
+    },
+    []
+  );
+
+  const prefetchConnections = useCallback(
+    (tab: string, page: number) => {
+      if (!personId) return;
+      const cacheKey = `${personId}:${tab}:${page}`;
+      if (
+        connectionsCacheRef.current.has(cacheKey) ||
+        prefetchingKeysRef.current.has(cacheKey)
+      ) {
+        return;
+      }
+      prefetchingKeysRef.current.add(cacheKey);
+      fetch(buildConnectionsUrl(personId, tab, page))
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: PaginatedConnectionsResponse | null) => {
+          if (data && Array.isArray(data.items)) {
+            connectionsCacheRef.current.set(cacheKey, data);
+          }
+        })
+        .catch(() => {
+          // Best-effort hover prefetch; ignore transient errors
+        })
+        .finally(() => {
+          prefetchingKeysRef.current.delete(cacheKey);
+        });
+    },
+    [personId, buildConnectionsUrl]
+  );
 
   useEffect(() => {
     if (!personId) return;
@@ -111,21 +158,23 @@ function PersonDetailContent() {
 
   useEffect(() => {
     if (!personId) return;
+    const cacheKey = `${personId}:${activeTab}:${currentPage}`;
+    const cached = connectionsCacheRef.current.get(cacheKey);
+    if (cached) {
+      setConnections(cached.items);
+      setTotalPages(cached.total_pages);
+      setConnectionsError(null);
+      setIsLoadingConnections(false);
+      return;
+    }
+
     const controller = new AbortController();
     let cancelled = false;
 
     const loadConnections = async () => {
       try {
-        const params = new URLSearchParams({
-          page: String(currentPage),
-          page_size: String(CONNECTIONS_PAGE_SIZE),
-          include_sources: 'true',
-        });
-        if (activeTab !== 'all') {
-          params.set('entity_type', activeTab);
-        }
         const res = await fetch(
-          `${API_URL}/api/persons/${encodeURIComponent(personId)}/connections?${params.toString()}`,
+          buildConnectionsUrl(personId, activeTab, currentPage),
           { signal: controller.signal }
         );
         if (!res.ok) {
@@ -133,6 +182,7 @@ function PersonDetailContent() {
         }
         const data: PaginatedConnectionsResponse = await res.json();
         if (cancelled) return;
+        connectionsCacheRef.current.set(cacheKey, data);
         setConnections(data.items);
         setTotalPages(data.total_pages);
         setConnectionsError(null);
@@ -158,14 +208,23 @@ function PersonDetailContent() {
       cancelled = true;
       controller.abort();
     };
-  }, [personId, activeTab, currentPage, connectionsReloadTick]);
+  }, [
+    personId,
+    activeTab,
+    currentPage,
+    connectionsReloadTick,
+    buildConnectionsUrl,
+  ]);
 
   const navigateWithParams = (nextTab: string, nextPage: number) => {
     const params = new URLSearchParams();
     if (personId) params.set('id', personId);
     if (nextTab !== 'all') params.set('tab', nextTab);
     if (nextPage > 1) params.set('page', String(nextPage));
-    setIsLoadingConnections(true);
+    const nextCacheKey = `${personId}:${nextTab}:${nextPage}`;
+    if (!connectionsCacheRef.current.has(nextCacheKey)) {
+      setIsLoadingConnections(true);
+    }
     router.replace(`/person?${params.toString()}`, { scroll: false });
   };
 
@@ -258,6 +317,8 @@ function PersonDetailContent() {
                       type="button"
                       role="tab"
                       aria-selected={isActive}
+                      onMouseEnter={() => prefetchConnections(tab.id, 1)}
+                      onFocus={() => prefetchConnections(tab.id, 1)}
                       onClick={() => navigateWithParams(tab.id, 1)}
                       className={`inline-flex items-center h-7 px-2.5 rounded-md text-xs font-medium leading-none border transition-colors cursor-pointer ${
                         isActive
@@ -280,6 +341,9 @@ function PersonDetailContent() {
                   <button
                     type="button"
                     onClick={() => {
+                      connectionsCacheRef.current.delete(
+                        `${personId}:${activeTab}:${currentPage}`
+                      );
                       setIsLoadingConnections(true);
                       setConnectionsError(null);
                       setConnectionsReloadTick((t) => t + 1);
@@ -449,6 +513,11 @@ function PersonDetailContent() {
                   <button
                     type="button"
                     disabled={currentPage <= 1}
+                    onMouseEnter={() => {
+                      if (currentPage > 1) {
+                        prefetchConnections(activeTab, currentPage - 1);
+                      }
+                    }}
                     onClick={() =>
                       navigateWithParams(
                         activeTab,
@@ -468,6 +537,11 @@ function PersonDetailContent() {
                   <button
                     type="button"
                     disabled={currentPage >= totalPages}
+                    onMouseEnter={() => {
+                      if (currentPage < totalPages) {
+                        prefetchConnections(activeTab, currentPage + 1);
+                      }
+                    }}
                     onClick={() =>
                       navigateWithParams(
                         activeTab,

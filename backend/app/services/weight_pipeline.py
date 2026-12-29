@@ -1,15 +1,18 @@
 """Batched streaming Link Weight Calculation Pipeline.
 
-Walks `connection` in bounded keyset batches (`ORDER BY id LIMIT :batch_size`) so
-memory stays O(batch_size) even at hundreds of thousands of links:
-1. Resolves source & target entities + provenance source counts for each batch.
+Walks `connection` in small, low-contention keyset batches so memory and
+CockroachDB write-intent hold times stay tiny even at hundreds of thousands of links:
+1. Uses index-backed spans on `ix_connection_weight_updated_at` for incremental runs
+   (avoiding 100k+ row scans caused by `OR` + `ORDER BY id`).
 2. Evaluates per-`(source_type, label, target_type)` freshness decay & provenance
-   boost and persists `connection.freshness`, `connection.weight`, and
-   `connection.weight_updated_at` via single-round-trip `UNNEST` bulk UPDATEs.
+   boost and persists `connection.freshness`, `connection.weight`, `source_type`,
+   `target_type`, `effective_at`, and `weight_updated_at` via single-round-trip
+   `UNNEST` bulk UPDATEs committed per small batch with retry.
 3. Aggregates `entity.connection_count` and `entity.relevance_score` directly from
    persisted link weights in SQL for all affected (or all) entities.
 """
 
+import asyncio
 import time
 import uuid
 from collections.abc import Sequence
@@ -17,7 +20,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, or_, text, union_all
+from sqlalchemy import and_, func, or_, text, tuple_, union_all
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -25,6 +28,8 @@ from app.models.connection import Connection, ConnectionLabel
 from app.models.entity import Entity
 from app.models.media import MediaOutlet
 from app.models.source import SourceReference
+from app.services.cache import invalidate_entity_caches
+from app.services.db_resilience import run_with_db_retry
 from app.services.freshness import evaluate_connection_freshness
 from app.services.media_registry import (
     build_outlet_lookup,
@@ -104,7 +109,7 @@ async def _aggregate_entity_scores_from_links(
     session: AsyncSession,
     entity_ids: Sequence[uuid.UUID] | None = None,
     *,
-    batch_size: int = 5000,
+    batch_size: int = 500,
     commit_per_chunk: bool = False,
 ) -> int:
     """Recompute entity `connection_count` and `relevance_score` from persisted link weights."""
@@ -144,35 +149,48 @@ async def _aggregate_entity_scores_from_links(
         return 0
 
     dialect_name = session.get_bind().dialect.name
+    chunk_size = max(100, min(batch_size, 1000))
     if dialect_name in {"cockroachdb", "postgresql"} and len(target_ids) > 20:
-        for offset in range(0, len(target_ids), batch_size):
-            chunk_ids = target_ids[offset : offset + batch_size]
+        for offset in range(0, len(target_ids), chunk_size):
+            chunk_ids = target_ids[offset : offset + chunk_size]
             ccs = [score_map.get(eid, (0, 0.0))[0] for eid in chunk_ids]
             scores = [score_map.get(eid, (0, 0.0))[1] for eid in chunk_ids]
-            await session.execute(
-                text(
-                    """
-                    UPDATE entity AS e
-                    SET connection_count = u.cc, relevance_score = u.rs
-                    FROM unnest(
-                        CAST(:ids AS uuid[]),
-                        CAST(:ccs AS int4[]),
-                        CAST(:scores AS float8[])
-                    ) AS u(id, cc, rs)
-                    WHERE e.id = u.id
-                    """
-                ),
-                {
-                    "ids": [str(eid) for eid in chunk_ids],
-                    "ccs": ccs,
-                    "scores": scores,
-                },
-            )
+
+            async def _flush_entity_chunk(
+                c_ids: list[uuid.UUID] = chunk_ids,
+                c_ccs: list[int] = ccs,
+                c_scores: list[float] = scores,
+            ) -> None:
+                await session.execute(
+                    text(
+                        """
+                        UPDATE entity AS e
+                        SET connection_count = u.cc, relevance_score = u.rs
+                        FROM unnest(
+                            CAST(:ids AS uuid[]),
+                            CAST(:ccs AS int4[]),
+                            CAST(:scores AS float8[])
+                        ) AS u(id, cc, rs)
+                        WHERE e.id = u.id
+                        """
+                    ),
+                    {
+                        "ids": [str(eid) for eid in c_ids],
+                        "ccs": c_ccs,
+                        "scores": c_scores,
+                    },
+                )
+                if commit_per_chunk:
+                    await session.commit()
+
             if commit_per_chunk:
-                await session.commit()
+                await run_with_db_retry(session, _flush_entity_chunk)
+                await asyncio.sleep(0.01)
+            else:
+                await _flush_entity_chunk()
     else:
-        for offset in range(0, len(target_ids), batch_size):
-            chunk_ids = target_ids[offset : offset + batch_size]
+        for offset in range(0, len(target_ids), chunk_size):
+            chunk_ids = target_ids[offset : offset + chunk_size]
             ents = (
                 await session.exec(select(Entity).where(col(Entity.id).in_(chunk_ids)))
             ).all()
@@ -191,17 +209,18 @@ async def run_link_weight_pipeline(
     stale_after_hours: float | None = None,
     label: ConnectionLabel | None = None,
     entity_ids: Sequence[uuid.UUID] | None = None,
-    batch_size: int = 5000,
+    batch_size: int = 500,
     now: datetime | None = None,
     commit: bool = True,
 ) -> WeightPipelineStats:
-    """Calculate and persist link weights in bounded keyset batches, then roll up entity scores.
+    """Calculate and persist link weights in small keyset batches, then roll up entity scores.
 
-    - When `stale_after_hours` is set, processes only links whose `weight_updated_at`
-      is NULL or older than `now - stale_after_hours` (incremental TTL refresh).
-    - When `entity_ids` is set, refreshes only links touching those entities (fast path
-      for single-connection API writes).
-    - Otherwise streams through all links in `batch_size` keyset chunks.
+    - When `stale_after_hours` is set, uses two index-backed passes on
+      `ix_connection_weight_updated_at` (`IS NULL` then `< cutoff`) to avoid
+      full-table scans.
+    - Commits every small batch (default 500 rows) with per-batch 40001 retry and a
+      brief yield on CockroachDB/PostgreSQL so background refreshes never block
+      interactive detail-page reads.
     """
     t0 = time.perf_counter()
     ref_now = (now or datetime.now(UTC)).replace(tzinfo=None)
@@ -217,7 +236,12 @@ async def run_link_weight_pipeline(
         else ("incremental" if cutoff is not None else "full")
     )
 
-    last_id: uuid.UUID | None = None
+    dialect_name = session.get_bind().dialect.name
+    is_distributed_db = dialect_name in {"cockroachdb", "postgresql"}
+    effective_batch_size = (
+        max(100, min(batch_size, 1000)) if is_distributed_db else max(100, batch_size)
+    )
+
     links_processed = 0
     links_updated = 0
     batches = 0
@@ -227,190 +251,243 @@ async def run_link_weight_pipeline(
     media_outlets = list((await session.exec(select(MediaOutlet))).all())
     outlets_by_domain, outlets_by_alias = build_outlet_lookup(media_outlets)
 
-    while True:
-        stmt = select(Connection)
-        if last_id is not None:
-            stmt = stmt.where(col(Connection.id) > last_id)
-        if label is not None:
-            stmt = stmt.where(col(Connection.label) == label.value)
-        if cutoff is not None:
-            stmt = stmt.where(
-                or_(
-                    col(Connection.weight_updated_at).is_(None),
-                    col(Connection.weight_updated_at) < cutoff,
-                )
-            )
-        if entity_ids is not None:
-            scoped_ids = list(dict.fromkeys(entity_ids))
-            if not scoped_ids:
-                break
-            stmt = stmt.where(
-                or_(
-                    col(Connection.source_id).in_(scoped_ids),
-                    col(Connection.target_id).in_(scoped_ids),
-                )
-            )
+    # For incremental runs without extra filters, split into two index-backed passes
+    # on ix_connection_weight_updated_at (weight_updated_at, id) instead of an OR scan.
+    use_indexed_incremental = (
+        cutoff is not None and entity_ids is None and label is None
+    )
+    passes: list[str] = ["null", "stale"] if use_indexed_incremental else ["default"]
 
-        stmt = stmt.order_by(col(Connection.id).asc()).limit(batch_size)
-        chunk = list((await session.exec(stmt)).all())
-        if not chunk:
-            break
+    for pass_name in passes:
+        last_id: uuid.UUID | None = None
+        last_updated_at: datetime | None = None
 
-        batches += 1
-        last_id = chunk[-1].id
-        links_processed += len(chunk)
-
-        # Hydrate all endpoints for this chunk in one indexed IN query
-        endpoint_ids = list({c.source_id for c in chunk} | {c.target_id for c in chunk})
-        ents = (
-            await session.exec(select(Entity).where(col(Entity.id).in_(endpoint_ids)))
-        ).all()
-        entity_map = {e.id: e for e in ents}
-
-        # Hydrate connection provenance sources (counts + media reliability + spectrum buckets)
-        chunk_conn_ids = [c.id for c in chunk]
-        src_rows = (
-            await session.exec(
-                select(
-                    col(SourceReference.target_id),
-                    col(SourceReference.url),
-                    col(SourceReference.source_name),
-                ).where(
-                    (col(SourceReference.target_type) == "connection")
-                    & (col(SourceReference.target_id).in_(chunk_conn_ids))
+        while True:
+            stmt = select(Connection)
+            if pass_name == "null":
+                stmt = stmt.where(col(Connection.weight_updated_at).is_(None))
+                if last_id is not None:
+                    stmt = stmt.where(col(Connection.id) > last_id)
+                stmt = stmt.order_by(col(Connection.id).asc()).limit(
+                    effective_batch_size
                 )
-            )
-        ).all()
-        src_counts: dict[uuid.UUID, int] = {}
-        src_rel_sums: dict[uuid.UUID, list[float]] = {}
-        src_buckets: dict[uuid.UUID, set[str]] = {}
-        for tid, url, sname in src_rows:
-            src_counts[tid] = src_counts.get(tid, 0) + 1
-            if outlets_by_domain:
-                outlet = resolve_outlet(
-                    str(url) if url else None,
-                    str(sname) if sname else None,
-                    outlets_by_domain,
-                    outlets_by_alias,
-                )
-                if outlet is not None:
-                    src_rel_sums.setdefault(tid, []).append(
-                        float(outlet.reliability_score)
+            elif pass_name == "stale" and cutoff is not None:
+                stmt = stmt.where(
+                    and_(
+                        col(Connection.weight_updated_at).is_not(None),
+                        col(Connection.weight_updated_at) < cutoff,
                     )
-                    bkt = spectrum_bucket(
-                        str(
-                            getattr(
-                                outlet.political_leaning,
-                                "value",
-                                outlet.political_leaning,
-                            )
+                )
+                if last_updated_at is not None and last_id is not None:
+                    stmt = stmt.where(
+                        tuple_(col(Connection.weight_updated_at), col(Connection.id))
+                        > (last_updated_at, last_id)
+                    )
+                stmt = stmt.order_by(
+                    col(Connection.weight_updated_at).asc(),
+                    col(Connection.id).asc(),
+                ).limit(effective_batch_size)
+            else:
+                if last_id is not None:
+                    stmt = stmt.where(col(Connection.id) > last_id)
+                if label is not None:
+                    stmt = stmt.where(col(Connection.label) == label.value)
+                if cutoff is not None:
+                    stmt = stmt.where(
+                        or_(
+                            col(Connection.weight_updated_at).is_(None),
+                            col(Connection.weight_updated_at) < cutoff,
                         )
                     )
-                    if bkt:
-                        src_buckets.setdefault(tid, set()).add(bkt)
+                if entity_ids is not None:
+                    scoped_ids = list(dict.fromkeys(entity_ids))
+                    if not scoped_ids:
+                        break
+                    stmt = stmt.where(
+                        or_(
+                            col(Connection.source_id).in_(scoped_ids),
+                            col(Connection.target_id).in_(scoped_ids),
+                        )
+                    )
+                stmt = stmt.order_by(col(Connection.id).asc()).limit(
+                    effective_batch_size
+                )
 
-        # Also gather Publication -[MENTIONS]-> target_event ratings so event links
-        # inherit source reliability & cross-spectrum corroboration from citing articles!
-        event_ids = [
-            e.id for e in ents if str(getattr(e.type, "value", e.type)) == "event"
-        ]
-        event_rel_sums: dict[uuid.UUID, list[float]] = {}
-        event_buckets: dict[uuid.UUID, set[str]] = {}
-        if event_ids:
-            pub_rows = (
+            chunk = list((await session.exec(stmt)).all())
+            if not chunk:
+                break
+
+            batches += 1
+            last_id = chunk[-1].id
+            last_updated_at = chunk[-1].weight_updated_at
+            links_processed += len(chunk)
+
+            # Hydrate all endpoints for this chunk in one indexed IN query
+            endpoint_ids = list(
+                {c.source_id for c in chunk} | {c.target_id for c in chunk}
+            )
+            ents = (
+                await session.exec(
+                    select(Entity).where(col(Entity.id).in_(endpoint_ids))
+                )
+            ).all()
+            entity_map = {e.id: e for e in ents}
+
+            # Hydrate connection provenance sources (counts + media reliability + spectrum buckets)
+            chunk_conn_ids = [c.id for c in chunk]
+            src_rows = (
                 await session.exec(
                     select(
-                        col(Connection.target_id),
-                        col(Entity.media_reliability),
-                        col(Entity.media_leaning),
-                    )
-                    .join(Entity, col(Entity.id) == col(Connection.source_id))
-                    .where(
-                        (col(Connection.label) == ConnectionLabel.MENTIONS.value)
-                        & (col(Connection.target_id).in_(event_ids))
-                        & (col(Entity.media_reliability).is_not(None))
+                        col(SourceReference.target_id),
+                        col(SourceReference.url),
+                        col(SourceReference.source_name),
+                    ).where(
+                        (col(SourceReference.target_type) == "connection")
+                        & (col(SourceReference.target_id).in_(chunk_conn_ids))
                     )
                 )
             ).all()
-            for ev_id, pub_rel, pub_lean in pub_rows:
-                if pub_rel is not None:
-                    event_rel_sums.setdefault(ev_id, []).append(float(pub_rel))
-                bkt = spectrum_bucket(str(pub_lean) if pub_lean else None)
-                if bkt:
-                    event_buckets.setdefault(ev_id, set()).add(bkt)
+            src_counts: dict[uuid.UUID, int] = {}
+            src_rel_sums: dict[uuid.UUID, list[float]] = {}
+            src_buckets: dict[uuid.UUID, set[str]] = {}
+            for tid, url, sname in src_rows:
+                src_counts[tid] = src_counts.get(tid, 0) + 1
+                if outlets_by_domain:
+                    outlet = resolve_outlet(
+                        str(url) if url else None,
+                        str(sname) if sname else None,
+                        outlets_by_domain,
+                        outlets_by_alias,
+                    )
+                    if outlet is not None:
+                        src_rel_sums.setdefault(tid, []).append(
+                            float(outlet.reliability_score)
+                        )
+                        bkt = spectrum_bucket(
+                            str(
+                                getattr(
+                                    outlet.political_leaning,
+                                    "value",
+                                    outlet.political_leaning,
+                                )
+                            )
+                        )
+                        if bkt:
+                            src_buckets.setdefault(tid, set()).add(bkt)
 
-        updates: list[
-            tuple[uuid.UUID, float, float, datetime, str, str, datetime | None]
-        ] = []
-        conns_by_id: dict[uuid.UUID, Connection] = {}
-        for conn in chunk:
-            src_ent = entity_map.get(conn.source_id)
-            dst_ent = entity_map.get(conn.target_id)
-            if src_ent is None or dst_ent is None:
-                continue
-            rels = list(src_rel_sums.get(conn.id, ()))
-            buckets = set(src_buckets.get(conn.id, ()))
-            if conn.target_id in event_rel_sums:
-                rels.extend(event_rel_sums[conn.target_id])
-                buckets.update(event_buckets.get(conn.target_id, ()))
-            elif conn.source_id in event_rel_sums:
-                rels.extend(event_rel_sums[conn.source_id])
-                buckets.update(event_buckets.get(conn.source_id, ()))
-            avg_rel = (sum(rels) / len(rels)) if rels else None
-            score = evaluate_connection_freshness(
-                src_ent,
-                conn,
-                dst_ent,
-                now=ref_now,
-                source_count=src_counts.get(conn.id, 0) + len(rels),
-                avg_reliability=avg_rel,
-                spectrum_buckets=len(buckets),
-            )
-            eff_at = score.effective_at or (
-                conn.end_time
-                or conn.start_time
-                or dst_ent.ended_at
-                or dst_ent.published_at
-                or dst_ent.occurred_at
-                or src_ent.ended_at
-                or src_ent.published_at
-                or src_ent.occurred_at
-            )
-            updates.append(
-                (
-                    conn.id,
-                    score.freshness,
-                    score.weight,
-                    ref_now,
-                    str(getattr(src_ent.type, "value", src_ent.type)),
-                    str(getattr(dst_ent.type, "value", dst_ent.type)),
-                    eff_at.replace(tzinfo=None) if eff_at is not None else None,
+            # Gather Publication -[MENTIONS]-> target_event ratings so event links
+            # inherit source reliability & cross-spectrum corroboration from citing articles
+            event_ids = [
+                e.id for e in ents if str(getattr(e.type, "value", e.type)) == "event"
+            ]
+            event_rel_sums: dict[uuid.UUID, list[float]] = {}
+            event_buckets: dict[uuid.UUID, set[str]] = {}
+            if event_ids:
+                pub_rows = (
+                    await session.exec(
+                        select(
+                            col(Connection.target_id),
+                            col(Entity.media_reliability),
+                            col(Entity.media_leaning),
+                        )
+                        .join(Entity, col(Entity.id) == col(Connection.source_id))
+                        .where(
+                            (col(Connection.label) == ConnectionLabel.MENTIONS.value)
+                            & (col(Connection.target_id).in_(event_ids))
+                            & (col(Entity.media_reliability).is_not(None))
+                        )
+                    )
+                ).all()
+                for ev_id, pub_rel, pub_lean in pub_rows:
+                    if pub_rel is not None:
+                        event_rel_sums.setdefault(ev_id, []).append(float(pub_rel))
+                    bkt = spectrum_bucket(str(pub_lean) if pub_lean else None)
+                    if bkt:
+                        event_buckets.setdefault(ev_id, set()).add(bkt)
+
+            updates: list[
+                tuple[uuid.UUID, float, float, datetime, str, str, datetime | None]
+            ] = []
+            conns_by_id: dict[uuid.UUID, Connection] = {}
+            for conn in chunk:
+                src_ent = entity_map.get(conn.source_id)
+                dst_ent = entity_map.get(conn.target_id)
+                if src_ent is None or dst_ent is None:
+                    continue
+                rels = list(src_rel_sums.get(conn.id, ()))
+                buckets = set(src_buckets.get(conn.id, ()))
+                if conn.target_id in event_rel_sums:
+                    rels.extend(event_rel_sums[conn.target_id])
+                    buckets.update(event_buckets.get(conn.target_id, ()))
+                elif conn.source_id in event_rel_sums:
+                    rels.extend(event_rel_sums[conn.source_id])
+                    buckets.update(event_buckets.get(conn.source_id, ()))
+                avg_rel = (sum(rels) / len(rels)) if rels else None
+                score = evaluate_connection_freshness(
+                    src_ent,
+                    conn,
+                    dst_ent,
+                    now=ref_now,
+                    source_count=src_counts.get(conn.id, 0) + len(rels),
+                    avg_reliability=avg_rel,
+                    spectrum_buckets=len(buckets),
                 )
-            )
-            conns_by_id[conn.id] = conn
-            touched_entities.add(conn.source_id)
-            touched_entities.add(conn.target_id)
+                eff_at = score.effective_at or (
+                    conn.end_time
+                    or conn.start_time
+                    or dst_ent.ended_at
+                    or dst_ent.published_at
+                    or dst_ent.occurred_at
+                    or src_ent.ended_at
+                    or src_ent.published_at
+                    or src_ent.occurred_at
+                )
+                updates.append(
+                    (
+                        conn.id,
+                        score.freshness,
+                        score.weight,
+                        ref_now,
+                        str(getattr(src_ent.type, "value", src_ent.type)),
+                        str(getattr(dst_ent.type, "value", dst_ent.type)),
+                        eff_at.replace(tzinfo=None) if eff_at is not None else None,
+                    )
+                )
+                conns_by_id[conn.id] = conn
+                touched_entities.add(conn.source_id)
+                touched_entities.add(conn.target_id)
 
-        await _flush_connection_weights(session, updates, conns_by_id)
-        links_updated += len(updates)
+            async def _flush_and_commit_batch(
+                batch_updates: list[
+                    tuple[uuid.UUID, float, float, datetime, str, str, datetime | None]
+                ] = updates,
+                batch_conns: dict[uuid.UUID, Connection] = conns_by_id,
+            ) -> None:
+                await _flush_connection_weights(session, batch_updates, batch_conns)
+                if commit:
+                    await session.commit()
 
-        # Commit every 2 batches on CockroachDB/PostgreSQL to avoid mega write-intent txns
-        if commit and batches % 2 == 0:
-            await session.commit()
+            if commit and is_distributed_db:
+                await run_with_db_retry(session, _flush_and_commit_batch)
+                # Brief yield between small commits so interactive reads never starve
+                await asyncio.sleep(0.02)
+            else:
+                await _flush_and_commit_batch()
+            links_updated += len(updates)
 
-        if len(chunk) < batch_size:
-            break
+            if len(chunk) < effective_batch_size:
+                break
 
     # Roll up entity connection_count & relevance_score from persisted link weights
     if mode == "full" and label is None:
         entities_updated = await _aggregate_entity_scores_from_links(
-            session, None, batch_size=batch_size, commit_per_chunk=commit
+            session, None, batch_size=effective_batch_size, commit_per_chunk=commit
         )
     elif touched_entities:
         entities_updated = await _aggregate_entity_scores_from_links(
             session,
             list(touched_entities),
-            batch_size=batch_size,
+            batch_size=effective_batch_size,
             commit_per_chunk=commit,
         )
     else:
@@ -418,6 +495,8 @@ async def run_link_weight_pipeline(
 
     if commit:
         await session.commit()
+    if links_updated > 0 or entities_updated > 0:
+        invalidate_entity_caches()
 
     duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return WeightPipelineStats(

@@ -79,7 +79,7 @@ async def refresh_link_weights(
         ConnectionLabel | None,
         Query(description="Optional connection label filter"),
     ] = None,
-    batch_size: int = Query(default=5000, ge=100, le=20000),
+    batch_size: int = Query(default=500, ge=100, le=5000),
 ):
     """Run the batched link weight calculation pipeline and roll up entity scores."""
     payload = await record_pipeline_run(
@@ -289,7 +289,7 @@ async def launch_async_pipeline_job(
     _admin: Annotated[User | None, Depends(require_admin)],
     limit: int = Query(default=400, ge=1, le=50000),
     max_merges: int = Query(default=1000, ge=1, le=5000),
-    batch_size: int = Query(default=5000, ge=100, le=20000),
+    batch_size: int = Query(default=500, ge=100, le=5000),
     stale_after_hours: float | None = Query(default=None, ge=0.0),
 ):
     """Launch a heavy backend pipeline asynchronously (returns 202 + pollable run_id).

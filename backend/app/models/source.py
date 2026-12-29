@@ -23,6 +23,7 @@ class SourceReference(SourceReferenceBase, table=True):
     __table_args__ = (
         Index("ix_source_target", "target_type", "target_id"),
         Index("ix_source_lookup", "source_name", "external_id"),
+        Index("ix_source_target_cov", "target_id", "source_name", "url"),
     )
 
     id: uuid.UUID = Field(

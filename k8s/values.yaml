@@ -72,7 +72,7 @@ ingestion:
   refreshStaleAfterDays: 7
   pruneRawDays: 14
   weightRefreshStaleAfterHours: 6
-  weightRefreshBatchSize: 5000
+  weightRefreshBatchSize: 500
   dedupMinSimilarity: 0.84
   dedupMaxMerges: 500
   similarityTopK: 15

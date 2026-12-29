@@ -3,23 +3,29 @@
 import base64
 import json
 import math
+import os
+import re
 import uuid
 from datetime import datetime
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, TypeVar, cast
 
 from fastapi import HTTPException
-from sqlalchemy import and_, delete, func, or_, tuple_, union_all
+from sqlalchemy import and_, case, delete, func, or_, text, tuple_, union_all
 from sqlalchemy import select as sa_select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.models.connection import Connection, ConnectionLabel
+from app.models.connection import ALLOWED_CONNECTIONS, Connection, ConnectionLabel
 from app.models.entity import Entity, EntityBase, EntityType
 from app.models.pagination import PaginatedResponse
 from app.models.person import WeightedConnectionRead
 from app.models.source import SourceReference, SourceReferenceRead
 from app.services.cache import (
+    can_use_bounded_staleness_read,
     connection_count_cache,
+    connection_page_cache,
+    denorm_status_cache,
     entity_count_cache,
     invalidate_entity_caches,
 )
@@ -33,6 +39,56 @@ from app.services.geo_scopes import resolve_country_codes
 SortOrder = Literal["name", "freshness", "relevance"]
 
 TRead = TypeVar("TRead", bound=EntityBase)
+
+_STALENESS_INTERVAL_RE = re.compile(r"^-\d+(?:ms|s)$")
+
+
+def _allowed_edge_directions(
+    entity_type: EntityType,
+    counterpart_type: EntityType | None,
+) -> tuple[bool, bool]:
+    """Return `(can_be_outgoing, can_be_incoming)` permitted by `ALLOWED_CONNECTIONS`."""
+    if counterpart_type is None:
+        can_out = bool(ALLOWED_CONNECTIONS.get(entity_type))
+        can_in = any(
+            entity_type in targets
+            for rules in ALLOWED_CONNECTIONS.values()
+            for targets in rules.values()
+        )
+        return can_out, can_in
+    can_out = any(
+        counterpart_type in targets
+        for targets in ALLOWED_CONNECTIONS.get(entity_type, {}).values()
+    )
+    can_in = any(
+        entity_type in targets
+        for targets in ALLOWED_CONNECTIONS.get(counterpart_type, {}).values()
+    )
+    return can_out, can_in
+
+
+async def _apply_nonblocking_read_snapshot(session: AsyncSession) -> None:
+    """Use CockroachDB bounded-staleness MVCC reads (`AS OF SYSTEM TIME '-1s'`) for read-only queries.
+
+    Prevents interactive feed & detail-page SELECTs from blocking on active background
+    write intents (ingestion CronJobs / weight refresh pipeline), while staying strictly
+    consistent immediately after any local API write.
+    """
+    interval = os.getenv("READ_STALENESS_INTERVAL", "-1s").strip()
+    if not interval or not _STALENESS_INTERVAL_RE.match(interval):
+        return
+    if not can_use_bounded_staleness_read():
+        return
+    try:
+        dialect_name = session.get_bind().dialect.name
+    except (AttributeError, SQLAlchemyError):
+        return
+    if dialect_name != "cockroachdb" or session.in_transaction():
+        return
+    try:
+        await session.execute(text(f"SET TRANSACTION AS OF SYSTEM TIME '{interval}'"))
+    except SQLAlchemyError:
+        await session.rollback()
 
 
 def encode_cursor(name: str, entity_id: uuid.UUID) -> str:
@@ -162,6 +218,7 @@ async def _list_typed_entities_once(
     page_size: int = 20,
     cursor: str | None = None,
 ) -> PaginatedResponse[TRead]:
+    await _apply_nonblocking_read_snapshot(session)
     conditions = [col(Entity.type) == entity_type]
     if search:
         conditions.append(col(Entity.name).ilike(f"%{search}%"))
@@ -339,13 +396,13 @@ async def _list_typed_entities_once(
                 [
                     col(Connection.freshness).desc(),
                     col(Connection.weight).desc(),
-                    col(Connection.id).asc(),
+                    col(Connection.id).desc(),
                 ]
                 if dynamic_connections
                 else [
                     col(Connection.weight).desc(),
                     col(Connection.freshness).desc(),
-                    col(Connection.id).asc(),
+                    col(Connection.id).desc(),
                 ]
             )
             att_ranked = (
@@ -584,6 +641,7 @@ async def get_typed_entity_detail(
     max_connections: int = 100,
 ) -> TRead:
     """Return a single entity enriched with optional provenance sources and weighted links."""
+    await _apply_nonblocking_read_snapshot(session)
     db_obj = await get_typed_entity(session, entity_type, entity_id, label)
     item = read_cls.model_validate(db_obj)
 
@@ -743,119 +801,225 @@ async def _list_entity_connections_paginated_once(
     page: int = 1,
     page_size: int = 20,
 ) -> PaginatedResponse[WeightedConnectionRead]:
+    page_cache_key = (
+        f"conn_pg:{entity_type.value}:{entity_id}:"
+        f"{counterpart_type.value if counterpart_type else 'all'}:"
+        f"{int(include_sources)}:{page}:{page_size}"
+    )
+    cached_page = connection_page_cache.get(page_cache_key)
+    if cached_page is not None:
+        return cast(PaginatedResponse[WeightedConnectionRead], cached_page)
+
+    await _apply_nonblocking_read_snapshot(session)
     db_obj = await get_typed_entity(session, entity_type, entity_id, label)
 
-    # Check if this entity's connections have denormalized source_type/target_type populated.
-    # Uses two index-only NULL span lookups on ix_conn_src_fast & ix_conn_dst_fast (< 1 ms!)
-    # instead of scanning all edges via OR + PK index join.
-    null_out = sa_select(col(Connection.id)).where(
-        and_(
-            col(Connection.source_id) == entity_id,
-            col(Connection.target_type).is_(None),
+    can_out, can_in = _allowed_edge_directions(entity_type, counterpart_type)
+    if not can_out and not can_in:
+        empty_resp: PaginatedResponse[WeightedConnectionRead] = PaginatedResponse(
+            items=[],
+            total=0,
+            page=page,
+            page_size=page_size,
+            total_pages=1,
         )
-    )
-    null_in = sa_select(col(Connection.id)).where(
-        and_(
-            col(Connection.target_id) == entity_id,
-            col(Connection.source_type).is_(None),
-        )
-    )
-    unbackfilled = (
-        await session.execute(union_all(null_out, null_in).limit(1))
-    ).first()
-    use_denorm_fast_path = unbackfilled is None
+        connection_page_cache.set(page_cache_key, empty_resp)
+        return empty_resp
+
+    # Cached check for whether this entity's connections have denormalized
+    # source_type/target_type populated (avoids 2 KV round-trips on repeat loads).
+    denorm_key = f"denorm:{entity_id}"
+    cached_denorm = denorm_status_cache.get(denorm_key)
+    if cached_denorm is not None:
+        use_denorm_fast_path = bool(cached_denorm)
+    else:
+        null_checks: list[Any] = []
+        if can_out:
+            null_checks.append(
+                sa_select(col(Connection.id)).where(
+                    and_(
+                        col(Connection.source_id) == entity_id,
+                        col(Connection.target_type).is_(None),
+                    )
+                )
+            )
+        if can_in:
+            null_checks.append(
+                sa_select(col(Connection.id)).where(
+                    and_(
+                        col(Connection.target_id) == entity_id,
+                        col(Connection.source_type).is_(None),
+                    )
+                )
+            )
+        if len(null_checks) == 2:
+            null_stmt: Any = union_all(*null_checks).limit(1)
+        else:
+            null_stmt = null_checks[0].limit(1)
+        unbackfilled = (await session.execute(null_stmt)).first()
+        use_denorm_fast_path = unbackfilled is None
+        denorm_status_cache.set(denorm_key, use_denorm_fast_path)
+
+    offset = (page - 1) * page_size
+    top_cap = offset + page_size
 
     if use_denorm_fast_path:
-        # Index-only columns from ix_conn_src_fast / ix_conn_dst_fast:
-        # (source_id, target_type, weight, freshness, effective_at, id) — NO PK join!
-        out_fast: Any = sa_select(
-            col(Connection.id).label("conn_id"),
-            col(Connection.weight).label("weight"),
-            col(Connection.freshness).label("freshness"),
-            col(Connection.effective_at).label("eff_at"),
-        ).where(col(Connection.source_id) == entity_id)
-        in_fast: Any = sa_select(
-            col(Connection.id).label("conn_id"),
-            col(Connection.weight).label("weight"),
-            col(Connection.freshness).label("freshness"),
-            col(Connection.effective_at).label("eff_at"),
-        ).where(col(Connection.target_id) == entity_id)
-
+        # Ultra-fast all-DESC revscan path:
+        # - Single-direction tabs (e.g. person->event via ix_conn_src_fast,
+        #   person<-publication via ix_conn_dst_fast) read ONLY `page_size` KV rows!
+        # - Bidirectional tabs (e.g. All tab via ix_conn_src_all / ix_conn_dst_all)
+        #   push `ORDER BY ... LIMIT (offset + page_size)` into EACH branch before
+        #   UNION ALL, reading at most `2 * (offset + page_size)` KV rows instead of
+        #   scanning all 5,000+ edges!
+        # - Hydrates (Connection, Entity) in a SINGLE CTE round trip!
+        out_conds: list[Any] = [col(Connection.source_id) == entity_id]
+        in_conds: list[Any] = [col(Connection.target_id) == entity_id]
         if counterpart_type is not None:
-            out_fast = out_fast.where(
-                col(Connection.target_type) == counterpart_type.value
+            out_conds.append(col(Connection.target_type) == counterpart_type.value)
+            in_conds.append(col(Connection.source_type) == counterpart_type.value)
+
+        rev_order: list[Any] = [
+            col(Connection.weight).desc(),
+            col(Connection.freshness).desc(),
+            col(Connection.effective_at).desc().nulls_last(),
+            col(Connection.id).desc(),
+        ]
+
+        if can_out and not can_in:
+            page_cte = (
+                sa_select(
+                    col(Connection.id).label("conn_id"),
+                    col(Connection.weight).label("weight"),
+                    col(Connection.freshness).label("freshness"),
+                    col(Connection.effective_at).label("eff_at"),
+                )
+                .where(and_(*out_conds))
+                .order_by(*rev_order)
+                .offset(offset)
+                .limit(page_size)
+                .cte("page_conns")
             )
-            in_fast = in_fast.where(
-                col(Connection.source_type) == counterpart_type.value
+            cp_join_expr: Any = col(Connection.target_id)
+        elif can_in and not can_out:
+            page_cte = (
+                sa_select(
+                    col(Connection.id).label("conn_id"),
+                    col(Connection.weight).label("weight"),
+                    col(Connection.freshness).label("freshness"),
+                    col(Connection.effective_at).label("eff_at"),
+                )
+                .where(and_(*in_conds))
+                .order_by(*rev_order)
+                .offset(offset)
+                .limit(page_size)
+                .cte("page_conns")
+            )
+            cp_join_expr = col(Connection.source_id)
+        else:
+            out_top = (
+                sa_select(
+                    col(Connection.id).label("conn_id"),
+                    col(Connection.weight).label("weight"),
+                    col(Connection.freshness).label("freshness"),
+                    col(Connection.effective_at).label("eff_at"),
+                )
+                .where(and_(*out_conds))
+                .order_by(*rev_order)
+                .limit(top_cap)
+                .subquery("out_top")
+            )
+            in_top = (
+                sa_select(
+                    col(Connection.id).label("conn_id"),
+                    col(Connection.weight).label("weight"),
+                    col(Connection.freshness).label("freshness"),
+                    col(Connection.effective_at).label("eff_at"),
+                )
+                .where(and_(*in_conds))
+                .order_by(*rev_order)
+                .limit(top_cap)
+                .subquery("in_top")
+            )
+            merged_top = union_all(sa_select(out_top), sa_select(in_top)).subquery(
+                "merged_top"
+            )
+            page_cte = (
+                sa_select(
+                    merged_top.c.conn_id,
+                    merged_top.c.weight,
+                    merged_top.c.freshness,
+                    merged_top.c.eff_at,
+                )
+                .order_by(
+                    merged_top.c.weight.desc(),
+                    merged_top.c.freshness.desc(),
+                    merged_top.c.eff_at.desc().nulls_last(),
+                    merged_top.c.conn_id.desc(),
+                )
+                .offset(offset)
+                .limit(page_size)
+                .cte("page_conns")
+            )
+            cp_join_expr = case(
+                (col(Connection.source_id) == entity_id, col(Connection.target_id)),
+                else_=col(Connection.source_id),
             )
 
-        fast_edges = union_all(out_fast, in_fast).subquery()
+        hydrated_stmt = (
+            sa_select(Connection, Entity)
+            .select_from(page_cte)
+            .join(Connection, col(Connection.id) == page_cte.c.conn_id)
+            .join(Entity, col(Entity.id) == cp_join_expr)
+            .order_by(
+                page_cte.c.weight.desc(),
+                page_cte.c.freshness.desc(),
+                page_cte.c.eff_at.desc().nulls_last(),
+                page_cte.c.conn_id.desc(),
+            )
+        )
+        page_rows: list[tuple[Connection, Entity]] = [
+            (row[0], row[1]) for row in (await session.execute(hydrated_stmt)).all()
+        ]
 
         count_key = f"conn_cnt:{entity_id}:{counterpart_type.value if counterpart_type else 'all'}"
         cached_total = connection_count_cache.get(count_key)
-        if cached_total is not None:
+        if page == 1 and len(page_rows) < page_size:
+            # Short first page => exact total known with ZERO COUNT(*) query!
+            total = len(page_rows)
+            connection_count_cache.set(count_key, total)
+        elif cached_total is not None:
             total = int(cached_total)
         else:
-            total = int(
-                (
-                    await session.execute(
-                        sa_select(func.count()).select_from(fast_edges)
-                    )
-                ).scalar_one()
-            )
+            count_branches: list[Any] = []
+            if can_out:
+                count_branches.append(
+                    sa_select(col(Connection.id)).where(and_(*out_conds))
+                )
+            if can_in:
+                count_branches.append(
+                    sa_select(col(Connection.id)).where(and_(*in_conds))
+                )
+            if len(count_branches) == 2:
+                cnt_src: Any = union_all(*count_branches).subquery()
+                total = int(
+                    (
+                        await session.execute(
+                            sa_select(func.count()).select_from(cnt_src)
+                        )
+                    ).scalar_one()
+                )
+            else:
+                cnt_conds = out_conds if can_out else in_conds
+                total = int(
+                    (
+                        await session.execute(
+                            sa_select(func.count())
+                            .select_from(Connection)
+                            .where(and_(*cnt_conds))
+                        )
+                    ).scalar_one()
+                )
             connection_count_cache.set(count_key, total)
         total_pages = max(1, math.ceil(total / page_size))
-
-        fast_page_stmt = (
-            sa_select(fast_edges.c.conn_id)
-            .order_by(
-                fast_edges.c.weight.desc(),
-                fast_edges.c.freshness.desc(),
-                fast_edges.c.eff_at.desc().nulls_last(),
-                fast_edges.c.conn_id.asc(),
-            )
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        )
-        win_conn_ids_ordered = [
-            row[0] for row in (await session.execute(fast_page_stmt)).all()
-        ]
-        page_rows: list[tuple[Connection, Entity]] = []
-        if win_conn_ids_ordered:
-            conns_by_id = {
-                c.id: c
-                for c in (
-                    await session.exec(
-                        select(Connection).where(
-                            col(Connection.id).in_(win_conn_ids_ordered)
-                        )
-                    )
-                ).all()
-            }
-            win_cp_ids = list(
-                {
-                    (c.target_id if c.source_id == entity_id else c.source_id)
-                    for c in conns_by_id.values()
-                }
-            )
-            cps_by_id = {
-                e.id: e
-                for e in (
-                    await session.exec(
-                        select(Entity).where(col(Entity.id).in_(win_cp_ids))
-                    )
-                ).all()
-            }
-            for cid in win_conn_ids_ordered:
-                c_obj = conns_by_id.get(cid)
-                if c_obj is None:
-                    continue
-                cp_id = (
-                    c_obj.target_id if c_obj.source_id == entity_id else c_obj.source_id
-                )
-                cp_obj = cps_by_id.get(cp_id)
-                if cp_obj is not None:
-                    page_rows.append((c_obj, cp_obj))
     else:
         outgoing: Any = sa_select(
             col(Connection.id).label("conn_id"),
@@ -915,9 +1079,9 @@ async def _list_entity_connections_paginated_once(
                 edge_subq.c.freshness.desc(),
                 recency_expr.desc().nulls_last(),
                 col(Entity.name).asc(),
-                edge_subq.c.conn_id.asc(),
+                edge_subq.c.conn_id.desc(),
             )
-            .offset((page - 1) * page_size)
+            .offset(offset)
             .limit(page_size)
         )
 
@@ -1002,13 +1166,15 @@ async def _list_entity_connections_paginated_once(
             )
         )
 
-    return PaginatedResponse(
+    response = PaginatedResponse(
         items=items,
         total=total,
         page=page,
         page_size=page_size,
         total_pages=total_pages,
     )
+    connection_page_cache.set(page_cache_key, response)
+    return response
 
 
 async def update_typed_entity(

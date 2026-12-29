@@ -59,9 +59,23 @@ class Connection(ConnectionBase, table=True):
     __table_args__ = (
         Index("ix_connection_source_target_label", "source_id", "target_id", "label"),
         Index("ix_connection_target_source_label", "target_id", "source_id", "label"),
-        Index("ix_connection_source_weight", "source_id", "weight", "id"),
-        Index("ix_connection_target_weight", "target_id", "weight", "id"),
         Index("ix_connection_weight_updated_at", "weight_updated_at", "id"),
+        Index(
+            "ix_conn_src_all",
+            "source_id",
+            "weight",
+            "freshness",
+            "effective_at",
+            "id",
+        ),
+        Index(
+            "ix_conn_dst_all",
+            "target_id",
+            "weight",
+            "freshness",
+            "effective_at",
+            "id",
+        ),
         Index(
             "ix_conn_src_fast",
             "source_id",
@@ -91,7 +105,6 @@ class Connection(ConnectionBase, table=True):
             UUID(as_uuid=True),
             ForeignKey("entity.id", ondelete="CASCADE"),
             nullable=False,
-            index=True,
         )
     )
     target_id: uuid.UUID = Field(
@@ -99,7 +112,6 @@ class Connection(ConnectionBase, table=True):
             UUID(as_uuid=True),
             ForeignKey("entity.id", ondelete="CASCADE"),
             nullable=False,
-            index=True,
         )
     )
     source_type: str | None = Field(default=None, sa_type=AutoString, max_length=24)
