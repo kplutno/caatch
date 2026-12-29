@@ -3,16 +3,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import Link from 'next/link';
 import {
-  ArrowLeftIcon,
-  ArrowPathIcon,
-  CheckCircleIcon,
-  ExclamationTriangleIcon,
-  LockClosedIcon,
-  ShieldCheckIcon,
-  TrashIcon,
-  XCircleIcon,
-} from '@heroicons/react/24/outline';
-import {
   AuthUser,
   apiFetch,
   fetchCurrentUser,
@@ -130,15 +120,6 @@ const FRIENDLY_PIPELINE_LABELS: Record<string, string> = {
   compute_similarities: 'Related people calculation',
 };
 
-const LEANING_STYLES: Record<string, string> = {
-  left: 'bg-blue-50 text-blue-700 border-blue-200',
-  center_left: 'bg-sky-50 text-sky-700 border-sky-200',
-  center: 'bg-stone-100 text-stone-700 border-stone-300',
-  center_right: 'bg-amber-50 text-amber-800 border-amber-200',
-  right: 'bg-red-50 text-red-700 border-red-200',
-  unknown: 'bg-stone-50 text-stone-500 border-stone-200',
-};
-
 const LEANING_SCORE_DEFAULT: Record<string, number> = {
   left: -0.75,
   center_left: -0.35,
@@ -148,29 +129,24 @@ const LEANING_SCORE_DEFAULT: Record<string, number> = {
   unknown: 0.0,
 };
 
-function FriendlyStatusBadge({ status }: { status: string }) {
+function StatusLabel({ status }: { status: string }) {
   if (status === 'pass' || status === 'succeeded') {
-    return (
-      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-        <CheckCircleIcon className="w-3.5 h-3.5" />
-        Healthy
-      </span>
-    );
+    return <span className="text-[11px] font-medium text-[#3F5F4A]">Healthy</span>;
   }
   if (status === 'warn' || status === 'running') {
     return (
-      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-        <ExclamationTriangleIcon className="w-3.5 h-3.5" />
-        {status === 'running' ? 'Running' : 'Needs attention'}
+      <span className="text-[11px] font-medium text-[#7C5A1E]">
+        {status === 'running' ? 'Running' : 'Attention'}
       </span>
     );
   }
-  return (
-    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-red-50 text-red-700 border border-red-200">
-      <XCircleIcon className="w-3.5 h-3.5" />
-      Issue
-    </span>
-  );
+  return <span className="text-[11px] font-medium text-[#9B2C2C]">Issue</span>;
+}
+
+function formatDurationSeconds(ms: number | null): string | null {
+  if (ms === null || !Number.isFinite(ms)) return null;
+  const sec = ms / 1000;
+  return sec >= 10 ? `${sec.toFixed(1)}s` : `${sec.toFixed(2)}s`;
 }
 
 export default function AdminDashboardPage() {
@@ -186,7 +162,6 @@ export default function AdminDashboardPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
-  // Media outlet rating form state
   const [mediaDomain, setMediaDomain] = useState('');
   const [mediaName, setMediaName] = useState('');
   const [mediaCountry, setMediaCountry] = useState('');
@@ -196,7 +171,6 @@ export default function AdminDashboardPage() {
   const [mediaNotes, setMediaNotes] = useState('');
   const [mediaSearch, setMediaSearch] = useState('');
 
-  // Inline bio edits keyed by entity ID
   const [bioDrafts, setBioDrafts] = useState<Record<string, string>>({});
 
   const fetchDashboardData = useCallback(async () => {
@@ -236,30 +210,29 @@ export default function AdminDashboardPage() {
 
   useEffect(() => {
     let cancelled = false;
-    fetchCurrentUser()
-      .then(async (u) => {
+    fetchCurrentUser().then(async (u) => {
+      if (cancelled) return;
+      setCurrentUser(u);
+      setAuthChecked(true);
+      if (!isAdminOrModerator(u)) {
+        setIsLoading(false);
+        return;
+      }
+      try {
+        const data = await fetchDashboardData();
         if (cancelled) return;
-        setCurrentUser(u);
-        setAuthChecked(true);
-        if (!isAdminOrModerator(u)) {
-          setIsLoading(false);
-          return;
+        setOverview(data.overview);
+        setOutlets(data.outlets);
+        setHitl(data.hitl);
+        setError(null);
+      } catch {
+        if (!cancelled) {
+          setError('Unable to load data quality information right now.');
         }
-        try {
-          const data = await fetchDashboardData();
-          if (cancelled) return;
-          setOverview(data.overview);
-          setOutlets(data.outlets);
-          setHitl(data.hitl);
-          setError(null);
-        } catch {
-          if (!cancelled) {
-            setError('Unable to load data quality information right now.');
-          }
-        } finally {
-          if (!cancelled) setIsLoading(false);
-        }
-      });
+      } finally {
+        if (!cancelled) setIsLoading(false);
+      }
+    });
     return () => {
       cancelled = true;
     };
@@ -348,34 +321,30 @@ export default function AdminDashboardPage() {
   const centerTotal = leaningCounts.center || 0;
   const rightTotal =
     (leaningCounts.right || 0) + (leaningCounts.center_right || 0);
-  const ratedSpectrumTotal = Math.max(1, leftTotal + centerTotal + rightTotal);
 
   const isAdmin = currentUser?.role === 'admin';
 
   return (
-    <div className="min-h-screen bg-[#F7F6F3] text-[#141413] flex flex-col">
-      {/* Header */}
-      <header className="sticky top-0 z-20 h-12 border-b border-[#E5E3DD] bg-white/95 backdrop-blur-md">
-        <div className="w-full max-w-4xl h-full mx-auto px-4 sm:px-6 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
+    <div className="min-h-screen bg-[#FAF9F6] text-[#181817] flex flex-col">
+      <header className="sticky top-0 z-20 h-11 border-b border-[#E6E4DE] bg-[#FAF9F6]/95 backdrop-blur-sm">
+        <div className="w-full max-w-3xl h-full mx-auto px-4 sm:px-6 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5 text-xs min-w-0">
             <Link
               href="/"
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#5E5C57] hover:text-[#141413]"
+              className="text-[#6B6965] hover:text-[#181817] transition-colors"
             >
-              <ArrowLeftIcon className="w-3.5 h-3.5" />
-              <span>People</span>
+              People
             </Link>
-            <span className="text-[#D4D1C9] text-xs">/</span>
-            <h1 className="text-[15px] font-bold tracking-[-0.02em] flex items-center gap-1.5">
-              <ShieldCheckIcon className="w-4 h-4 text-[#E54D2E]" />
-              <span>Data Quality & Review</span>
+            <span className="text-[#C8C5BD]">/</span>
+            <h1 className="text-[13px] font-semibold tracking-[-0.01em] text-[#181817]">
+              Admin
             </h1>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-4 text-xs">
             <Link
               href="/account"
-              className="text-xs font-medium text-[#5E5C57] hover:text-[#141413]"
+              className="text-[#6B6965] hover:text-[#181817] transition-colors"
             >
               {currentUser ? currentUser.name : 'Account'}
             </Link>
@@ -384,141 +353,131 @@ export default function AdminDashboardPage() {
                 type="button"
                 onClick={() => refreshData()}
                 disabled={busyAction !== null}
-                className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded border border-[#E5E3DD] bg-white hover:bg-[#F3F2EE] text-xs font-medium cursor-pointer"
+                className="text-[#6B6965] hover:text-[#181817] disabled:opacity-40 cursor-pointer"
               >
-                <ArrowPathIcon
-                  className={`w-3.5 h-3.5 ${busyAction ? 'animate-spin' : ''}`}
-                />
-                <span>Refresh</span>
+                {busyAction ? 'Working…' : 'Refresh'}
               </button>
             )}
           </div>
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-4xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+      <main className="flex-1 w-full max-w-3xl mx-auto px-4 sm:px-6 py-7 space-y-9">
         {!authChecked || isLoading ? (
-          <div className="rounded-lg border border-[#E5E3DD] bg-white p-8 text-center text-xs text-[#6B6965]">
-            Loading...
-          </div>
+          <p className="py-10 text-center text-xs text-[#7A7872]">Loading…</p>
         ) : !isAdminOrModerator(currentUser) ? (
-          <section className="rounded-lg border border-[#E5E3DD] bg-white p-8 text-center space-y-3 max-w-md mx-auto">
-            <LockClosedIcon className="w-8 h-8 text-[#8A8780] mx-auto" />
-            <h2 className="text-sm font-bold">
+          <section className="py-12 max-w-sm mx-auto text-center space-y-3">
+            <h2 className="text-sm font-semibold text-[#181817]">
               Admin or moderator access required
             </h2>
-            <p className="text-xs text-[#6B6965]">
+            <p className="text-xs text-[#6B6965] leading-relaxed">
               {currentUser
-                ? 'Your account does not have permission to view data quality and moderation tools.'
-                : 'Please sign in with an admin or moderator account to view this page.'}
+                ? 'Your account does not have permission to view admin tools.'
+                : 'Sign in with an admin or moderator account to continue.'}
             </p>
-            <Link
-              href="/account"
-              className="inline-flex items-center justify-center h-8 px-4 rounded-md bg-[#E54D2E] hover:bg-[#CF3E21] text-white text-xs font-semibold"
-            >
-              {currentUser ? 'Go to Account' : 'Sign in'}
-            </Link>
+            <div className="pt-1">
+              <Link
+                href="/account"
+                className="inline-flex items-center justify-center h-8 px-4 rounded border border-[#181817] bg-[#181817] hover:bg-[#2E2D2A] text-white text-xs font-medium"
+              >
+                {currentUser ? 'Account' : 'Sign in'}
+              </Link>
+            </div>
           </section>
         ) : (
           <>
             {error && (
-              <div
+              <p
                 role="alert"
-                className="rounded-md border border-[#F2C6BC] bg-[#FFF5F2] px-4 py-2.5 text-xs text-[#A82B13]"
+                className="border-l-2 border-[#9B2C2C] pl-3 py-1 text-xs text-[#9B2C2C]"
               >
                 {error}
-              </div>
+              </p>
             )}
             {notice && (
-              <div
+              <p
                 role="status"
-                className="rounded-md border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800"
+                className="border-l-2 border-[#3F5F4A] pl-3 py-1 text-xs text-[#3F5F4A]"
               >
                 {notice}
-              </div>
+              </p>
             )}
 
-            {/* SECTION 1 (TOP): DATA QUALITY CHECKS — NON-TECH FRIENDLY */}
+            {/* 1. DATA QUALITY CHECKS */}
             {overview && (
-              <section
-                aria-label="Data quality checks"
-                className="space-y-4"
-              >
-                <div className="rounded-lg border border-[#E5E3DD] bg-white p-5 flex flex-wrap items-center justify-between gap-4">
-                  <div className="space-y-1">
-                    <div className="text-[11px] font-semibold uppercase tracking-wider text-[#6B6965]">
-                      Overall Data Health
-                    </div>
+              <section aria-label="Data quality checks" className="space-y-4">
+                <div className="flex flex-wrap items-baseline justify-between gap-3 pb-3 border-b border-[#E6E4DE]">
+                  <div className="flex items-baseline gap-3">
+                    <h2 className="text-sm font-semibold">Data Health</h2>
                     {latestQuality ? (
-                      <div className="flex items-center gap-3">
-                        <span className="text-3xl font-bold tabular-nums">
-                          {Math.round(latestQuality.overall_score)}
-                          <span className="text-sm font-normal text-[#8A8780]">
-                            /100
-                          </span>
-                        </span>
-                        <FriendlyStatusBadge status={latestQuality.overall_status} />
-                      </div>
+                      <span className="text-sm font-semibold tabular-nums">
+                        {Math.round(latestQuality.overall_score)}/100
+                      </span>
                     ) : (
-                      <p className="text-xs text-[#6B6965]">
-                        No check has been run yet.
-                      </p>
+                      <span className="text-xs text-[#7A7872]">Not evaluated</span>
                     )}
                     {latestQuality && (
-                      <p className="text-xs text-[#6B6965]">
-                        {latestQuality.passed_checks} healthy ·{' '}
-                        {latestQuality.warned_checks} need attention ·{' '}
-                        {latestQuality.failed_checks} issues
-                      </p>
+                      <StatusLabel status={latestQuality.overall_status} />
                     )}
                   </div>
-
-                  {/* Simple human-readable inventory */}
-                  <div className="grid grid-cols-3 sm:grid-cols-5 gap-3 text-center">
-                    {[
-                      ['People', overview.graph.entities_by_type.person || 0],
-                      ['Events', overview.graph.entities_by_type.event || 0],
-                      [
-                        'Orgs',
-                        overview.graph.entities_by_type.organization || 0,
-                      ],
-                      ['Places', overview.graph.entities_by_type.place || 0],
-                      [
-                        'Articles',
-                        overview.graph.entities_by_type.publication || 0,
-                      ],
-                    ].map(([label, val]) => (
-                      <div
-                        key={String(label)}
-                        className="rounded-md bg-[#FAF9F7] border border-[#EFECE6] px-3 py-2"
-                      >
-                        <div className="text-[11px] text-[#6B6965]">{label}</div>
-                        <div className="text-sm font-bold tabular-nums">
-                          {Number(val).toLocaleString()}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
+                  {latestQuality && (
+                    <span className="text-[11px] text-[#7A7872] tabular-nums">
+                      {latestQuality.passed_checks} healthy ·{' '}
+                      {latestQuality.warned_checks} attention ·{' '}
+                      {latestQuality.failed_checks} issues
+                    </span>
+                  )}
                 </div>
 
+                <p className="text-xs text-[#6B6965] tabular-nums">
+                  People{' '}
+                  <strong className="font-medium text-[#181817]">
+                    {(overview.graph.entities_by_type.person || 0).toLocaleString()}
+                  </strong>
+                  {' · '}Events{' '}
+                  <strong className="font-medium text-[#181817]">
+                    {(overview.graph.entities_by_type.event || 0).toLocaleString()}
+                  </strong>
+                  {' · '}Orgs{' '}
+                  <strong className="font-medium text-[#181817]">
+                    {(
+                      overview.graph.entities_by_type.organization || 0
+                    ).toLocaleString()}
+                  </strong>
+                  {' · '}Places{' '}
+                  <strong className="font-medium text-[#181817]">
+                    {(overview.graph.entities_by_type.place || 0).toLocaleString()}
+                  </strong>
+                  {' · '}Articles{' '}
+                  <strong className="font-medium text-[#181817]">
+                    {(
+                      overview.graph.entities_by_type.publication || 0
+                    ).toLocaleString()}
+                  </strong>
+                </p>
+
                 {latestQuality?.checks && (
-                  <div className="rounded-lg border border-[#E5E3DD] bg-white divide-y divide-[#EFECE6]">
+                  <div className="divide-y divide-[#ECEAE4] border-y border-[#E6E4DE] bg-white">
                     {latestQuality.checks.map((chk) => (
-                      <div key={chk.name} className="px-4 py-3 space-y-1">
-                        <div className="flex items-center justify-between gap-3">
-                          <div className="flex items-center gap-2.5">
-                            <FriendlyStatusBadge status={chk.status} />
-                            <span className="text-xs font-semibold text-[#141413]">
+                      <div key={chk.name} className="px-3.5 py-2.5 space-y-1">
+                        <div className="flex items-baseline justify-between gap-3 text-xs">
+                          <div className="flex items-baseline gap-2.5 min-w-0">
+                            <span className="w-16 shrink-0">
+                              <StatusLabel status={chk.status} />
+                            </span>
+                            <span className="font-medium text-[#181817]">
                               {FRIENDLY_CHECK_LABELS[chk.name] || chk.name}
                             </span>
                           </div>
-                          <span className="text-xs font-semibold tabular-nums text-[#5E5C57]">
+                          <span className="text-[11px] tabular-nums text-[#6B6965] shrink-0">
                             {Math.round(chk.score)}%
                           </span>
                         </div>
-                        <p className="text-xs text-[#6B6965]">{chk.summary}</p>
+                        <p className="text-[11px] text-[#6B6965] pl-[74px]">
+                          {chk.summary}
+                        </p>
                         {chk.sample_failures.length > 0 && (
-                          <ul className="mt-1 pl-4 list-disc text-[11px] text-[#A82B13] space-y-0.5">
+                          <ul className="pl-[88px] list-disc text-[11px] text-[#9B2C2C] space-y-0.5">
                             {chk.sample_failures.slice(0, 5).map((f, idx) => (
                               <li key={idx}>{f}</li>
                             ))}
@@ -531,37 +490,34 @@ export default function AdminDashboardPage() {
               </section>
             )}
 
-            {/* SECTION 2: HUMAN-IN-THE-LOOP REVIEW QUEUE (ACTIONABLE ONLY, NO STATIC TEXT) */}
+            {/* 2. NEEDS HUMAN REVIEW */}
             {hitl && (
               <section aria-label="Needs review" className="space-y-4">
-                <h2 className="text-sm font-bold text-[#141413]">
+                <h2 className="text-sm font-semibold pb-2 border-b border-[#E6E4DE]">
                   Needs Human Review
                 </h2>
 
                 {/* Missing Biographies */}
-                <div className="rounded-lg border border-[#E5E3DD] bg-white p-4 space-y-2.5">
-                  <h3 className="text-xs font-semibold text-[#5E5C57]">
-                    People Missing a Biography (
-                    {hitl.queues.missing_top_bios.length})
+                <div className="space-y-2">
+                  <h3 className="text-xs font-medium text-[#6B6965]">
+                    Missing biographies ({hitl.queues.missing_top_bios.length})
                   </h3>
                   {hitl.queues.missing_top_bios.length === 0 ? (
-                    <p className="text-xs text-[#6B6965]">
-                      All top people have biographies.
-                    </p>
+                    <p className="text-xs text-[#7A7872]">None.</p>
                   ) : (
-                    <div className="divide-y divide-[#EFECE6]">
+                    <div className="divide-y divide-[#ECEAE4] border-y border-[#E6E4DE] bg-white">
                       {hitl.queues.missing_top_bios.map((p) => (
-                        <div key={p.id} className="py-2.5 space-y-1.5 text-xs">
-                          <div className="flex items-center justify-between">
+                        <div key={p.id} className="px-3.5 py-2.5 space-y-1.5 text-xs">
+                          <div className="flex items-baseline justify-between gap-2">
                             <Link
                               href={`/person?id=${p.id}`}
-                              className="font-semibold hover:text-[#E54D2E]"
+                              className="font-medium text-[#181817] hover:underline"
                             >
-                              {p.name}{' '}
-                              {p.country_code ? `(${p.country_code})` : ''}
+                              {p.name}
+                              {p.country_code ? ` (${p.country_code})` : ''}
                             </Link>
-                            <span className="text-[11px] text-[#8A8780] tabular-nums">
-                              {p.connection_count} connections
+                            <span className="text-[11px] text-[#7A7872] tabular-nums">
+                              {p.connection_count} links
                             </span>
                           </div>
                           <div className="flex gap-2">
@@ -574,14 +530,14 @@ export default function AdminDashboardPage() {
                                   [p.id]: e.target.value,
                                 }))
                               }
-                              placeholder="Write a short factual biography..."
-                              className="flex-1 h-7 px-2.5 rounded border border-[#E5E3DD] text-xs"
+                              placeholder="Short factual biography…"
+                              className="flex-1 h-7 px-2 rounded border border-[#DDDAD2] bg-white text-xs focus:outline-none focus:border-[#181817]"
                             />
                             <button
                               type="button"
                               disabled={busyAction !== null}
                               onClick={() => handleSaveBio(p.id)}
-                              className="h-7 px-3 rounded bg-[#141413] text-white text-[11px] font-semibold cursor-pointer shrink-0"
+                              className="h-7 px-3 rounded border border-[#181817] bg-[#181817] hover:bg-[#2E2D2A] disabled:opacity-40 text-white text-[11px] font-medium cursor-pointer shrink-0"
                             >
                               Save
                             </button>
@@ -592,22 +548,23 @@ export default function AdminDashboardPage() {
                   )}
                 </div>
 
-                {/* Suspicious Person Names */}
+                {/* Suspicious Person Entries */}
                 {hitl.queues.ner_junk_candidates.length > 0 && (
-                  <div className="rounded-lg border border-[#E5E3DD] bg-white p-4 space-y-2.5">
-                    <h3 className="text-xs font-semibold text-[#5E5C57]">
-                      Suspicious Person Entries (
-                      {hitl.queues.ner_junk_candidates.length})
+                  <div className="space-y-2">
+                    <h3 className="text-xs font-medium text-[#6B6965]">
+                      Suspicious entries ({hitl.queues.ner_junk_candidates.length})
                     </h3>
-                    <div className="divide-y divide-[#EFECE6]">
+                    <div className="divide-y divide-[#ECEAE4] border-y border-[#E6E4DE] bg-white">
                       {hitl.queues.ner_junk_candidates.map((j) => (
                         <div
                           key={j.id}
-                          className="py-2 flex items-center justify-between gap-3 text-xs"
+                          className="px-3.5 py-2 flex items-center justify-between gap-3 text-xs"
                         >
-                          <div>
-                            <span className="font-semibold">{j.name}</span>
-                            <span className="ml-2 text-[11px] text-[#8A8780]">
+                          <div className="min-w-0">
+                            <span className="font-medium text-[#181817]">
+                              {j.name}
+                            </span>
+                            <span className="ml-2 text-[11px] text-[#7A7872]">
                               {j.reason}
                             </span>
                           </div>
@@ -615,10 +572,9 @@ export default function AdminDashboardPage() {
                             type="button"
                             disabled={busyAction !== null}
                             onClick={() => handlePurgeEntity(j.id, j.name)}
-                            className="inline-flex items-center gap-1 h-7 px-2.5 rounded border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-[11px] font-semibold cursor-pointer shrink-0"
+                            className="text-[11px] font-medium text-[#9B2C2C] hover:underline disabled:opacity-40 cursor-pointer shrink-0"
                           >
-                            <TrashIcon className="w-3.5 h-3.5" />
-                            <span>Remove</span>
+                            Remove
                           </button>
                         </div>
                       ))}
@@ -628,20 +584,21 @@ export default function AdminDashboardPage() {
 
                 {/* Unrated News Outlets */}
                 {hitl.queues.unclassified_media.length > 0 && (
-                  <div className="rounded-lg border border-[#E5E3DD] bg-white p-4 space-y-2.5">
-                    <h3 className="text-xs font-semibold text-[#5E5C57]">
-                      Unrated News Outlets (
-                      {hitl.queues.unclassified_media.length})
+                  <div className="space-y-2">
+                    <h3 className="text-xs font-medium text-[#6B6965]">
+                      Unrated news outlets ({hitl.queues.unclassified_media.length})
                     </h3>
-                    <div className="divide-y divide-[#EFECE6]">
+                    <div className="divide-y divide-[#ECEAE4] border-y border-[#E6E4DE] bg-white">
                       {hitl.queues.unclassified_media.slice(0, 8).map((u) => (
                         <div
                           key={u.publisher}
-                          className="py-2 flex items-center justify-between gap-3 text-xs"
+                          className="px-3.5 py-2 flex items-center justify-between gap-3 text-xs"
                         >
                           <div className="min-w-0">
-                            <span className="font-semibold">{u.publisher}</span>
-                            <span className="ml-2 text-[11px] text-[#6B6965] tabular-nums">
+                            <span className="font-medium text-[#181817]">
+                              {u.publisher}
+                            </span>
+                            <span className="ml-2 text-[11px] text-[#7A7872] tabular-nums">
                               {u.publication_count} articles
                             </span>
                           </div>
@@ -651,9 +608,9 @@ export default function AdminDashboardPage() {
                               setMediaDomain(u.suggested_domain);
                               setMediaName(u.publisher);
                             }}
-                            className="h-7 px-2.5 rounded border border-[#D8D5CD] bg-white hover:bg-[#F3F2EE] text-[11px] font-semibold cursor-pointer shrink-0"
+                            className="text-[11px] font-medium text-[#181817] hover:underline cursor-pointer shrink-0"
                           >
-                            Rate outlet
+                            Rate
                           </button>
                         </div>
                       ))}
@@ -663,89 +620,56 @@ export default function AdminDashboardPage() {
               </section>
             )}
 
-            {/* SECTION 3: MEDIA SOURCES & RELIABILITY */}
+            {/* 3. MEDIA SOURCES & RELIABILITY */}
             {overview && (
               <section
                 aria-label="Media sources and reliability"
                 className="space-y-4"
               >
-                <h2 className="text-sm font-bold text-[#141413]">
-                  Media Sources & Reliability
-                </h2>
-
-                <div className="rounded-lg border border-[#E5E3DD] bg-white p-4 space-y-3">
-                  <p className="text-xs text-[#5E5C57]">
+                <div className="flex flex-wrap items-baseline justify-between gap-2 pb-2 border-b border-[#E6E4DE]">
+                  <h2 className="text-sm font-semibold">
+                    Media Sources & Reliability
+                  </h2>
+                  <span className="text-[11px] text-[#6B6965] tabular-nums">
                     {overview.media_distribution.rated_publications.toLocaleString()}{' '}
-                    of{' '}
+                    /{' '}
                     {overview.media_distribution.total_publications.toLocaleString()}{' '}
-                    articles rated · average reliability{' '}
-                    <strong>
-                      {Math.round(
-                        overview.media_distribution.avg_reliability * 100
-                      )}
-                      %
-                    </strong>
-                  </p>
-
-                  <div className="h-3 w-full rounded-full overflow-hidden flex bg-[#EFECE6]">
-                    <div
-                      style={{
-                        width: `${(leftTotal / ratedSpectrumTotal) * 100}%`,
-                      }}
-                      className="bg-blue-500"
-                    />
-                    <div
-                      style={{
-                        width: `${(centerTotal / ratedSpectrumTotal) * 100}%`,
-                      }}
-                      className="bg-stone-500"
-                    />
-                    <div
-                      style={{
-                        width: `${(rightTotal / ratedSpectrumTotal) * 100}%`,
-                      }}
-                      className="bg-red-500"
-                    />
-                  </div>
-                  <div className="flex flex-wrap gap-4 text-[11px] font-medium text-[#5E5C57] tabular-nums">
-                    <span className="flex items-center gap-1.5">
-                      <span className="w-2.5 h-2.5 rounded-full bg-blue-500" />
-                      Left / Center-Left: {leftTotal.toLocaleString()}
-                    </span>
-                    <span className="flex items-center gap-1.5">
-                      <span className="w-2.5 h-2.5 rounded-full bg-stone-500" />
-                      Center: {centerTotal.toLocaleString()}
-                    </span>
-                    <span className="flex items-center gap-1.5">
-                      <span className="w-2.5 h-2.5 rounded-full bg-red-500" />
-                      Right / Center-Right: {rightTotal.toLocaleString()}
-                    </span>
-                  </div>
+                    rated ·{' '}
+                    {Math.round(
+                      overview.media_distribution.avg_reliability * 100
+                    )}
+                    % avg reliability
+                  </span>
                 </div>
 
-                {/* Rate / Override Media Outlet Form */}
+                <p className="text-xs text-[#6B6965] tabular-nums">
+                  Left {leftTotal.toLocaleString()} · Center{' '}
+                  {centerTotal.toLocaleString()} · Right{' '}
+                  {rightTotal.toLocaleString()}
+                </p>
+
                 <form
                   onSubmit={handleSaveMediaOutlet}
-                  className="rounded-lg border border-[#E5E3DD] bg-white p-4 space-y-3"
+                  className="border-y border-[#E6E4DE] bg-white px-3.5 py-3 space-y-2.5"
                 >
-                  <h3 className="text-xs font-semibold text-[#5E5C57]">
-                    Add or Update a Media Outlet
-                  </h3>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div className="text-xs font-medium text-[#6B6965]">
+                    Add or update outlet
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                     <input
                       type="text"
                       required
                       value={mediaDomain}
                       onChange={(e) => setMediaDomain(e.target.value)}
-                      placeholder="Website (e.g. onet.pl)"
-                      className="h-8 px-2.5 rounded border border-[#E5E3DD] text-xs"
+                      placeholder="Domain (e.g. onet.pl)"
+                      className="h-7 px-2 rounded border border-[#DDDAD2] text-xs focus:outline-none focus:border-[#181817]"
                     />
                     <input
                       type="text"
                       value={mediaName}
                       onChange={(e) => setMediaName(e.target.value)}
-                      placeholder="Outlet name (e.g. Onet)"
-                      className="h-8 px-2.5 rounded border border-[#E5E3DD] text-xs"
+                      placeholder="Name (e.g. Onet)"
+                      className="h-7 px-2 rounded border border-[#DDDAD2] text-xs focus:outline-none focus:border-[#181817]"
                     />
                     <input
                       type="text"
@@ -753,13 +677,13 @@ export default function AdminDashboardPage() {
                       value={mediaCountry}
                       onChange={(e) => setMediaCountry(e.target.value)}
                       placeholder="Country (e.g. PL)"
-                      className="h-8 px-2.5 rounded border border-[#E5E3DD] text-xs"
+                      className="h-7 px-2 rounded border border-[#DDDAD2] text-xs focus:outline-none focus:border-[#181817]"
                     />
                     <select
                       aria-label="Political leaning"
                       value={mediaLeaning}
                       onChange={(e) => setMediaLeaning(e.target.value)}
-                      className="h-8 px-2 rounded border border-[#E5E3DD] text-xs bg-white"
+                      className="h-7 px-2 rounded border border-[#DDDAD2] text-xs bg-white"
                     >
                       <option value="left">Left</option>
                       <option value="center_left">Center-Left</option>
@@ -772,7 +696,7 @@ export default function AdminDashboardPage() {
                       aria-label="Reliability tier"
                       value={mediaTier}
                       onChange={(e) => setMediaTier(e.target.value)}
-                      className="h-8 px-2 rounded border border-[#E5E3DD] text-xs bg-white"
+                      className="h-7 px-2 rounded border border-[#DDDAD2] text-xs bg-white"
                     >
                       <option value="high">High reliability</option>
                       <option value="medium">Medium reliability</option>
@@ -787,7 +711,7 @@ export default function AdminDashboardPage() {
                       value={mediaReliability}
                       onChange={(e) => setMediaReliability(e.target.value)}
                       placeholder="Score (0.0 – 1.0)"
-                      className="h-8 px-2.5 rounded border border-[#E5E3DD] text-xs"
+                      className="h-7 px-2 rounded border border-[#DDDAD2] text-xs focus:outline-none focus:border-[#181817]"
                     />
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -795,61 +719,57 @@ export default function AdminDashboardPage() {
                       type="text"
                       value={mediaNotes}
                       onChange={(e) => setMediaNotes(e.target.value)}
-                      placeholder="Optional note"
-                      className="flex-1 min-w-[200px] h-8 px-2.5 rounded border border-[#E5E3DD] text-xs"
+                      placeholder="Note (optional)"
+                      className="flex-1 min-w-[180px] h-7 px-2 rounded border border-[#DDDAD2] text-xs focus:outline-none focus:border-[#181817]"
                     />
                     <button
                       type="submit"
                       disabled={busyAction !== null}
-                      className="h-8 px-4 rounded bg-[#E54D2E] hover:bg-[#CF3E21] text-white text-xs font-semibold cursor-pointer"
+                      className="h-7 px-3.5 rounded border border-[#181817] bg-[#181817] hover:bg-[#2E2D2A] disabled:opacity-40 text-white text-xs font-medium cursor-pointer"
                     >
                       Save rating
                     </button>
                   </div>
                 </form>
 
-                {/* Outlet Directory */}
-                <div className="rounded-lg border border-[#E5E3DD] bg-white overflow-hidden">
-                  <div className="px-4 py-3 border-b border-[#EFECE6] flex items-center justify-between gap-3">
-                    <h3 className="text-xs font-semibold text-[#5E5C57]">
-                      Rated News Outlets ({filteredOutlets.length})
-                    </h3>
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-xs font-medium text-[#6B6965]">
+                      Rated outlets ({filteredOutlets.length})
+                    </span>
                     <input
                       type="text"
                       value={mediaSearch}
                       onChange={(e) => setMediaSearch(e.target.value)}
-                      placeholder="Search outlets..."
-                      className="h-7 px-2.5 rounded border border-[#E5E3DD] text-xs w-52"
+                      placeholder="Filter outlets…"
+                      className="h-7 px-2 rounded border border-[#DDDAD2] bg-white text-xs w-48 focus:outline-none focus:border-[#181817]"
                     />
                   </div>
-                  <div className="overflow-x-auto max-h-[340px]">
+                  <div className="overflow-x-auto max-h-[300px] border-y border-[#E6E4DE] bg-white">
                     <table className="w-full text-left text-xs">
-                      <thead className="bg-[#FAF9F7] text-[11px] text-[#6B6965] border-b border-[#EFECE6] sticky top-0">
+                      <thead className="bg-[#FAF9F6] text-[11px] text-[#6B6965] border-b border-[#E6E4DE] sticky top-0">
                         <tr>
-                          <th className="px-4 py-2">Outlet</th>
-                          <th className="px-4 py-2">Website</th>
-                          <th className="px-4 py-2">Leaning</th>
-                          <th className="px-4 py-2">Reliability</th>
+                          <th className="px-3.5 py-1.5 font-medium">Outlet</th>
+                          <th className="px-3.5 py-1.5 font-medium">Domain</th>
+                          <th className="px-3.5 py-1.5 font-medium">Leaning</th>
+                          <th className="px-3.5 py-1.5 font-medium text-right">
+                            Reliability
+                          </th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-[#EFECE6]">
+                      <tbody className="divide-y divide-[#ECEAE4]">
                         {filteredOutlets.map((o) => (
                           <tr key={o.domain}>
-                            <td className="px-4 py-2 font-medium">{o.name}</td>
-                            <td className="px-4 py-2 text-[#6B6965]">
+                            <td className="px-3.5 py-1.5 font-medium text-[#181817]">
+                              {o.name}
+                            </td>
+                            <td className="px-3.5 py-1.5 text-[#6B6965]">
                               {o.domain}
                             </td>
-                            <td className="px-4 py-2">
-                              <span
-                                className={`inline-flex px-2 py-0.5 rounded border text-[11px] font-medium ${
-                                  LEANING_STYLES[o.political_leaning] ||
-                                  LEANING_STYLES.unknown
-                                }`}
-                              >
-                                {o.political_leaning.replace('_', '-')}
-                              </span>
+                            <td className="px-3.5 py-1.5 text-[#5E5C57]">
+                              {o.political_leaning.replace('_', '-')}
                             </td>
-                            <td className="px-4 py-2 tabular-nums">
+                            <td className="px-3.5 py-1.5 tabular-nums text-right text-[#181817]">
                               {Math.round(o.reliability_score * 100)}%
                             </td>
                           </tr>
@@ -861,18 +781,18 @@ export default function AdminDashboardPage() {
               </section>
             )}
 
-            {/* SECTION 4 (LAST): PIPELINES & EVALUATIONS */}
+            {/* 4. PIPELINES & EVALUATIONS */}
             {overview && (
               <section
                 aria-label="Pipelines and evaluations"
-                className="space-y-4 pt-2 border-t border-[#E5E3DD]"
+                className="space-y-4"
               >
-                <h2 className="text-sm font-bold text-[#141413]">
+                <h2 className="text-sm font-semibold pb-2 border-b border-[#E6E4DE]">
                   Pipelines & Evaluations
                 </h2>
 
                 {isAdmin && (
-                  <div className="rounded-lg border border-[#E5E3DD] bg-white p-4 flex flex-wrap gap-2">
+                  <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
                       disabled={busyAction !== null}
@@ -882,7 +802,7 @@ export default function AdminDashboardPage() {
                           '/api/system/quality-check'
                         )
                       }
-                      className="h-8 px-3 rounded-md bg-[#E54D2E] hover:bg-[#CF3E21] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                      className="h-7 px-3 rounded border border-[#181817] bg-[#181817] hover:bg-[#2E2D2A] disabled:opacity-40 text-white text-xs font-medium cursor-pointer"
                     >
                       Run Quality Check
                     </button>
@@ -895,7 +815,7 @@ export default function AdminDashboardPage() {
                           '/api/admin/media-outlets/seed'
                         )
                       }
-                      className="h-8 px-3 rounded-md bg-[#141413] hover:bg-[#2E2D2A] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                      className="h-7 px-3 rounded border border-[#D4D1C9] bg-white hover:bg-[#F3F2EE] disabled:opacity-40 text-[#181817] text-xs font-medium cursor-pointer"
                     >
                       Update Media Ratings
                     </button>
@@ -908,7 +828,7 @@ export default function AdminDashboardPage() {
                           '/api/system/jobs/deduplicate?max_merges=1000'
                         )
                       }
-                      className="h-8 px-3 rounded-md border border-[#D8D5CD] bg-white hover:bg-[#F3F2EE] disabled:opacity-50 text-xs font-semibold cursor-pointer"
+                      className="h-7 px-3 rounded border border-[#D4D1C9] bg-white hover:bg-[#F3F2EE] disabled:opacity-40 text-[#181817] text-xs font-medium cursor-pointer"
                     >
                       Clean Duplicates
                     </button>
@@ -921,7 +841,7 @@ export default function AdminDashboardPage() {
                           '/api/system/jobs/refresh_weights'
                         )
                       }
-                      className="h-8 px-3 rounded-md border border-[#D8D5CD] bg-white hover:bg-[#F3F2EE] disabled:opacity-50 text-xs font-semibold cursor-pointer"
+                      className="h-7 px-3 rounded border border-[#D4D1C9] bg-white hover:bg-[#F3F2EE] disabled:opacity-40 text-[#181817] text-xs font-medium cursor-pointer"
                     >
                       Refresh Rankings
                     </button>
@@ -934,7 +854,7 @@ export default function AdminDashboardPage() {
                           '/api/system/jobs/enrich_descriptions?limit=300'
                         )
                       }
-                      className="h-8 px-3 rounded-md border border-[#D8D5CD] bg-white hover:bg-[#F3F2EE] disabled:opacity-50 text-xs font-semibold cursor-pointer"
+                      className="h-7 px-3 rounded border border-[#D4D1C9] bg-white hover:bg-[#F3F2EE] disabled:opacity-40 text-[#181817] text-xs font-medium cursor-pointer"
                     >
                       Fetch Missing Biographies
                     </button>
@@ -942,24 +862,30 @@ export default function AdminDashboardPage() {
                 )}
 
                 {overview.recent_runs.length > 0 && (
-                  <div className="rounded-lg border border-[#E5E3DD] bg-white divide-y divide-[#EFECE6]">
-                    {overview.recent_runs.slice(0, 8).map((run) => (
-                      <div
-                        key={run.id}
-                        className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
-                      >
-                        <div className="flex items-center gap-2.5">
-                          <FriendlyStatusBadge status={run.status} />
-                          <span className="font-medium">
-                            {FRIENDLY_PIPELINE_LABELS[run.pipeline_name] ||
-                              run.pipeline_name}
+                  <div className="divide-y divide-[#ECEAE4] border-y border-[#E6E4DE] bg-white">
+                    {overview.recent_runs.slice(0, 8).map((run) => {
+                      const dur = formatDurationSeconds(run.duration_ms);
+                      return (
+                        <div
+                          key={run.id}
+                          className="px-3.5 py-2 flex items-baseline justify-between gap-3 text-xs"
+                        >
+                          <div className="flex items-baseline gap-2.5 min-w-0">
+                            <span className="w-16 shrink-0">
+                              <StatusLabel status={run.status} />
+                            </span>
+                            <span className="font-medium text-[#181817] truncate">
+                              {FRIENDLY_PIPELINE_LABELS[run.pipeline_name] ||
+                                run.pipeline_name}
+                            </span>
+                          </div>
+                          <span className="text-[11px] text-[#7A7872] tabular-nums shrink-0">
+                            {dur ? `${dur} · ` : ''}
+                            {run.started_at.slice(0, 16).replace('T', ' ')}
                           </span>
                         </div>
-                        <span className="text-[11px] text-[#8A8780] tabular-nums">
-                          {run.started_at.slice(0, 16).replace('T', ' ')}
-                        </span>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </section>

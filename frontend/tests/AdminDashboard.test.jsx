@@ -191,6 +191,9 @@ describe('AdminDashboardPage', () => {
     expect(screen.getByText('Reuters')).toBeInTheDocument();
     expect(screen.getByText('Pipelines & Evaluations')).toBeInTheDocument();
 
+    // Verify minimalist layout: zero decorative SVG icons on admin dashboard
+    expect(document.querySelectorAll('svg').length).toBe(0);
+
     // Verify section ordering: Data Quality -> Needs Review -> Media -> Pipelines LAST
     const sections = screen.getAllByRole('region');
     expect(sections[0]).toHaveAccessibleName('Data quality checks');
