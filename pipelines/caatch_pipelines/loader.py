@@ -1,6 +1,7 @@
 """High-throughput bulk loader from partitioned Parquet into CockroachDB/PostgreSQL or SQLite."""
 
 import asyncio
+import logging
 import random
 import sqlite3
 import uuid
@@ -15,6 +16,8 @@ from caatch_pipelines.sources.gdelt import normalize_entity_name
 from caatch_pipelines.state import SyncStateStore
 from caatch_pipelines.storage import ParquetStore
 from caatch_pipelines.transform import TransformedDataset
+
+_logger = logging.getLogger("caatch_pipelines.loader")
 
 
 async def _execute_with_retry(
@@ -35,9 +38,26 @@ async def _execute_with_retry(
         ) as exc:
             sqlstate = getattr(exc, "sqlstate", None)
             if sqlstate not in {"40001", "40P01"} or attempt >= max_attempts:
+                _logger.error(
+                    "Loader SQL failed on attempt %d/%d (sqlstate=%s): %s",
+                    attempt,
+                    max_attempts,
+                    sqlstate,
+                    exc,
+                    exc_info=True,
+                )
                 raise
             delay = min(3.0, base_delay * (2 ** (attempt - 1)))
-            await asyncio.sleep(delay + random.uniform(0.0, delay * 0.35))
+            wait_s = delay + random.uniform(0.0, delay * 0.35)
+            _logger.warning(
+                "Loader CockroachDB retry %d/%d in %.2fs (sqlstate=%s): %s",
+                attempt,
+                max_attempts,
+                wait_s,
+                sqlstate,
+                str(exc)[:180],
+            )
+            await asyncio.sleep(wait_s)
     raise RuntimeError("Exhausted DB retry attempts")  # pragma: no cover
 
 

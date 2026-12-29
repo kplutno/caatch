@@ -22,7 +22,7 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "caatch.selectorLabels" . | nindent 14 }}
-              app: ingestion
+              app: pipelines
       ports:
         - protocol: TCP
           port: {{ .Values.cockroach.port }}

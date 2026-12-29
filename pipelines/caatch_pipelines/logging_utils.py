@@ -115,6 +115,25 @@ class _NonBlockingQueueHandler(logging.handlers.QueueHandler):
         super().__init__(log_queue)
         self._bounded_queue = log_queue
 
+    def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
+        # Capture ContextVar on the CALLER thread before handing off to QueueListener thread!
+        ctx = _pipeline_ctx.get()
+        if ctx:
+            clean_ctx = {k: v for k, v in ctx.items() if v}
+            existing = getattr(record, "pipeline", None)
+            if isinstance(existing, dict):
+                record.pipeline = {**clean_ctx, **existing}
+            else:
+                record.pipeline = clean_ctx
+            if getattr(record, "event", None) is None:
+                record.event = {
+                    "kind": "pipeline_log",
+                    "category": "pipeline",
+                    "outcome": "unknown",
+                }
+        prepared: logging.LogRecord = super().prepare(record)
+        return prepared
+
     def enqueue(self, record: logging.LogRecord) -> None:
         try:
             self._bounded_queue.put_nowait(record)
@@ -233,16 +252,19 @@ def emit_pipeline_run_log(
         if is_error
         else ("unknown" if norm_status == "running" else "success")
     )
+    ctx = _pipeline_ctx.get() or {}
     pipeline_fields: dict[str, Any] = {
         "name": pipeline_name,
         "status": "failed" if is_error else norm_status,
         "duration_ms": duration_ms,
         "stats": stats or {},
     }
-    if run_id:
-        pipeline_fields["run_id"] = run_id
-    if stage:
-        pipeline_fields["stage"] = stage
+    eff_run_id = run_id or ctx.get("run_id")
+    eff_stage = stage or ctx.get("stage")
+    if eff_run_id:
+        pipeline_fields["run_id"] = eff_run_id
+    if eff_stage:
+        pipeline_fields["stage"] = eff_stage
 
     extra: dict[str, Any] = {
         "event": {"kind": "pipeline_run", "category": "pipeline", "outcome": outcome},
@@ -276,27 +298,33 @@ def emit_pipeline_stage_log(
     stats: dict[str, Any] | None = None,
     error_type: str | None = None,
     error_message: str | None = None,
+    error_traceback: str | None = None,
 ) -> None:
     """Emit a non-blocking per-stage structured log correlated with the active `pipeline.run_id`."""
     is_error = status.lower() in {"failed", "failure", "error"}
     outcome = (
         "failure" if is_error else ("unknown" if status == "running" else "success")
     )
+    ctx = _pipeline_ctx.get() or {}
+    stage_pipeline: dict[str, Any] = {
+        "name": pipeline_name,
+        "stage": stage,
+        "status": status,
+        "duration_ms": round(duration_ms, 2),
+        "stats": stats or {},
+    }
+    if ctx.get("run_id"):
+        stage_pipeline["run_id"] = ctx["run_id"]
     extra: dict[str, Any] = {
         "event": {"kind": "pipeline_stage", "category": "pipeline", "outcome": outcome},
-        "pipeline": {
-            "name": pipeline_name,
-            "stage": stage,
-            "status": status,
-            "duration_ms": round(duration_ms, 2),
-            "stats": stats or {},
-        },
+        "pipeline": stage_pipeline,
         "latency_ms": round(duration_ms, 2),
     }
-    if is_error or error_type or error_message:
+    if is_error or error_type or error_message or error_traceback:
         extra["error"] = {
             "type": error_type or "StageError",
             "message": error_message or "",
+            **({"stack_trace": error_traceback[-8000:]} if error_traceback else {}),
         }
     msg = (
         f"pipeline.{pipeline_name}.{stage} FAILED ({duration_ms:.1f}ms): {error_message or ''}"

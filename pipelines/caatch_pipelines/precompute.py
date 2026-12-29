@@ -16,9 +16,11 @@ Moves ALL heavy batch computation off `caatch-backend` HTTP pods:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
+import random
 import re
 import time
 import traceback
@@ -49,6 +51,7 @@ from caatch_pipelines.logging_utils import (
 )
 from caatch_pipelines.parent_events import group_parent_events_sql
 from caatch_pipelines.reference_data import load_geo_scopes_map
+from caatch_pipelines.storyline_i18n import is_likely_english
 from caatch_pipelines.storyline_llm import StorylineLLMConfig
 
 PUB_VECTOR_DIM = DEFAULT_EMBEDDING_DIM
@@ -1462,6 +1465,49 @@ async def precompute_event_mention_projections(
     return total_written
 
 
+def _partition_person_feed_candidates(
+    cands: Sequence[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Select clean English Storylines for a person's feed card, excluding empty zombies and raw foreign noise.
+
+    1. Drops orphaned empty Storylines (`is_parent_event=True` with `subevent_count == 0`).
+    2. When active Storylines (`is_parent_event=True` and `subevent_count > 0`) exist, returns
+       ONLY those unified Storylines as primary candidates and pushes raw sub-events below them.
+    3. When a person has no Storylines materialized yet, only surfaces unparented raw events
+       whose title is cleanly English (preventing raw Russian/Polish/Greek/German headlines from
+       leaking onto the unified English feed).
+    """
+    valid_cands = [
+        c
+        for c in cands
+        if not (
+            bool(c.get("counterpart_is_parent_event"))
+            and int(c.get("counterpart_subevent_count") or 0) <= 0
+        )
+    ]
+    active_storylines = [
+        c
+        for c in valid_cands
+        if bool(c.get("counterpart_is_parent_event"))
+        and int(c.get("counterpart_subevent_count") or 0) > 0
+    ]
+    if active_storylines:
+        active_ids = {c["counterpart_id"] for c in active_storylines}
+        suppressed = [c for c in valid_cands if c["counterpart_id"] not in active_ids]
+        return active_storylines, suppressed
+
+    english_raw: list[dict[str, Any]] = []
+    suppressed_raw: list[dict[str, Any]] = []
+    for c in valid_cands:
+        if c.get("counterpart_parent_event_id") is None and is_likely_english(
+            str(c.get("counterpart_name") or "")
+        ):
+            english_raw.append(c)
+        else:
+            suppressed_raw.append(c)
+    return english_raw, suppressed_raw
+
+
 async def precompute_person_feed_projections(
     conn: asyncpg.Connection,
     *,
@@ -1534,7 +1580,17 @@ async def precompute_person_feed_projections(
         for r in bd_rows:
             breakdowns[r["anchor_id"]][str(r["cp_type"])] = int(r["cnt"])
 
-        # 2. Top 60 candidate events per person in 1 windowed query
+        # 2. Top 60 candidate events per person in 1 windowed query (active Storylines first, zero empty zombies)
+        empty_storyline_filter = (
+            "AND NOT (e.is_parent_event = true AND COALESCE(e.subevent_count, 0) = 0)"
+            if has_parent_cols
+            else ""
+        )
+        storyline_rank_order = (
+            "(e.is_parent_event AND COALESCE(e.subevent_count, 0) > 0) DESC, "
+            if has_parent_cols
+            else ""
+        )
         ev_rows = await conn.fetch(
             f"""
             WITH ranked AS (
@@ -1548,28 +1604,34 @@ async def precompute_person_feed_projections(
                     c.effective_at,
                     c.freshness,
                     c.weight,
-                    c.target_id AS event_id,
+                    e.id AS counterpart_id,
+                    e.name AS counterpart_name,
+                    e.type AS counterpart_type,
+                    e.description AS counterpart_description,
+                    e.url AS counterpart_url,
+                    e.publisher AS counterpart_publisher,
+                    e.country_code AS counterpart_country_code,
+                    e.country_name AS counterpart_country_name,
+                    e.city AS counterpart_city,
+                    e.occurred_at AS counterpart_occurred_at,
+                    e.ended_at AS counterpart_ended_at,
+                    e.published_at AS counterpart_published_at,
+                    e.source_updated_at AS counterpart_source_updated_at
+                    {parent_select_sql},
                     ROW_NUMBER() OVER (
                         PARTITION BY c.source_id
-                        ORDER BY c.weight DESC, c.freshness DESC, c.effective_at DESC NULLS LAST, c.id DESC
+                        ORDER BY {storyline_rank_order}c.weight DESC, c.freshness DESC, c.effective_at DESC NULLS LAST, c.id DESC
                     ) AS rn
                 FROM connection c
+                JOIN entity e ON e.id = c.target_id
                 WHERE c.source_id = ANY($1::uuid[])
                   AND c.target_type = 'event'
+                  AND e.type = 'event'
+                  {empty_storyline_filter}
             )
-            SELECT
-                r.person_id, r.id, r.label, r.description, r.start_time, r.end_time,
-                r.effective_at, r.freshness, r.weight,
-                e.id AS counterpart_id, e.name AS counterpart_name, e.type AS counterpart_type,
-                e.description AS counterpart_description, e.url AS counterpart_url,
-                e.publisher AS counterpart_publisher, e.country_code AS counterpart_country_code,
-                e.country_name AS counterpart_country_name, e.city AS counterpart_city,
-                e.occurred_at AS counterpart_occurred_at, e.ended_at AS counterpart_ended_at,
-                e.published_at AS counterpart_published_at, e.source_updated_at AS counterpart_source_updated_at
-                {parent_select_sql}
-            FROM ranked r
-            JOIN entity e ON e.id = r.event_id
-            WHERE r.rn <= 60
+            SELECT *
+            FROM ranked
+            WHERE rn <= 60
             """,
             batch_pids,
         )
@@ -1586,20 +1648,7 @@ async def precompute_person_feed_projections(
 
         for pid in batch_pids:
             cands = by_person.get(pid, [])
-            # Collapse child sub-events when their Parent Event is already linked to this person
-            present_parent_ids = {
-                c["counterpart_id"]
-                for c in cands
-                if c.get("counterpart_is_parent_event")
-            }
-            primary_cands: list[dict[str, Any]] = []
-            suppressed_cands: list[dict[str, Any]] = []
-            for c in cands:
-                peid = c.get("counterpart_parent_event_id")
-                if peid is not None and peid in present_parent_ids:
-                    suppressed_cands.append(c)
-                else:
-                    primary_cands.append(c)
+            primary_cands, suppressed_cands = _partition_person_feed_candidates(cands)
 
             ranked_all = _rank_events_mmr(primary_cands)
             for item_dict, score_val in ranked_all:
@@ -2059,71 +2108,211 @@ async def run_ingestion_precompute(
                 drain_queue,
                 cluster_unembedded,
             )
-            # Check if precompute tables exist yet (graceful on unmigrated DBs)
-            has_queue = bool(
-                await conn.fetchval(
-                    "SELECT COUNT(*) = 1 FROM information_schema.tables WHERE table_name = 'dirty_work_queue'"
-                )
+            max_attempts = 4
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    return await _run_ingestion_precompute_once(
+                        conn,
+                        t0=t0,
+                        run_id=run_id,
+                        drain_queue=drain_queue,
+                        cluster_unembedded=cluster_unembedded,
+                        publication_ids=publication_ids,
+                        person_ids=person_ids,
+                        event_ids=event_ids,
+                        lookback_hours=lookback_hours,
+                        max_publications=max_publications,
+                        limit_event_projections=limit_event_projections,
+                        limit_person_projections=limit_person_projections,
+                        group_parent_events=group_parent_events,
+                        min_parent_subevents=min_parent_subevents,
+                        max_events_to_embed=max_events_to_embed,
+                        max_people_storylines=max_people_storylines,
+                        rebuild_storylines=rebuild_storylines,
+                        storyline_llm_config=storyline_llm_config,
+                        embedder=embedder,
+                        pipeline_name=pipeline_name,
+                        record_run=record_run,
+                        force_refresh_feed_scopes=force_refresh_feed_scopes,
+                    )
+                except (
+                    asyncpg.SerializationError,
+                    asyncpg.DeadlockDetectedError,
+                    asyncpg.PostgresError,
+                ) as exc:
+                    sqlstate = getattr(exc, "sqlstate", None)
+                    msg_low = str(exc).lower()
+                    is_retryable = sqlstate in {"40001", "40P01"} or (
+                        "restart transaction" in msg_low
+                        or "readwithinuncertaintyinterval" in msg_low
+                    )
+                    if not is_retryable or attempt >= max_attempts:
+                        raise
+                    delay = min(3.0, 0.25 * (2 ** (attempt - 1))) + random.uniform(
+                        0.0, 0.2
+                    )
+                    pipeline_logger.warning(
+                        "CockroachDB serialization retry %d/%d for %s in %.2fs: %s",
+                        attempt,
+                        max_attempts,
+                        pipeline_name,
+                        delay,
+                        str(exc)[:220],
+                    )
+                    await asyncio.sleep(delay)
+            raise RuntimeError(
+                f"Exhausted retries for {pipeline_name}"
+            )  # pragma: no cover
+    except Exception as exc:
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        with pipeline_log_context(
+            pipeline_name, run_id=str(run_id) if run_id is not None else None
+        ):
+            pipeline_logger.error(
+                "Pipeline %s failed after %.1fms: %s: %s",
+                pipeline_name,
+                duration_ms,
+                type(exc).__name__,
+                exc,
+                exc_info=True,
             )
-            has_proj = bool(
-                await conn.fetchval(
-                    "SELECT COUNT(*) = 2 FROM information_schema.tables "
-                    "WHERE table_name IN ('person_feed_projection', 'event_mention_projection')"
+            if record_run:
+                await finish_pipeline_run_sql(
+                    conn,
+                    run_id,
+                    pipeline_name=pipeline_name,
+                    status="failed",
+                    duration_ms=duration_ms,
+                    error_type=type(exc).__name__,
+                    error_message=f"{type(exc).__name__}: {exc}",
+                    error_traceback=traceback.format_exc(),
                 )
-            )
+        raise
+    finally:
+        await conn.close()
 
-            queued_pub_ids: set[uuid.UUID] = set(publication_ids or ())
-            queued_person_ids: set[uuid.UUID] = set(person_ids or ())
-            queued_event_ids: set[uuid.UUID] = set(event_ids or ())
-            run_media_sync = False
-            queue_ids: list[uuid.UUID] = []
 
-            if drain_queue and has_queue:
-                q_rows = await conn.fetch(
-                    """
+async def _run_ingestion_precompute_once(
+    conn: asyncpg.Connection,
+    *,
+    t0: float,
+    run_id: uuid.UUID | None,
+    drain_queue: bool,
+    cluster_unembedded: bool,
+    publication_ids: Sequence[uuid.UUID] | None,
+    person_ids: Sequence[uuid.UUID] | None,
+    event_ids: Sequence[uuid.UUID] | None,
+    lookback_hours: float,
+    max_publications: int,
+    limit_event_projections: int,
+    limit_person_projections: int,
+    group_parent_events: bool,
+    min_parent_subevents: int,
+    max_events_to_embed: int,
+    max_people_storylines: int,
+    rebuild_storylines: bool,
+    storyline_llm_config: StorylineLLMConfig | None,
+    embedder: EmbeddingProvider | None,
+    pipeline_name: str,
+    record_run: bool,
+    force_refresh_feed_scopes: bool,
+) -> PrecomputeStats:
+    # Check if precompute tables exist yet (graceful on unmigrated DBs)
+    has_queue = bool(
+        await conn.fetchval(
+            "SELECT COUNT(*) = 1 FROM information_schema.tables WHERE table_name = 'dirty_work_queue'"
+        )
+    )
+    has_proj = bool(
+        await conn.fetchval(
+            "SELECT COUNT(*) = 2 FROM information_schema.tables "
+            "WHERE table_name IN ('person_feed_projection', 'event_mention_projection')"
+        )
+    )
+
+    queued_pub_ids: set[uuid.UUID] = set(publication_ids or ())
+    queued_person_ids: set[uuid.UUID] = set(person_ids or ())
+    queued_event_ids: set[uuid.UUID] = set(event_ids or ())
+    run_media_sync = False
+    queue_ids: list[uuid.UUID] = []
+
+    if drain_queue and has_queue:
+        q_rows = await conn.fetch(
+            """
                     SELECT id, entity_id, entity_type, reason
                     FROM dirty_work_queue
                     WHERE processed_at IS NULL
                     ORDER BY created_at ASC
                     LIMIT 5000
                     """
-                )
-                for qr in q_rows:
-                    queue_ids.append(qr["id"])
-                    reason = str(qr["reason"])
-                    eid = qr["entity_id"]
-                    etype = qr["entity_type"]
-                    if reason == "media_outlet_updated":
-                        run_media_sync = True
-                    elif reason == "geo_scope_updated":
-                        force_refresh_feed_scopes = True
-                    elif eid is not None:
-                        if reason == "publication_created" or etype == "publication":
-                            queued_pub_ids.add(eid)
-                        elif etype == "person":
-                            queued_person_ids.add(eid)
-                        elif etype == "event":
-                            queued_event_ids.add(eid)
-                        else:
-                            queued_person_ids.add(eid)
-                            queued_event_ids.add(eid)
+        )
+        for qr in q_rows:
+            queue_ids.append(qr["id"])
+            reason = str(qr["reason"])
+            eid = qr["entity_id"]
+            etype = qr["entity_type"]
+            if reason == "media_outlet_updated":
+                run_media_sync = True
+            elif reason == "geo_scope_updated":
+                force_refresh_feed_scopes = True
+            elif eid is not None:
+                if reason == "publication_created" or etype == "publication":
+                    queued_pub_ids.add(eid)
+                elif etype == "person":
+                    queued_person_ids.add(eid)
+                elif etype == "event":
+                    queued_event_ids.add(eid)
+                else:
+                    queued_person_ids.add(eid)
+                    queued_event_ids.add(eid)
 
-            media_applied = 0
-            if run_media_sync:
-                t_st = time.perf_counter()
+        if q_rows:
+            pipeline_logger.info(
+                "Drained %d dirty_work_queue items (pubs=%d, people=%d, events=%d, media_sync=%s, scopes=%s)",
+                len(q_rows),
+                len(queued_pub_ids),
+                len(queued_person_ids),
+                len(queued_event_ids),
+                run_media_sync,
+                force_refresh_feed_scopes,
+            )
+
+    media_applied = 0
+    if run_media_sync:
+        t_st = time.perf_counter()
+        with pipeline_log_context(pipeline_name, stage="media_ratings_sync"):
+            pipeline_logger.info("Stage media_ratings_sync starting")
+            try:
                 media_applied = await _apply_media_ratings_sql(conn)
+            except Exception as exc:
                 emit_pipeline_stage_log(
                     pipeline_name,
                     "media_ratings_sync",
+                    status="failed",
                     duration_ms=(time.perf_counter() - t_st) * 1000.0,
-                    stats={"media_ratings_applied": media_applied},
+                    error_type=type(exc).__name__,
+                    error_message=str(exc)[:1000],
+                    error_traceback=traceback.format_exc(),
                 )
+                raise
+            emit_pipeline_stage_log(
+                pipeline_name,
+                "media_ratings_sync",
+                duration_ms=(time.perf_counter() - t_st) * 1000.0,
+                stats={"media_ratings_applied": media_applied},
+            )
 
-            pubs_emb = 0
-            evs_emb = 0
-            links_created = 0
-            if queued_pub_ids:
-                t_st = time.perf_counter()
+    pubs_emb = 0
+    evs_emb = 0
+    links_created = 0
+    if queued_pub_ids:
+        t_st = time.perf_counter()
+        with pipeline_log_context(pipeline_name, stage="cluster_queued_publications"):
+            pipeline_logger.info(
+                "Stage cluster_queued_publications starting (%d pubs)",
+                len(queued_pub_ids),
+            )
+            try:
                 pe, ee, lc, te, tp = await _cluster_active_publications(
                     conn,
                     publication_ids=list(queued_pub_ids),
@@ -2132,24 +2321,43 @@ async def run_ingestion_precompute(
                     min_similarity=0.64,
                     embedder=embedder,
                 )
-                pubs_emb += pe
-                evs_emb += ee
-                links_created += lc
-                queued_event_ids.update(te)
-                queued_person_ids.update(tp)
+            except Exception as exc:
                 emit_pipeline_stage_log(
                     pipeline_name,
                     "cluster_queued_publications",
+                    status="failed",
                     duration_ms=(time.perf_counter() - t_st) * 1000.0,
-                    stats={
-                        "pubs_embedded": pe,
-                        "events_embedded": ee,
-                        "links_created": lc,
-                    },
+                    error_type=type(exc).__name__,
+                    error_message=str(exc)[:1000],
+                    error_traceback=traceback.format_exc(),
                 )
+                raise
+            pubs_emb += pe
+            evs_emb += ee
+            links_created += lc
+            queued_event_ids.update(te)
+            queued_person_ids.update(tp)
+            emit_pipeline_stage_log(
+                pipeline_name,
+                "cluster_queued_publications",
+                duration_ms=(time.perf_counter() - t_st) * 1000.0,
+                stats={
+                    "pubs_embedded": pe,
+                    "events_embedded": ee,
+                    "links_created": lc,
+                },
+            )
 
-            if cluster_unembedded:
-                t_st = time.perf_counter()
+    if cluster_unembedded:
+        t_st = time.perf_counter()
+        with pipeline_log_context(
+            pipeline_name, stage="cluster_unembedded_publications"
+        ):
+            pipeline_logger.info(
+                "Stage cluster_unembedded_publications starting (max_publications=%d)",
+                max_publications,
+            )
+            try:
                 pe, ee, lc, te, tp = await _cluster_active_publications(
                     conn,
                     publication_ids=None,
@@ -2158,29 +2366,47 @@ async def run_ingestion_precompute(
                     min_similarity=0.64,
                     embedder=embedder,
                 )
-                pubs_emb += pe
-                evs_emb += ee
-                links_created += lc
-                queued_event_ids.update(te)
-                queued_person_ids.update(tp)
+            except Exception as exc:
                 emit_pipeline_stage_log(
                     pipeline_name,
                     "cluster_unembedded_publications",
+                    status="failed",
                     duration_ms=(time.perf_counter() - t_st) * 1000.0,
-                    stats={
-                        "pubs_embedded": pe,
-                        "events_embedded": ee,
-                        "links_created": lc,
-                    },
+                    error_type=type(exc).__name__,
+                    error_message=str(exc)[:1000],
+                    error_traceback=traceback.format_exc(),
                 )
+                raise
+            pubs_emb += pe
+            evs_emb += ee
+            links_created += lc
+            queued_event_ids.update(te)
+            queued_person_ids.update(tp)
+            emit_pipeline_stage_log(
+                pipeline_name,
+                "cluster_unembedded_publications",
+                duration_ms=(time.perf_counter() - t_st) * 1000.0,
+                stats={
+                    "pubs_embedded": pe,
+                    "events_embedded": ee,
+                    "links_created": lc,
+                },
+            )
 
-            events_classified = 0
-            parent_events_upserted = 0
-            subevents_grouped = 0
-            if group_parent_events and (
-                cluster_unembedded or queued_person_ids or queued_event_ids
-            ):
-                t_st = time.perf_counter()
+    events_classified = 0
+    parent_events_upserted = 0
+    subevents_grouped = 0
+    if group_parent_events and (
+        cluster_unembedded or queued_person_ids or queued_event_ids
+    ):
+        t_st = time.perf_counter()
+        with pipeline_log_context(pipeline_name, stage="group_storylines"):
+            pipeline_logger.info(
+                "Stage group_storylines starting (queued_people=%d, queued_events=%d)",
+                len(queued_person_ids),
+                len(queued_event_ids),
+            )
+            try:
                 enc_for_parents = embedder or get_default_embedder()
                 (
                     p_stats,
@@ -2204,28 +2430,52 @@ async def run_ingestion_precompute(
                     llm_config=storyline_llm_config,
                     embedder=enc_for_parents,
                 )
-                events_classified = p_stats.events_classified
-                parent_events_upserted = p_stats.parent_events_upserted
-                subevents_grouped = p_stats.subevents_linked
-                queued_event_ids.update(p_touched_events)
-                queued_person_ids.update(p_touched_people)
+            except Exception as exc:
                 emit_pipeline_stage_log(
                     pipeline_name,
                     "group_storylines",
+                    status="failed",
                     duration_ms=(time.perf_counter() - t_st) * 1000.0,
-                    stats={
-                        "events_classified": events_classified,
-                        "storylines_upserted": parent_events_upserted,
-                        "subevents_grouped": subevents_grouped,
-                    },
+                    error_type=type(exc).__name__,
+                    error_message=str(exc)[:1000],
+                    error_traceback=traceback.format_exc(),
                 )
+                raise
+            events_classified = p_stats.events_classified
+            parent_events_upserted = p_stats.parent_events_upserted
+            subevents_grouped = p_stats.subevents_linked
+            queued_event_ids.update(p_touched_events)
+            queued_person_ids.update(p_touched_people)
+            emit_pipeline_stage_log(
+                pipeline_name,
+                "group_storylines",
+                duration_ms=(time.perf_counter() - t_st) * 1000.0,
+                stats={
+                    "events_classified": events_classified,
+                    "storylines_upserted": parent_events_upserted,
+                    "subevents_grouped": subevents_grouped,
+                },
+            )
 
-            ev_proj_written = 0
-            person_proj_written = 0
-            smart_ranks = 0
+    ev_proj_written = 0
+    person_proj_written = 0
+    smart_ranks = 0
 
-            if has_proj:
-                t_st = time.perf_counter()
+    if has_proj:
+        t_st = time.perf_counter()
+        with pipeline_log_context(pipeline_name, stage="entity_projections"):
+            if (
+                queued_event_ids
+                or limit_event_projections > 0
+                or queued_person_ids
+                or limit_person_projections > 0
+            ):
+                pipeline_logger.info(
+                    "Stage entity_projections starting (events=%d, people=%d)",
+                    len(queued_event_ids),
+                    len(queued_person_ids),
+                )
+            try:
                 if queued_event_ids:
                     ev_proj_written += await precompute_event_mention_projections(
                         conn, event_ids=list(queued_event_ids)
@@ -2247,143 +2497,162 @@ async def run_ingestion_precompute(
                     )
                     person_proj_written += pw
                     smart_ranks += sr
-                if ev_proj_written > 0 or person_proj_written > 0:
-                    emit_pipeline_stage_log(
-                        pipeline_name,
-                        "entity_projections",
-                        duration_ms=(time.perf_counter() - t_st) * 1000.0,
-                        stats={
-                            "event_projections": ev_proj_written,
-                            "person_projections": person_proj_written,
-                            "smart_ranks": smart_ranks,
-                        },
-                    )
-
-            if queue_ids and has_queue:
-                now_done = datetime.now(UTC).replace(tzinfo=None)
-                await conn.execute(
-                    "UPDATE dirty_work_queue SET processed_at = $2 WHERE id = ANY($1::uuid[])",
-                    queue_ids,
-                    now_done,
+            except Exception as exc:
+                emit_pipeline_stage_log(
+                    pipeline_name,
+                    "entity_projections",
+                    status="failed",
+                    duration_ms=(time.perf_counter() - t_st) * 1000.0,
+                    error_type=type(exc).__name__,
+                    error_message=str(exc)[:1000],
+                    error_traceback=traceback.format_exc(),
+                )
+                raise
+            if ev_proj_written > 0 or person_proj_written > 0:
+                emit_pipeline_stage_log(
+                    pipeline_name,
+                    "entity_projections",
+                    duration_ms=(time.perf_counter() - t_st) * 1000.0,
+                    stats={
+                        "event_projections": ev_proj_written,
+                        "person_projections": person_proj_written,
+                        "smart_ranks": smart_ranks,
+                    },
                 )
 
-            # Refresh batch-materialized homepage feed pages (`person_feed_scope_rank` + `meta`)
-            feed_scope_written = 0
-            should_refresh_scopes = bool(
-                force_refresh_feed_scopes
-                or cluster_unembedded
-                or queued_person_ids
-                or queued_event_ids
-                or run_media_sync
-                or rebuild_storylines
+    if queue_ids and has_queue:
+        now_done = datetime.now(UTC).replace(tzinfo=None)
+        await conn.execute(
+            "UPDATE dirty_work_queue SET processed_at = $2 WHERE id = ANY($1::uuid[])",
+            queue_ids,
+            now_done,
+        )
+
+    # Refresh batch-materialized homepage feed pages (`person_feed_scope_rank` + `meta`)
+    feed_scope_written = 0
+    should_refresh_scopes = bool(
+        force_refresh_feed_scopes
+        or cluster_unembedded
+        or queued_person_ids
+        or queued_event_ids
+        or run_media_sync
+        or rebuild_storylines
+    )
+    if not should_refresh_scopes:
+        has_scope_meta = bool(
+            await conn.fetchval(
+                "SELECT COUNT(*) = 1 FROM information_schema.tables "
+                "WHERE table_name = 'person_feed_scope_meta'"
             )
-            if not should_refresh_scopes:
-                has_scope_meta = bool(
-                    await conn.fetchval(
-                        "SELECT COUNT(*) = 1 FROM information_schema.tables "
-                        "WHERE table_name = 'person_feed_scope_meta'"
-                    )
-                )
-                if has_scope_meta:
-                    oldest_meta = await conn.fetchval(
-                        "SELECT MIN(updated_at) FROM person_feed_scope_meta"
-                    )
-                    meta_cnt = int(
-                        await conn.fetchval(
-                            "SELECT COUNT(*) FROM person_feed_scope_meta"
-                        )
-                        or 0
-                    )
-                    if (
-                        meta_cnt < len(FEED_SCOPE_COUNTRIES)
-                        or oldest_meta is None
-                        or oldest_meta
-                        < datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=10)
-                    ):
-                        should_refresh_scopes = True
+        )
+        if has_scope_meta:
+            oldest_meta = await conn.fetchval(
+                "SELECT MIN(updated_at) FROM person_feed_scope_meta"
+            )
+            meta_cnt = int(
+                await conn.fetchval("SELECT COUNT(*) FROM person_feed_scope_meta") or 0
+            )
+            if (
+                meta_cnt < len(FEED_SCOPE_COUNTRIES)
+                or oldest_meta is None
+                or oldest_meta
+                < datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=10)
+            ):
+                should_refresh_scopes = True
 
-            if should_refresh_scopes:
-                t_st = time.perf_counter()
+    if should_refresh_scopes:
+        t_st = time.perf_counter()
+        with pipeline_log_context(pipeline_name, stage="feed_scope_rankings"):
+            pipeline_logger.info("Stage feed_scope_rankings starting")
+            try:
                 feed_scope_written = await precompute_person_feed_scope_rankings(
                     conn,
                     top_n_per_scope=600,
                     max_events_per_person=3,
                     force_refresh_projections=bool(rebuild_storylines),
                 )
+            except Exception as exc:
                 emit_pipeline_stage_log(
                     pipeline_name,
                     "feed_scope_rankings",
+                    status="failed",
                     duration_ms=(time.perf_counter() - t_st) * 1000.0,
-                    stats={"feed_scope_rows_written": feed_scope_written},
+                    error_type=type(exc).__name__,
+                    error_message=str(exc)[:1000],
+                    error_traceback=traceback.format_exc(),
                 )
+                raise
+            emit_pipeline_stage_log(
+                pipeline_name,
+                "feed_scope_rankings",
+                duration_ms=(time.perf_counter() - t_st) * 1000.0,
+                stats={"feed_scope_rows_written": feed_scope_written},
+            )
 
-            # Refresh 1-row `admin_overview_projection` so `/api/admin/overview` stays <15ms
-            should_refresh_admin = bool(should_refresh_scopes or run_media_sync)
-            if not should_refresh_admin:
-                has_admin_proj = bool(
-                    await conn.fetchval(
-                        "SELECT COUNT(*) = 1 FROM information_schema.tables "
-                        "WHERE table_name = 'admin_overview_projection'"
-                    )
-                )
-                if has_admin_proj:
-                    admin_ts = await conn.fetchval(
-                        "SELECT updated_at FROM admin_overview_projection WHERE id = 1"
-                    )
-                    if admin_ts is None or admin_ts < datetime.now(UTC).replace(
-                        tzinfo=None
-                    ) - timedelta(minutes=2):
-                        should_refresh_admin = True
-            if should_refresh_admin:
-                t_st = time.perf_counter()
+    # Refresh 1-row `admin_overview_projection` so `/api/admin/overview` stays <15ms
+    should_refresh_admin = bool(should_refresh_scopes or run_media_sync)
+    if not should_refresh_admin:
+        has_admin_proj = bool(
+            await conn.fetchval(
+                "SELECT COUNT(*) = 1 FROM information_schema.tables "
+                "WHERE table_name = 'admin_overview_projection'"
+            )
+        )
+        if has_admin_proj:
+            admin_ts = await conn.fetchval(
+                "SELECT updated_at FROM admin_overview_projection WHERE id = 1"
+            )
+            if admin_ts is None or admin_ts < datetime.now(UTC).replace(
+                tzinfo=None
+            ) - timedelta(minutes=2):
+                should_refresh_admin = True
+    if should_refresh_admin:
+        t_st = time.perf_counter()
+        with pipeline_log_context(pipeline_name, stage="admin_overview_projection"):
+            try:
                 refreshed_admin = await precompute_admin_overview_projection(conn)
-                if refreshed_admin:
-                    emit_pipeline_stage_log(
-                        pipeline_name,
-                        "admin_overview_projection",
-                        duration_ms=(time.perf_counter() - t_st) * 1000.0,
-                        stats={"refreshed": True},
-                    )
-
-            duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            stats = PrecomputeStats(
-                queue_items_drained=len(queue_ids),
-                media_ratings_applied=media_applied,
-                publications_embedded=pubs_emb,
-                events_embedded=evs_emb,
-                event_links_created=links_created,
-                events_classified=events_classified,
-                parent_events_upserted=parent_events_upserted,
-                subevents_grouped=subevents_grouped,
-                event_projections_written=ev_proj_written,
-                person_projections_written=person_proj_written,
-                smart_ranks_updated=smart_ranks,
-                feed_scope_rows_written=feed_scope_written,
-                duration_ms=duration_ms,
-            )
-            if record_run:
-                await finish_pipeline_run_sql(
-                    conn,
-                    run_id,
-                    pipeline_name=pipeline_name,
-                    status="succeeded",
-                    duration_ms=duration_ms,
-                    summary=asdict(stats),
+            except Exception as exc:
+                emit_pipeline_stage_log(
+                    pipeline_name,
+                    "admin_overview_projection",
+                    status="failed",
+                    duration_ms=(time.perf_counter() - t_st) * 1000.0,
+                    error_type=type(exc).__name__,
+                    error_message=str(exc)[:1000],
+                    error_traceback=traceback.format_exc(),
                 )
-            return stats
-    except Exception as exc:
-        duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        if record_run:
-            await finish_pipeline_run_sql(
-                conn,
-                run_id,
-                pipeline_name=pipeline_name,
-                status="failed",
-                duration_ms=duration_ms,
-                error_type=type(exc).__name__,
-                error_message=f"{type(exc).__name__}: {exc}",
-                error_traceback=traceback.format_exc(),
-            )
-        raise
-    finally:
-        await conn.close()
+                raise
+            if refreshed_admin:
+                emit_pipeline_stage_log(
+                    pipeline_name,
+                    "admin_overview_projection",
+                    duration_ms=(time.perf_counter() - t_st) * 1000.0,
+                    stats={"refreshed": True},
+                )
+
+    duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    stats = PrecomputeStats(
+        queue_items_drained=len(queue_ids),
+        media_ratings_applied=media_applied,
+        publications_embedded=pubs_emb,
+        events_embedded=evs_emb,
+        event_links_created=links_created,
+        events_classified=events_classified,
+        parent_events_upserted=parent_events_upserted,
+        subevents_grouped=subevents_grouped,
+        event_projections_written=ev_proj_written,
+        person_projections_written=person_proj_written,
+        smart_ranks_updated=smart_ranks,
+        feed_scope_rows_written=feed_scope_written,
+        duration_ms=duration_ms,
+    )
+    if record_run:
+        await finish_pipeline_run_sql(
+            conn,
+            run_id,
+            pipeline_name=pipeline_name,
+            status="succeeded",
+            duration_ms=duration_ms,
+            summary=asdict(stats),
+        )
+    return stats

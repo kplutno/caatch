@@ -1,0 +1,167 @@
+{{- if .Values.ollama.enabled }}
+{{- $fullName := include "caatch.fullname" . -}}
+{{- $saName := include "caatch.serviceAccountName" . -}}
+{{- if .Values.ollama.storage.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $fullName }}-ollama-models
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: ollama
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ .Values.ollama.storage.size }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullName }}-ollama
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: ollama
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "caatch.selectorLabels" . | nindent 6 }}
+      app: ollama
+  template:
+    metadata:
+      labels:
+        {{- include "caatch.selectorLabels" . | nindent 8 }}
+        app: ollama
+    spec:
+      serviceAccountName: {{ $saName }}
+      automountServiceAccountToken: false
+      containers:
+      - name: ollama
+        image: {{ .Values.ollama.image | quote }}
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: http
+          containerPort: {{ .Values.ollama.port }}
+        env:
+        - name: OLLAMA_HOST
+          value: "0.0.0.0:{{ .Values.ollama.port }}"
+        - name: OLLAMA_NUM_PARALLEL
+          value: {{ .Values.ollama.numParallel | quote }}
+        - name: OLLAMA_MAX_LOADED_MODELS
+          value: "1"
+        - name: OLLAMA_KEEP_ALIVE
+          value: {{ .Values.ollama.keepAlive | quote }}
+        resources:
+          {{- toYaml .Values.ollama.resources | nindent 10 }}
+        readinessProbe:
+          httpGet:
+            path: /api/tags
+            port: {{ .Values.ollama.port }}
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /api/tags
+            port: {{ .Values.ollama.port }}
+          initialDelaySeconds: 15
+          periodSeconds: 15
+        volumeMounts:
+        - name: ollama-models
+          mountPath: /root/.ollama
+      volumes:
+      - name: ollama-models
+        {{- if .Values.ollama.storage.enabled }}
+        persistentVolumeClaim:
+          claimName: {{ $fullName }}-ollama-models
+        {{- else }}
+        emptyDir: {}
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullName }}-ollama
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: ollama
+spec:
+  type: ClusterIP
+  ports:
+  - name: http
+    port: {{ .Values.ollama.port }}
+    targetPort: {{ .Values.ollama.port }}
+  selector:
+    {{- include "caatch.selectorLabels" . | nindent 4 }}
+    app: ollama
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $fullName }}-ollama-pull-r{{ .Release.Revision }}
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: ollama-pull
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        {{- include "caatch.selectorLabels" . | nindent 8 }}
+        app: ollama-pull
+    spec:
+      serviceAccountName: {{ $saName }}
+      automountServiceAccountToken: false
+      restartPolicy: OnFailure
+      containers:
+      - name: pull-model
+        image: {{ .Values.ollama.pullImage | quote }}
+        imagePullPolicy: IfNotPresent
+        command:
+        - python3
+        - -c
+        - |
+          import json, os, time, urllib.request
+          base = os.environ["OLLAMA_URL"].rstrip("/")
+          model = os.environ["OLLAMA_MODEL"]
+          for attempt in range(60):
+              try:
+                  with urllib.request.urlopen(f"{base}/api/tags", timeout=5) as r:
+                      tags = json.loads(r.read().decode("utf-8"))
+                      names = {m.get("name", "") for m in tags.get("models", [])}
+                      if model in names or f"{model}:latest" in names:
+                          print(f"Model {model} already present in Ollama.", flush=True)
+                          raise SystemExit(0)
+                      break
+              except SystemExit:
+                  raise
+              except Exception as exc:
+                  print(f"Waiting for Ollama ({attempt + 1}/60): {exc}", flush=True)
+                  time.sleep(3)
+          print(f"Pulling Ollama model {model}...", flush=True)
+          req = urllib.request.Request(
+              f"{base}/api/pull",
+              data=json.dumps({"name": model, "stream": False}).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=1200) as r:
+              print(f"Pull completed: {r.read().decode('utf-8')[:300]}", flush=True)
+        env:
+        - name: OLLAMA_URL
+          value: "http://{{ $fullName }}-ollama:{{ .Values.ollama.port }}"
+        - name: OLLAMA_MODEL
+          value: {{ .Values.ollama.model | quote }}
+        resources:
+          requests:
+            cpu: 25m
+            memory: 64Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+{{- end }}

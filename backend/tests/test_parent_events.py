@@ -243,6 +243,32 @@ async def test_parent_event_subevents_mention_rollup_and_person_collapse(
             weight_updated_at=now,
         )
     )
+    # Add an orphaned empty zombie Storyline (is_parent_event=True, subevent_count=0)
+    empty_zombie = Entity(
+        type=EntityType.event,
+        name="Liveblog Ukrainekrieg",
+        occurred_at=now - timedelta(hours=1),
+        is_parent_event=True,
+        event_size="minor",
+        event_scope="national",
+        subevent_count=0,
+        connection_count=1,
+    )
+    session.add(empty_zombie)
+    await session.flush()
+    session.add(
+        Connection(
+            source_id=person.id,
+            target_id=empty_zombie.id,
+            source_type="person",
+            target_type="event",
+            label=ConnectionLabel.ATTENDED,
+            weight=12.0,
+            freshness=0.99,
+            effective_at=now - timedelta(hours=1),
+            weight_updated_at=now,
+        )
+    )
     await session.commit()
 
     r_major = await client.get(
@@ -254,14 +280,27 @@ async def test_parent_event_subevents_mention_rollup_and_person_collapse(
     assert str(other_ev.id) in major_ids
     assert str(minor_ev.id) not in major_ids
     assert str(sub1.id) not in major_ids
+    assert str(empty_zombie.id) not in major_ids
 
-    # 7. storylines_only=true returns ONLY Storyline entities (excluding standalone leaf events)
+    # 7. storylines_only=true returns ONLY active Storyline entities (excluding empty zombies & leaf events)
     r_storylines = await client.get(
         f"/api/persons/{person.id}/connections?entity_type=event&sort=smart&storylines_only=true"
     )
     assert r_storylines.status_code == 200
     storyline_ids = [item["counterpart_id"] for item in r_storylines.json()["items"]]
     assert storyline_ids == [str(parent.id)]
+
+    # 7b. Homepage feed fallback also excludes empty zombie Storylines
+    r_feed = await client.get(
+        "/api/persons?include_connections=true&connection_entity_type=event"
+    )
+    assert r_feed.status_code == 200
+    feed_event_ids = [
+        c["counterpart_id"]
+        for p_item in r_feed.json()["items"]
+        for c in p_item.get("top_connections", [])
+    ]
+    assert str(empty_zombie.id) not in feed_event_ids
 
     # 8. Dynamic unwrap /subevents?person_id=... returns that person's sub-events for the storyline
     r_subs_person = await client.get(

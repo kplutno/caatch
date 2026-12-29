@@ -20,17 +20,45 @@ frontend:
     pullPolicy: IfNotPresent
 
 cockroach:
+  cache: "256MiB"
+  maxSqlMemory: "512MiB"
   storage:
     size: 1Gi
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 3000m
+      memory: 1536Mi
 
 pipelines:
   enabled: true
   autoLoad: true
   image:
     pullPolicy: IfNotPresent
+  storylineLlm:
+    provider: "ollama"
+    language: "en"
+    model: "qwen2.5:1.5b"
+    apiBase: "http://caatch-ollama:11434"
+    maxCallsPerRun: "80"
+    minSubevents: "1"
+    threads: "6"
+    concurrency: "1"
+    timeoutSeconds: "60"
   storage:
     enabled: true
     size: 2Gi
+
+ollama:
+  enabled: true
+  model: "qwen2.5:1.5b"
+  numParallel: "1"
+  keepAlive: "5m"
+  storage:
+    enabled: true
+    size: 8Gi
 
 # Dev-only full self-hosted ELK stack + pre-provisioned Kibana observability dashboard
 observability:

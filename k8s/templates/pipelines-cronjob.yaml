@@ -21,7 +21,7 @@ spec:
   jobTemplate:
     spec:
       backoffLimit: 1
-      activeDeadlineSeconds: 180
+      activeDeadlineSeconds: 420
       ttlSecondsAfterFinished: 3600
       template:
         metadata:
@@ -59,6 +59,10 @@ spec:
                 value: {{ .Values.pipelines.image.tag | quote }}
               - name: LOG_FORMAT
                 value: {{ .Values.observability.logging.format | quote }}
+              {{- if and .Values.observability.enabled .Values.observability.elk.enabled }}
+              - name: LOGSTASH_HTTP_URL
+                value: {{ printf "http://%s-logstash:8080" $fullName | quote }}
+              {{- end }}
               - name: CAATCH_EMBEDDING_BACKEND
                 value: {{ .Values.pipelines.embeddings.backend | quote }}
               - name: CAATCH_EMBEDDING_MODEL
@@ -69,6 +73,22 @@ spec:
                 value: {{ .Values.pipelines.storylineLlm.provider | quote }}
               - name: CAATCH_STORYLINE_LANGUAGE
                 value: {{ .Values.pipelines.storylineLlm.language | default "en" | quote }}
+              - name: CAATCH_STORYLINE_LLM_MODEL
+                value: {{ .Values.pipelines.storylineLlm.model | quote }}
+              - name: CAATCH_STORYLINE_LLM_MAX_CALLS
+                value: {{ .Values.pipelines.storylineLlm.maxCallsPerRun | quote }}
+              - name: CAATCH_STORYLINE_LLM_MIN_SUBEVENTS
+                value: {{ .Values.pipelines.storylineLlm.minSubevents | quote }}
+              - name: CAATCH_STORYLINE_LLM_THREADS
+                value: {{ .Values.pipelines.storylineLlm.threads | quote }}
+              - name: CAATCH_STORYLINE_LLM_CONCURRENCY
+                value: {{ .Values.pipelines.storylineLlm.concurrency | default "4" | quote }}
+              - name: CAATCH_STORYLINE_LLM_TIMEOUT
+                value: {{ .Values.pipelines.storylineLlm.timeoutSeconds | default "60" | quote }}
+              {{- if .Values.pipelines.storylineLlm.apiBase }}
+              - name: CAATCH_STORYLINE_LLM_API_BASE
+                value: {{ .Values.pipelines.storylineLlm.apiBase | quote }}
+              {{- end }}
             resources:
               requests:
                 cpu: 100m
@@ -148,6 +168,10 @@ spec:
                 value: {{ .Values.pipelines.image.tag | quote }}
               - name: LOG_FORMAT
                 value: {{ .Values.observability.logging.format | quote }}
+              {{- if and .Values.observability.enabled .Values.observability.elk.enabled }}
+              - name: LOGSTASH_HTTP_URL
+                value: {{ printf "http://%s-logstash:8080" $fullName | quote }}
+              {{- end }}
               - name: CAATCH_EMBEDDING_BACKEND
                 value: {{ .Values.pipelines.embeddings.backend | quote }}
               - name: CAATCH_EMBEDDING_MODEL
@@ -170,6 +194,10 @@ spec:
                 value: {{ .Values.pipelines.storylineLlm.minSubevents | quote }}
               - name: CAATCH_STORYLINE_LLM_THREADS
                 value: {{ .Values.pipelines.storylineLlm.threads | quote }}
+              - name: CAATCH_STORYLINE_LLM_CONCURRENCY
+                value: {{ .Values.pipelines.storylineLlm.concurrency | default "4" | quote }}
+              - name: CAATCH_STORYLINE_LLM_TIMEOUT
+                value: {{ .Values.pipelines.storylineLlm.timeoutSeconds | default "60" | quote }}
               {{- if .Values.pipelines.storylineLlm.apiBase }}
               - name: CAATCH_STORYLINE_LLM_API_BASE
                 value: {{ .Values.pipelines.storylineLlm.apiBase | quote }}
@@ -260,14 +288,36 @@ spec:
                 value: {{ .Values.pipelines.image.tag | quote }}
               - name: LOG_FORMAT
                 value: {{ .Values.observability.logging.format | quote }}
+              {{- if and .Values.observability.enabled .Values.observability.elk.enabled }}
+              - name: LOGSTASH_HTTP_URL
+                value: {{ printf "http://%s-logstash:8080" $fullName | quote }}
+              {{- end }}
               - name: CAATCH_EMBEDDING_BACKEND
                 value: {{ .Values.pipelines.embeddings.backend | quote }}
               - name: CAATCH_EMBEDDING_MODEL
                 value: {{ .Values.pipelines.embeddings.model | quote }}
               - name: CAATCH_EMBEDDING_THREADS
                 value: {{ .Values.pipelines.embeddings.threads | quote }}
+              - name: CAATCH_STORYLINE_LLM_PROVIDER
+                value: {{ .Values.pipelines.storylineLlm.provider | quote }}
               - name: CAATCH_STORYLINE_LANGUAGE
                 value: {{ .Values.pipelines.storylineLlm.language | default "en" | quote }}
+              - name: CAATCH_STORYLINE_LLM_MODEL
+                value: {{ .Values.pipelines.storylineLlm.model | quote }}
+              - name: CAATCH_STORYLINE_LLM_MAX_CALLS
+                value: {{ .Values.pipelines.storylineLlm.maxCallsPerRun | quote }}
+              - name: CAATCH_STORYLINE_LLM_MIN_SUBEVENTS
+                value: {{ .Values.pipelines.storylineLlm.minSubevents | quote }}
+              - name: CAATCH_STORYLINE_LLM_THREADS
+                value: {{ .Values.pipelines.storylineLlm.threads | quote }}
+              - name: CAATCH_STORYLINE_LLM_CONCURRENCY
+                value: {{ .Values.pipelines.storylineLlm.concurrency | default "4" | quote }}
+              - name: CAATCH_STORYLINE_LLM_TIMEOUT
+                value: {{ .Values.pipelines.storylineLlm.timeoutSeconds | default "60" | quote }}
+              {{- if .Values.pipelines.storylineLlm.apiBase }}
+              - name: CAATCH_STORYLINE_LLM_API_BASE
+                value: {{ .Values.pipelines.storylineLlm.apiBase | quote }}
+              {{- end }}
             resources:
               {{- toYaml .Values.pipelines.resources | nindent 14 }}
             securityContext:
@@ -342,6 +392,10 @@ spec:
                 value: {{ .Values.pipelines.image.tag | quote }}
               - name: LOG_FORMAT
                 value: {{ .Values.observability.logging.format | quote }}
+              {{- if and .Values.observability.enabled .Values.observability.elk.enabled }}
+              - name: LOGSTASH_HTTP_URL
+                value: {{ printf "http://%s-logstash:8080" $fullName | quote }}
+              {{- end }}
             resources:
               {{- toYaml .Values.pipelines.resources | nindent 14 }}
             securityContext:

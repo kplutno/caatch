@@ -108,6 +108,41 @@ def test_newsroom_validation_rejects_noise_and_verbatim_copies() -> None:
     )
     assert ok.provider == "ollama:qwen2.5:0.5b"
 
+    # Generic cliché template titles are rejected
+    assert (
+        sanitize_and_validate_naming(
+            "Poland Political & Regional Developments",
+            "Polish lawmakers met in Warsaw.",
+            member_headlines=headlines,
+            provider_name="ollama:qwen2.5:1.5b",
+        )
+        is None
+    )
+
+    # Rich 1-2 sentence English titles with native-spelled proper names pass cleanly
+    two_sent = sanitize_and_validate_naming(
+        "Donald Tusk and Radosław Sikorski pushed for stronger NATO eastern-flank air defenses in Warsaw. Coalition partners also debated border security funding.",
+        "Polish leaders urged NATO allies to reinforce eastern air defenses after a drone incursion.",
+        member_headlines=headlines,
+        provider_name="ollama:qwen2.5:1.5b",
+        allowed_proper_names=("Donald Tusk", "Radosław Sikorski", "Poland"),
+    )
+    assert two_sent is not None
+    assert "Radosław Sikorski" in two_sent.title
+    assert "border security funding." in two_sent.title
+
+    # Untranslated non-English LLM output is strictly rejected
+    assert (
+        sanitize_and_validate_naming(
+            "Polski rząd debatuje nad nową ustawą o bezpieczeństwie granicznym w Warszawie.",
+            None,
+            member_headlines=headlines,
+            provider_name="ollama:qwen2.5:1.5b",
+            allowed_proper_names=("Donald Tusk",),
+        )
+        is None
+    )
+
 
 @pytest.mark.asyncio
 async def test_ollama_cpu_provider_parses_structured_json_and_falls_back_on_error() -> (

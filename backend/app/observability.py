@@ -16,6 +16,7 @@ import queue
 import re
 import sys
 import time
+import traceback
 import uuid
 from contextlib import suppress
 from contextvars import ContextVar
@@ -113,6 +114,14 @@ class _NonBlockingQueueHandler(logging.handlers.QueueHandler):
     def __init__(self, log_queue: queue.Queue[logging.LogRecord]) -> None:
         super().__init__(log_queue)
         self._bounded_queue = log_queue
+
+    def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
+        # Capture request_id ContextVar on the caller thread before handing off to QueueListener!
+        req_id = request_id_ctx.get()
+        if req_id and not getattr(record, "request_id", None):
+            record.request_id = req_id
+        prepared: logging.LogRecord = super().prepare(record)
+        return prepared
 
     def enqueue(self, record: logging.LogRecord) -> None:
         try:
@@ -300,15 +309,17 @@ def _pipeline_time_window(
         if started_at.tzinfo is None
         else started_at.astimezone(UTC)
     )
-    end_ref = finished_at or (start_utc.replace(tzinfo=None) + timedelta(minutes=5))
+    from_str = (start_utc - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    if finished_at is None:
+        return from_str, "now"
     end_utc = (
-        end_ref.replace(tzinfo=UTC)
-        if end_ref.tzinfo is None
-        else end_ref.astimezone(UTC)
+        finished_at.replace(tzinfo=UTC)
+        if finished_at.tzinfo is None
+        else finished_at.astimezone(UTC)
     )
     return (
-        (start_utc - timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
-        (end_utc + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+        from_str,
+        (end_utc + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
     )
 
 
@@ -320,7 +331,8 @@ def build_kibana_pipeline_logs_url(
     finished_at: datetime | None = None,
     status: str = "failed",
 ) -> str | None:
-    """Build a direct Kibana Discover URL scoped to a pipeline run's exact ID, name, and time window."""
+    """Build a direct Kibana 8.17 Discover URL scoped to a pipeline run's exact ID, name, and time window."""
+    _ = status
     public_url = _resolve_kibana_public_url()
     if not public_url:
         return None
@@ -331,21 +343,27 @@ def build_kibana_pipeline_logs_url(
 
     safe_run_id = re.sub(r"[^A-Za-z0-9._-]", "", run_id)
     safe_pipe = re.sub(r"[^A-Za-z0-9._-]", "", pipeline_name)
-    if status == "failed":
+    alt_pipe = safe_pipe.replace("_", "-")
+    if alt_pipe != safe_pipe:
         kql = (
             f'pipeline.run_id:"{safe_run_id}" or '
-            f'(pipeline.name:"{safe_pipe}" and '
-            f'(pipeline.status:"failed" or event.outcome:"failure" or level:"ERROR"))'
+            f'pipeline.name:"{safe_pipe}" or pipeline.name:"{alt_pipe}"'
         )
     else:
         kql = f'pipeline.run_id:"{safe_run_id}" or pipeline.name:"{safe_pipe}"'
 
     kql_rison = kql.replace("'", "!'")
-    g_state = f"(time:(from:'{win_from}',to:'{win_to}'))"
+    to_rison = "now" if win_to == "now" else f"'{win_to}'"
+    g_state = (
+        f"(filters:!(),refreshInterval:(pause:!t,value:0),"
+        f"time:(from:'{win_from}',to:{to_rison}))"
+    )
     a_state = (
         f"(columns:!(level,service.name,pipeline.name,pipeline.stage,pipeline.run_id,"
         f"pipeline.status,error.type,error.message,message),"
-        f"dataViewId:'{data_view_id}',"
+        f"dataSource:(dataViewId:'{data_view_id}',type:dataView),"
+        f"filters:!(),"
+        f"interval:auto,"
         f"query:(language:kuery,query:'{kql_rison}'),"
         f"sort:!(!('@timestamp',desc)))"
     )
@@ -371,9 +389,20 @@ def build_kibana_pipeline_dashboard_url(
     win_from, win_to = _pipeline_time_window(started_at, finished_at)
     safe_run_id = re.sub(r"[^A-Za-z0-9._-]", "", run_id)
     safe_pipe = re.sub(r"[^A-Za-z0-9._-]", "", pipeline_name)
-    kql = f'pipeline.run_id:"{safe_run_id}" or pipeline.name:"{safe_pipe}"'
-    g_state = f"(time:(from:'{win_from}',to:'{win_to}'))"
-    a_state = f"(query:(language:kuery,query:'{kql}'))"
+    alt_pipe = safe_pipe.replace("_", "-")
+    if alt_pipe != safe_pipe:
+        kql = (
+            f'pipeline.run_id:"{safe_run_id}" or '
+            f'pipeline.name:"{safe_pipe}" or pipeline.name:"{alt_pipe}"'
+        )
+    else:
+        kql = f'pipeline.run_id:"{safe_run_id}" or pipeline.name:"{safe_pipe}"'
+    to_rison = "now" if win_to == "now" else f"'{win_to}'"
+    g_state = (
+        f"(filters:!(),refreshInterval:(pause:!t,value:0),"
+        f"time:(from:'{win_from}',to:{to_rison}))"
+    )
+    a_state = f"(filters:!(),query:(language:kuery,query:'{kql}'))"
     return (
         f"{public_url}/app/dashboards#/view/caatch-pipeline-run-logs-{env}"
         f"?_g={quote(g_state, safe="():,!-*'")}"
@@ -493,6 +522,82 @@ def log_db_retry(
         error[:200],
         extra=fields,
     )
+    _schedule_ship(
+        {
+            "@timestamp": datetime.now(UTC).isoformat(),
+            "level": "WARNING",
+            "logger": "caatch.db",
+            "message": f"CockroachDB retry {attempt}/{max_attempts} in {delay_seconds:.2f}s: {error[:200]}",
+            "service": {
+                "name": "backend",
+                "version": os.getenv("IMAGE_TAG", "local-dev"),
+                "environment": os.getenv("ENVIRONMENT", "dev"),
+            },
+            "environment": os.getenv("ENVIRONMENT", "dev"),
+            "request_id": request_id_ctx.get(),
+            **fields,
+        }
+    )
+
+
+def log_backend_error(
+    *,
+    method: str,
+    path: str,
+    status_code: int,
+    exc: BaseException | None = None,
+    detail: str | None = None,
+    stack_trace: str | None = None,
+) -> None:
+    """Emit a structured non-blocking ECS ERROR/WARNING record for API exceptions."""
+    is_server_error = status_code >= 500
+    level = "ERROR" if is_server_error else "WARNING"
+    err_type = type(exc).__name__ if exc is not None else f"HTTP{status_code}"
+    err_msg = (detail or (str(exc) if exc is not None else "") or err_type)[:1000]
+    tb = stack_trace or (
+        "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-8000:]
+        if exc is not None and is_server_error
+        else ""
+    )
+    fields: dict[str, Any] = {
+        "event": {
+            "kind": "api_error",
+            "category": "web",
+            "outcome": "failure",
+        },
+        "http": {
+            "method": method,
+            "path": path,
+            "status_code": status_code,
+            "status_class": _status_class(status_code),
+        },
+        "error": {
+            "type": err_type,
+            "message": err_msg,
+            **({"stack_trace": tb} if tb else {}),
+        },
+    }
+    msg = f"{method} {path} failed ({status_code}) {err_type}: {err_msg[:240]}"
+    if is_server_error:
+        obs_logger.error(msg, extra=fields)
+    else:
+        obs_logger.warning(msg, extra=fields)
+    _schedule_ship(
+        {
+            "@timestamp": datetime.now(UTC).isoformat(),
+            "level": level,
+            "logger": "caatch.error",
+            "message": msg,
+            "service": {
+                "name": "backend",
+                "version": os.getenv("IMAGE_TAG", "local-dev"),
+                "environment": os.getenv("ENVIRONMENT", "dev"),
+            },
+            "environment": os.getenv("ENVIRONMENT", "dev"),
+            "request_id": request_id_ctx.get(),
+            **fields,
+        }
+    )
 
 
 class ObservabilityMiddleware(BaseHTTPMiddleware):
@@ -517,7 +622,11 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
             response.headers["X-Request-ID"] = req_id
             return response
         except Exception as exc:
-            error_info = {"type": type(exc).__name__, "message": str(exc)}
+            error_info = {
+                "type": type(exc).__name__,
+                "message": str(exc)[:1000],
+                "stack_trace": traceback.format_exc()[-8000:],
+            }
             raise
         finally:
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)

@@ -394,11 +394,11 @@ function PeopleFeedContent() {
                                 e.stopPropagation();
                                 router.push(eventHref);
                               }}
-                              className="flex items-baseline justify-between gap-3 pt-1 text-[12px] leading-snug rounded hover:text-[#E54D2E] transition-colors cursor-pointer"
+                              className="flex items-start justify-between gap-3 pt-1 text-[12px] leading-snug rounded hover:text-[#E54D2E] transition-colors cursor-pointer"
                             >
-                              <span className="flex items-center gap-2 min-w-0 text-[#2E2D2A] hover:text-[#E54D2E] hover:underline">
-                                <span className="w-1.5 h-1.5 rounded-full bg-[#D4D1C9] shrink-0" />
-                                <span className="truncate">
+                              <span className="flex items-start gap-2 min-w-0 text-[#2E2D2A] hover:text-[#E54D2E] hover:underline">
+                                <span className="w-1.5 h-1.5 mt-1.5 rounded-full bg-[#D4D1C9] shrink-0" />
+                                <span className="line-clamp-2">
                                   {decodeDisplayText(conn.counterpart_name)}
                                 </span>
                               </span>

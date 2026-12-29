@@ -38,6 +38,7 @@ except ImportError:  # pragma: no cover - optional extra
 from caatch_pipelines.storyline_i18n import (
     DEFAULT_STORYLINE_LANGUAGE,
     LANGUAGE_DISPLAY_NAMES,
+    is_likely_english,
     resolve_storyline_language,
 )
 
@@ -52,27 +53,34 @@ _NOISE_RE = re.compile(
     r"(?:^today\s+in\s+|\broundup\b|^top\s+stories\s+of\b|\bnews\s+quiz\b|\bpodcast\s*[:\-])",
     re.IGNORECASE,
 )
+_GENERIC_TEMPLATE_RE = re.compile(
+    r"^(?:[A-Z][A-Za-zÀ-ÿ\s–\-&']{1,40}:?\s+)?"
+    r"(?:Political\s*&\s*Regional|Regional|Key|Major|Ongoing|Parliamentary\s*&\s*Legal)?\s*"
+    r"Developments\.?$",
+    re.IGNORECASE,
+)
 
 
 def build_storyline_system_prompt(
     target_language: str = DEFAULT_STORYLINE_LANGUAGE,
 ) -> str:
-    """Build the system prompt instructing any pluggable LLM to write in `target_language`."""
+    """Build the system prompt instructing any pluggable LLM to write distinct 1-2 sentence Storyline titles."""
     code = resolve_storyline_language(target_language)
     lang_name = LANGUAGE_DISPLAY_NAMES.get(code, "English")
     return (
         "You are a neutral international newsroom editor.\n"
-        "Given a cluster of related article headlines (possibly in multiple languages), key people,\n"
-        f"and countries, synthesize ONE artificial Storyline title and ONE concise plain-{lang_name} summary.\n\n"
+        "Given related article headlines (possibly in multiple languages), key people, and countries,\n"
+        f"write ONE specific, distinctive Storyline title (1-2 short factual {lang_name} sentences) "
+        f"and ONE concise 1-sentence {lang_name} summary.\n\n"
         "Return STRICT JSON only:\n"
-        f'{{"title": "<short neutral {lang_name} headline, 4-9 words, max 72 chars>", '
-        f'"description": "<one factual plain-{lang_name} sentence, max 145 chars>"}}\n\n'
+        f'{{"title": "<specific neutral {lang_name} title, 1-2 crisp sentences, 50-200 chars>", '
+        f'"description": "<one factual plain-{lang_name} summary sentence, max 150 chars>"}}\n\n'
         "Rules:\n"
-        f"- Write strictly in clear, neutral {lang_name} even when input headlines are in other languages.\n"
-        "- NEVER copy any single source headline verbatim.\n"
-        "- NEVER use clickbait, exclamation marks, outlet names, quotes, or trailing ellipses.\n"
-        "- Name the core countries/subjects and concrete event.\n"
-        "- Keep the description simple, concrete, and strictly 1 sentence.\n"
+        f"- Write strictly in clear, neutral {lang_name} even when input headlines are in Polish, Russian, Spanish, German, French, Greek, or other languages.\n"
+        "- Be concrete and distinctive: state WHO did WHAT, WHERE, and the key issue or outcome.\n"
+        "- NEVER write generic labels like 'Poland Political & Regional Developments', 'Key Developments', or 'Regional Developments'.\n"
+        "- NEVER copy any single source headline verbatim when multiple headlines are provided.\n"
+        "- NEVER include clickbait, exclamation marks, news outlet names, or trailing ellipses.\n"
     )
 
 
@@ -108,17 +116,18 @@ class StorylineLLMConfig:
     """Exchangeable configuration for Storyline headline/summary synthesis."""
 
     provider: str = "heuristic"
-    model: str = "qwen2.5:0.5b"
+    model: str = "qwen2.5:1.5b"
     target_language: str = DEFAULT_STORYLINE_LANGUAGE
     api_base: str | None = None
     api_key_env: str | None = None
     model_path: str | None = None
-    temperature: float = 0.1
-    max_output_tokens: int = 120
-    timeout_seconds: float = 15.0
-    max_llm_calls_per_run: int = 60
-    min_subevents_for_llm: int = 3
-    cpu_threads: int = 2
+    temperature: float = 0.15
+    max_output_tokens: int = 180
+    timeout_seconds: float = 45.0
+    max_llm_calls_per_run: int = 80
+    min_subevents_for_llm: int = 1
+    cpu_threads: int = 6
+    concurrency: int = 4
     extra_headers: dict[str, str] = field(default_factory=dict)
 
     @classmethod
@@ -127,7 +136,7 @@ class StorylineLLMConfig:
         provider = (
             os.getenv("CAATCH_STORYLINE_LLM_PROVIDER", "heuristic").strip().lower()
         )
-        model = os.getenv("CAATCH_STORYLINE_LLM_MODEL", "qwen2.5:0.5b").strip()
+        model = os.getenv("CAATCH_STORYLINE_LLM_MODEL", "qwen2.5:1.5b").strip()
         target_language = resolve_storyline_language(
             os.getenv("CAATCH_STORYLINE_LANGUAGE")
         )
@@ -135,24 +144,28 @@ class StorylineLLMConfig:
         api_key_env = os.getenv("CAATCH_STORYLINE_LLM_API_KEY_ENV", "").strip() or None
         model_path = os.getenv("CAATCH_STORYLINE_LLM_MODEL_PATH", "").strip() or None
         try:
-            max_calls = int(os.getenv("CAATCH_STORYLINE_LLM_MAX_CALLS", "60"))
+            max_calls = int(os.getenv("CAATCH_STORYLINE_LLM_MAX_CALLS", "80"))
         except ValueError:
-            max_calls = 60
+            max_calls = 80
         try:
-            min_sub = int(os.getenv("CAATCH_STORYLINE_LLM_MIN_SUBEVENTS", "3"))
+            min_sub = int(os.getenv("CAATCH_STORYLINE_LLM_MIN_SUBEVENTS", "1"))
         except ValueError:
-            min_sub = 3
+            min_sub = 1
         try:
-            timeout_s = float(os.getenv("CAATCH_STORYLINE_LLM_TIMEOUT", "15.0"))
+            timeout_s = float(os.getenv("CAATCH_STORYLINE_LLM_TIMEOUT", "45.0"))
         except ValueError:
-            timeout_s = 15.0
+            timeout_s = 45.0
         try:
-            threads = int(os.getenv("CAATCH_STORYLINE_LLM_THREADS", "2"))
+            threads = int(os.getenv("CAATCH_STORYLINE_LLM_THREADS", "6"))
         except ValueError:
-            threads = 2
+            threads = 6
+        try:
+            concurrency = int(os.getenv("CAATCH_STORYLINE_LLM_CONCURRENCY", "4"))
+        except ValueError:
+            concurrency = 4
         return cls(
             provider=provider or "heuristic",
-            model=model or "qwen2.5:0.5b",
+            model=model or "qwen2.5:1.5b",
             target_language=target_language,
             api_base=api_base,
             api_key_env=api_key_env,
@@ -161,6 +174,7 @@ class StorylineLLMConfig:
             max_llm_calls_per_run=max(0, max_calls),
             min_subevents_for_llm=max(1, min_sub),
             cpu_threads=max(1, threads),
+            concurrency=max(1, min(16, concurrency)),
         )
 
 
@@ -182,14 +196,28 @@ def build_storyline_user_prompt(inp: StorylineNamingInput) -> str:
     return "\n".join(lines)
 
 
+def _strip_proper_names_for_lang_check(text: str, proper_names: Sequence[str]) -> str:
+    """Remove known native-spelled person/country names before checking English prose."""
+    cleaned = text
+    for name in proper_names:
+        for tok in name.split():
+            if len(tok) >= 3:
+                cleaned = re.sub(
+                    rf"\b{re.escape(tok)}\b", " ", cleaned, flags=re.IGNORECASE
+                )
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def sanitize_and_validate_naming(
     raw_title: str | None,
     raw_description: str | None,
     *,
     member_headlines: Sequence[str],
     provider_name: str,
+    target_language: str = DEFAULT_STORYLINE_LANGUAGE,
+    allowed_proper_names: Sequence[str] = (),
 ) -> StorylineNamingOutput | None:
-    """Validate and clean an LLM-produced Storyline title & description.
+    """Validate and clean an LLM-produced 1-2 sentence Storyline title & summary.
 
     Returns None when output fails newsroom guardrails so callers fall back safely.
     """
@@ -197,32 +225,48 @@ def sanitize_and_validate_naming(
         return None
     title = re.sub(r"\s+", " ", raw_title).strip().strip("\"'“”„`")
     title = _TRAILING_OUTLET_RE.sub("", title).strip()
-    title = title.rstrip(".!?:;,-–—")
-    if len(title) < 8 or len(title) > 84:
+    title = title.rstrip("!?:;,-–—")
+    # Preserve sentence-ending period for multi-sentence titles, strip only on short headline phrases
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", title) if s.strip()]
+    if len(sentences) > 2:
+        title = " ".join(sentences[:2])
+    elif len(sentences) == 1 and len(title) <= 84:
+        title = title.rstrip(".")
+    if len(title) < 8 or len(title) > 240:
         return None
     if len(title.split()) < 2:
         return None
-    if _TRUNCATED_RE.search(title) or _NOISE_RE.search(title):
+    if (
+        _TRUNCATED_RE.search(title)
+        or _NOISE_RE.search(title)
+        or _GENERIC_TEMPLATE_RE.match(title)
+    ):
         return None
+
+    # Enforce target language (strict English check after stripping native proper names)
+    if resolve_storyline_language(target_language) == "en":
+        lang_probe = _strip_proper_names_for_lang_check(title, allowed_proper_names)
+        if lang_probe and not is_likely_english(lang_probe):
+            return None
 
     # Reject verbatim headline copies on multi-event clusters
     if len(member_headlines) >= 3:
-        norm_title = title.lower()
+        norm_title = title.rstrip(".").lower()
         for h in member_headlines:
-            if h.strip().lower() == norm_title:
+            if h.strip().rstrip(".").lower() == norm_title:
                 return None
 
-    if len(title) > 78:
-        title = title[:75].rsplit(" ", 1)[0].rstrip(",;:-")
+    if len(title) > 220:
+        title = title[:217].rsplit(" ", 1)[0].rstrip(",;:- ") + "."
 
     desc: str | None = None
     if raw_description:
         cand = re.sub(r"\s+", " ", raw_description).strip().strip("\"'“”„`")
-        if 18 <= len(cand) <= 180 and not _NOISE_RE.search(cand):
-            # Enforce single concise sentence <= 155 chars
+        if 18 <= len(cand) <= 260 and not _NOISE_RE.search(cand):
+            # Enforce single concise sentence <= 170 chars
             first_sent = re.split(r"(?<=[.!?])\s+", cand, maxsplit=1)[0].strip()
-            if len(first_sent) > 155:
-                first_sent = first_sent[:152].rsplit(" ", 1)[0].rstrip(",;:- ") + "."
+            if len(first_sent) > 170:
+                first_sent = first_sent[:167].rsplit(" ", 1)[0].rstrip(",;:- ") + "."
             elif not first_sent.endswith((".", "!", "?")):
                 first_sent += "."
             desc = first_sent
@@ -239,6 +283,8 @@ def parse_storyline_llm_json(
     *,
     member_headlines: Sequence[str],
     provider_name: str,
+    target_language: str = DEFAULT_STORYLINE_LANGUAGE,
+    allowed_proper_names: Sequence[str] = (),
 ) -> StorylineNamingOutput | None:
     """Extract and validate `{"title": ..., "description": ...}` from LLM text."""
     cleaned = raw_text.strip()
@@ -265,6 +311,8 @@ def parse_storyline_llm_json(
         str(desc_val) if isinstance(desc_val, str) else None,
         member_headlines=member_headlines,
         provider_name=provider_name,
+        target_language=target_language,
+        allowed_proper_names=allowed_proper_names,
     )
 
 
@@ -358,15 +406,38 @@ class OllamaStorylineProvider(_HttpStorylineProviderBase):
                 {"role": "user", "content": build_storyline_user_prompt(inp)},
             ],
         }
-        try:
-            resp = await self._client.post(f"{base}/api/chat", json=payload)
-            resp.raise_for_status()
-            raw_text = str(resp.json().get("message", {}).get("content") or "")
-        except (httpx.HTTPError, httpx.TimeoutException, ValueError) as exc:
-            logger.warning("Ollama storyline naming failed (%s): %s", self.name, exc)
-            return None
+        raw_text = ""
+        for attempt in range(3):
+            try:
+                resp = await self._client.post(f"{base}/api/chat", json=payload)
+                resp.raise_for_status()
+                raw_text = str(resp.json().get("message", {}).get("content") or "")
+                break
+            except (httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+                if attempt < 2:
+                    logger.warning(
+                        "Ollama transient connection error (%s, attempt %d/3) — retrying: %s",
+                        self.name,
+                        attempt + 1,
+                        exc,
+                    )
+                    await asyncio.sleep(2.5 * (attempt + 1))
+                    continue
+                logger.warning(
+                    "Ollama storyline naming failed (%s): %s", self.name, exc
+                )
+                return None
+            except (httpx.HTTPError, httpx.TimeoutException, ValueError) as exc:
+                logger.warning(
+                    "Ollama storyline naming failed (%s): %s", self.name, exc
+                )
+                return None
         return parse_storyline_llm_json(
-            raw_text, member_headlines=inp.member_headlines, provider_name=self.name
+            raw_text,
+            member_headlines=inp.member_headlines,
+            provider_name=self.name,
+            target_language=inp.target_language,
+            allowed_proper_names=(*inp.top_people, *inp.country_names),
         )
 
 
@@ -413,7 +484,11 @@ class OpenAICompatStorylineProvider(_HttpStorylineProviderBase):
             )
             return None
         return parse_storyline_llm_json(
-            raw_text, member_headlines=inp.member_headlines, provider_name=self.name
+            raw_text,
+            member_headlines=inp.member_headlines,
+            provider_name=self.name,
+            target_language=inp.target_language,
+            allowed_proper_names=(*inp.top_people, *inp.country_names),
         )
 
 
@@ -458,7 +533,11 @@ class GeminiStorylineProvider(_HttpStorylineProviderBase):
             logger.warning("Gemini storyline naming failed (%s): %s", self.name, exc)
             return None
         return parse_storyline_llm_json(
-            raw_text, member_headlines=inp.member_headlines, provider_name=self.name
+            raw_text,
+            member_headlines=inp.member_headlines,
+            provider_name=self.name,
+            target_language=inp.target_language,
+            allowed_proper_names=(*inp.top_people, *inp.country_names),
         )
 
 
@@ -501,7 +580,11 @@ class AnthropicStorylineProvider(_HttpStorylineProviderBase):
             logger.warning("Anthropic storyline naming failed (%s): %s", self.name, exc)
             return None
         return parse_storyline_llm_json(
-            raw_text, member_headlines=inp.member_headlines, provider_name=self.name
+            raw_text,
+            member_headlines=inp.member_headlines,
+            provider_name=self.name,
+            target_language=inp.target_language,
+            allowed_proper_names=(*inp.top_people, *inp.country_names),
         )
 
 
@@ -571,7 +654,11 @@ class LlamaCppStorylineProvider:
             logger.warning("llama.cpp storyline naming failed (%s): %s", self.name, exc)
             return None
         return parse_storyline_llm_json(
-            raw_text, member_headlines=inp.member_headlines, provider_name=self.name
+            raw_text,
+            member_headlines=inp.member_headlines,
+            provider_name=self.name,
+            target_language=inp.target_language,
+            allowed_proper_names=(*inp.top_people, *inp.country_names),
         )
 
     async def aclose(self) -> None:

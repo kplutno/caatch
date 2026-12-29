@@ -684,6 +684,10 @@ async def _list_typed_entities_once(
                             col(Connection.source_id).in_(page_ids),
                             col(Connection.label) == ConnectionLabel.ATTENDED.value,
                             or_(
+                                col(Entity.is_parent_event) == False,
+                                col(Entity.subevent_count) > 0,
+                            ),
+                            or_(
                                 col(Entity.parent_event_id).is_(None),
                                 ~sa_select(col(parent_conn_alias.id))
                                 .where(
@@ -789,6 +793,13 @@ async def _list_typed_entities_once(
                 if connection_entity_type is not None:
                     ranked_stmt = ranked_stmt.where(
                         col(Entity.type) == connection_entity_type
+                    )
+                if connection_entity_type == EntityType.event:
+                    ranked_stmt = ranked_stmt.where(
+                        or_(
+                            col(Entity.is_parent_event) == False,
+                            col(Entity.subevent_count) > 0,
+                        )
                     )
 
                 ranked_subq = ranked_stmt.subquery()
@@ -1222,12 +1233,17 @@ async def _list_entity_connections_paginated_once(
         and entity_type == EntityType.person
         and counterpart_type == EntityType.event
     ):
+        active_storyline_cond = and_(
+            col(Entity.is_parent_event) == True,
+            col(Entity.subevent_count) > 0,
+        )
         event_filter_cond: Any = (
-            (col(Entity.is_parent_event) == True)
+            active_storyline_cond
             if storylines_only
             else or_(
-                col(Entity.is_parent_event) == True,
+                active_storyline_cond,
                 and_(
+                    col(Entity.is_parent_event) == False,
                     col(Entity.parent_event_id).is_(None),
                     or_(
                         col(Entity.event_size).in_(["major", "medium"]),

@@ -13,6 +13,7 @@ CockroachDB write-intent hold times stay tiny even at hundreds of thousands of l
 """
 
 import asyncio
+import logging
 import time
 import uuid
 from collections.abc import Sequence
@@ -22,6 +23,7 @@ from typing import Any
 
 from sqlalchemy import and_, case, func, or_, text, tuple_, union_all
 from sqlalchemy import select as sa_select
+from sqlalchemy import update as sa_update
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -44,6 +46,8 @@ from caatch_pipelines.jobs.media_registry import (
     spectrum_bucket,
 )
 
+_logger = logging.getLogger("caatch_pipelines.weight_pipeline")
+
 
 @dataclass(frozen=True)
 class WeightPipelineStats:
@@ -60,7 +64,6 @@ class WeightPipelineStats:
 async def _flush_connection_weights(
     session: AsyncSession,
     updates: list[tuple[uuid.UUID, float, float, datetime, str, str, datetime | None]],
-    conns_by_id: dict[uuid.UUID, Connection],
 ) -> None:
     if not updates:
         return
@@ -101,15 +104,18 @@ async def _flush_connection_weights(
         )
     else:
         for cid, fresh, w, ts, stype, dtype, eff_at in updates:
-            conn_obj = conns_by_id.get(cid)
-            if conn_obj is not None:
-                conn_obj.freshness = fresh
-                conn_obj.weight = w
-                conn_obj.weight_updated_at = ts
-                conn_obj.source_type = stype
-                conn_obj.target_type = dtype
-                conn_obj.effective_at = eff_at
-                session.add(conn_obj)
+            await session.execute(
+                sa_update(Connection)
+                .where(col(Connection.id) == cid)
+                .values(
+                    freshness=fresh,
+                    weight=w,
+                    weight_updated_at=ts,
+                    source_type=stype,
+                    target_type=dtype,
+                    effective_at=eff_at,
+                )
+            )
 
 
 async def _aggregate_entity_scores_from_links(
@@ -373,9 +379,20 @@ async def run_link_weight_pipeline(
     batches = 0
     touched_entities: set[uuid.UUID] = set(entity_ids or ())
 
-    # Load media outlet ratings once in memory (O(100) rows) for reliability + cross-spectrum scoring
+    # Load media outlet ratings once in memory (O(100) rows) and detach from the ORM session
+    # so subsequent per-batch `session.rollback()` retries NEVER expire them (`MissingGreenlet`).
     media_outlets = list((await session.exec(select(MediaOutlet))).all())
     outlets_by_domain, outlets_by_alias = build_outlet_lookup(media_outlets)
+    for outlet_row in media_outlets:
+        session.expunge(outlet_row)
+
+    _logger.info(
+        "Starting link weight pipeline (mode=%s, stale_after_hours=%s, batch_size=%d, outlets=%d)",
+        mode,
+        stale_after_hours,
+        effective_batch_size,
+        len(media_outlets),
+    )
 
     # For incremental runs without extra filters, split into two index-backed passes
     # on ix_connection_weight_updated_at (weight_updated_at, id) instead of an OR scan.
@@ -551,7 +568,6 @@ async def run_link_weight_pipeline(
             updates: list[
                 tuple[uuid.UUID, float, float, datetime, str, str, datetime | None]
             ] = []
-            conns_by_id: dict[uuid.UUID, Connection] = {}
             for conn in chunk:
                 src_ent = entity_map.get(conn.source_id)
                 dst_ent = entity_map.get(conn.target_id)
@@ -607,7 +623,6 @@ async def run_link_weight_pipeline(
                         eff_at.replace(tzinfo=None) if eff_at is not None else None,
                     )
                 )
-                conns_by_id[conn.id] = conn
                 touched_entities.add(conn.source_id)
                 touched_entities.add(conn.target_id)
 
@@ -615,9 +630,8 @@ async def run_link_weight_pipeline(
                 batch_updates: list[
                     tuple[uuid.UUID, float, float, datetime, str, str, datetime | None]
                 ] = updates,
-                batch_conns: dict[uuid.UUID, Connection] = conns_by_id,
             ) -> None:
-                await _flush_connection_weights(session, batch_updates, batch_conns)
+                await _flush_connection_weights(session, batch_updates)
                 if commit:
                     await session.commit()
 
@@ -628,11 +642,24 @@ async def run_link_weight_pipeline(
             else:
                 await _flush_and_commit_batch()
             links_updated += len(updates)
+            if batches % 10 == 0:
+                _logger.info(
+                    "Weight pipeline progress: pass=%s batches=%d links_processed=%d links_updated=%d",
+                    pass_name,
+                    batches,
+                    links_processed,
+                    links_updated,
+                )
 
             if len(chunk) < effective_batch_size:
                 break
 
     # Roll up entity connection_count & relevance_score from persisted link weights
+    _logger.info(
+        "Rolling up entity scores from link weights (mode=%s, touched_entities=%d)",
+        mode,
+        len(touched_entities),
+    )
     if mode == "full" and label is None:
         entities_updated = await _aggregate_entity_scores_from_links(
             session,
@@ -656,6 +683,14 @@ async def run_link_weight_pipeline(
         await session.commit()
 
     duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    _logger.info(
+        "Completed link weight pipeline (mode=%s, links_updated=%d, entities_updated=%d, batches=%d, duration_ms=%.1f)",
+        mode,
+        links_updated,
+        entities_updated,
+        batches,
+        duration_ms,
+    )
     return WeightPipelineStats(
         mode=mode,
         links_processed=links_processed,

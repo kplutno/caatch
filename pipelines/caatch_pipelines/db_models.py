@@ -37,6 +37,8 @@ _RETRYABLE_MARKERS: tuple[str, ...] = (
     "40001",
     "serializationerror",
     "transactionretrywithprotorefresherror",
+    "readwithinuncertaintyintervalerror",
+    "read within uncertainty interval",
     "restart transaction",
     "retry_serializable",
     "abort_reason_pusher_aborted",

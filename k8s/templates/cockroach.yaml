@@ -51,6 +51,8 @@ spec:
         - --insecure
         - --http-addr=0.0.0.0:8080
         - --listen-addr=0.0.0.0:26257
+        - --cache={{ .Values.cockroach.cache | default "256MiB" }}
+        - --max-sql-memory={{ .Values.cockroach.maxSqlMemory | default "512MiB" }}
         resources:
           {{- toYaml .Values.cockroach.resources | nindent 10 }}
         readinessProbe:
@@ -58,13 +60,17 @@ spec:
             path: /health?ready=1
             port: 8080
           initialDelaySeconds: 5
-          periodSeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 10
+          failureThreshold: 6
         livenessProbe:
           httpGet:
             path: /health
             port: 8080
-          initialDelaySeconds: 15
-          periodSeconds: 10
+          initialDelaySeconds: 20
+          periodSeconds: 15
+          timeoutSeconds: 10
+          failureThreshold: 6
         volumeMounts:
         - name: cockroach-data
           mountPath: /cockroach/cockroach-data

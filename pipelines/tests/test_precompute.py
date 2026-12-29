@@ -24,6 +24,7 @@ from caatch_pipelines.precompute import (
     PUB_VECTOR_DIM,
     _cosine,
     _group_event_mention_rows,
+    _partition_person_feed_candidates,
     _pub_event_score,
     _rank_events_mmr,
     build_pretrained_embedding,
@@ -282,3 +283,54 @@ def test_ingestion_mmr_ranking_and_cross_page_article_grouping() -> None:
     assert grouped[0]["counterpart_publisher"] == "Reuters"
     assert grouped[0]["article_copies_count"] == 2
     assert grouped[0]["also_published_on"][0]["publisher"] == "Onet"
+
+
+def test_person_feed_partition_blocks_empty_zombies_and_raw_foreign_headlines() -> None:
+    """Person feed projection drops empty zombies, prefers active Storylines, and blocks raw foreign leaks."""
+    active_story = {
+        "id": uuid.uuid4(),
+        "counterpart_id": uuid.uuid4(),
+        "counterpart_name": "Poland Parliamentary & Legal Developments",
+        "counterpart_is_parent_event": True,
+        "counterpart_subevent_count": 14,
+        "counterpart_parent_event_id": None,
+    }
+    empty_zombie = {
+        "id": uuid.uuid4(),
+        "counterpart_id": uuid.uuid4(),
+        "counterpart_name": "Liveblog Ukrainekrieg",
+        "counterpart_is_parent_event": True,
+        "counterpart_subevent_count": 0,
+        "counterpart_parent_event_id": None,
+    }
+    raw_polish = {
+        "id": uuid.uuid4(),
+        "counterpart_id": uuid.uuid4(),
+        "counterpart_name": "Spór w rządzie ws. bazy? Tusk postawił sprawę jasno",
+        "counterpart_is_parent_event": False,
+        "counterpart_subevent_count": 0,
+        "counterpart_parent_event_id": None,
+    }
+    raw_english = {
+        "id": uuid.uuid4(),
+        "counterpart_id": uuid.uuid4(),
+        "counterpart_name": "Warsaw calls for stronger NATO eastern flank defences",
+        "counterpart_is_parent_event": False,
+        "counterpart_subevent_count": 0,
+        "counterpart_parent_event_id": None,
+    }
+
+    # Case 1: When active Storylines exist, return ONLY active Storylines (zero empty zombies, zero raw leaks)
+    primary, suppressed = _partition_person_feed_candidates(
+        [empty_zombie, raw_polish, raw_english, active_story]
+    )
+    assert [c["counterpart_id"] for c in primary] == [active_story["counterpart_id"]]
+    assert empty_zombie["counterpart_id"] not in {c["counterpart_id"] for c in primary}
+    assert len(suppressed) == 2
+
+    # Case 2: When no Storylines exist yet, drop empty zombies & raw non-English events, keeping only English raw
+    primary2, suppressed2 = _partition_person_feed_candidates(
+        [empty_zombie, raw_polish, raw_english]
+    )
+    assert [c["counterpart_id"] for c in primary2] == [raw_english["counterpart_id"]]
+    assert [c["counterpart_id"] for c in suppressed2] == [raw_polish["counterpart_id"]]

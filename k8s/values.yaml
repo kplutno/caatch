@@ -121,11 +121,13 @@ pipelines:
     # Pluggable Storyline headline/summary LLM: heuristic (default) | ollama | llamacpp | openai | gemini | anthropic
     provider: "heuristic"
     language: "en"
-    model: "qwen2.5:0.5b"
+    model: "qwen2.5:1.5b"
     apiBase: ""
-    maxCallsPerRun: "60"
-    minSubevents: "3"
-    threads: "2"
+    maxCallsPerRun: "80"
+    minSubevents: "1"
+    threads: "6"
+    concurrency: "4"
+    timeoutSeconds: "60"
   resources:
     requests:
       cpu: 100m
@@ -136,6 +138,25 @@ pipelines:
   storage:
     enabled: true
     size: 2Gi
+
+ollama:
+  enabled: false
+  image: ollama/ollama:latest
+  pullImage: python:3.12-slim
+  port: 11434
+  model: "qwen2.5:1.5b"
+  numParallel: "4"
+  keepAlive: "30m"
+  storage:
+    enabled: true
+    size: 8Gi
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1536Mi
+    limits:
+      cpu: "16"
+      memory: 4Gi
 
 observability:
   enabled: false

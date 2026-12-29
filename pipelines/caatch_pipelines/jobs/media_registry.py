@@ -11,6 +11,7 @@ Provides:
   source quality and cross-spectrum corroboration.
 """
 
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from urllib.parse import urlparse
@@ -28,6 +29,8 @@ from caatch_pipelines.db_models import (
     ReliabilityTier,
 )
 from caatch_pipelines.reference_data import load_media_outlets_yaml
+
+_logger = logging.getLogger("caatch_pipelines.media_registry")
 
 
 @dataclass(frozen=True)
@@ -315,6 +318,8 @@ async def apply_media_ratings_to_publications(
         await sync_discovered_media_outlets(session)
     outlets = list((await session.exec(select(MediaOutlet))).all())
     by_domain, by_alias = build_outlet_lookup(outlets)
+    for outlet_row in outlets:
+        session.expunge(outlet_row)
 
     scanned = 0
     matched = 0
@@ -466,6 +471,14 @@ async def apply_media_ratings_to_publications(
         if len(chunk) < batch_size:
             break
 
+    _logger.info(
+        "Completed apply_media_ratings_to_publications (scanned=%d, matched=%d, updated=%d, visible=%d, hidden=%d)",
+        scanned,
+        matched,
+        updated,
+        visible_count,
+        hidden_count,
+    )
     return {
         "publications_scanned": scanned,
         "publications_matched": matched,

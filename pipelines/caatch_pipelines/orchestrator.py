@@ -18,6 +18,7 @@ Consolidates all batch work into 4 clean, self-contained Kubernetes CronJobs:
 from __future__ import annotations
 
 import time
+import traceback
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -51,6 +52,7 @@ from caatch_pipelines.logging_utils import (
     pipeline_log_context,
     pipeline_logger,
 )
+from caatch_pipelines.parent_events import prune_empty_storylines_sql
 from caatch_pipelines.precompute import run_ingestion_precompute
 from caatch_pipelines.reference_data import sync_reference_data_to_db
 from caatch_pipelines.retry import RetryPolicy
@@ -168,6 +170,14 @@ async def run_batch_stage(
                 )
                 return out
             except Exception as exc:
+                pipeline_logger.error(
+                    "Stage %s.%s failed: %s: %s",
+                    owner,
+                    stage_name,
+                    type(exc).__name__,
+                    exc,
+                    exc_info=True,
+                )
                 emit_pipeline_stage_log(
                     owner,
                     stage_name,
@@ -175,6 +185,7 @@ async def run_batch_stage(
                     duration_ms=(time.perf_counter() - t0) * 1000.0,
                     error_type=type(exc).__name__,
                     error_message=str(exc)[:1000],
+                    error_traceback=traceback.format_exc(),
                 )
                 raise
 
@@ -323,6 +334,26 @@ async def run_graph_maintenance_pipeline(
                         duration_ms=(time.perf_counter() - t_dup) * 1000.0,
                         stats=dup_stats,
                     )
+                with pipeline_log_context(
+                    "graph_maintenance", stage="prune_empty_storylines"
+                ):
+                    t_prune = time.perf_counter()
+                    prune_res = await prune_empty_storylines_sql(
+                        database_url, reconcile_counts=True
+                    )
+                    prune_stats = {
+                        "empty_storylines_pruned": int(
+                            prune_res["empty_storylines_pruned"]
+                        ),
+                        "affected_people": int(prune_res["affected_people"]),
+                    }
+                    emit_pipeline_stage_log(
+                        "graph_maintenance",
+                        "prune_empty_storylines",
+                        status="succeeded",
+                        duration_ms=(time.perf_counter() - t_prune) * 1000.0,
+                        stats=prune_stats,
+                    )
                 with pipeline_log_context("graph_maintenance", stage="feed_refresh"):
                     t_proj = time.perf_counter()
                     proj_stats = asdict(
@@ -351,6 +382,7 @@ async def run_graph_maintenance_pipeline(
                     "enrich_descriptions": enrich_stats,
                     "compute_similarities": sim_stats,
                     "find_duplicate_people": dup_stats,
+                    "prune_empty_storylines": prune_stats,
                     "feed_refresh": proj_stats,
                 }
 

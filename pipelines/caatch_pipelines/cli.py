@@ -4,10 +4,15 @@ import argparse
 import asyncio
 import json
 import os
+import signal
 import sys
+import traceback
+import uuid
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+import asyncpg
 import polars as pl
 
 from caatch_pipelines.config import FetchConfig, SeedConfig
@@ -41,6 +46,9 @@ from caatch_pipelines.geo import BUILTIN_SCOPES, COUNTRIES
 from caatch_pipelines.loader import load_parquet_to_database
 from caatch_pipelines.logging_utils import (
     configure_pipeline_logging,
+    emit_pipeline_run_log,
+    pipeline_log_context,
+    pipeline_logger,
     shutdown_pipeline_logging,
 )
 from caatch_pipelines.orchestrator import (
@@ -52,14 +60,23 @@ from caatch_pipelines.orchestrator import (
     run_projections_pipeline,
     run_quality_backup_pipeline,
 )
-from caatch_pipelines.parent_events import normalize_existing_storyline_titles_sql
+from caatch_pipelines.parent_events import (
+    normalize_existing_storyline_titles_sql,
+    prune_empty_storylines_on_conn,
+    regenerate_storyline_titles_llm_sql,
+)
 from caatch_pipelines.pipeline import (
     _known_entities_by_name,
     run_ingest,
     run_refresh,
     run_transform,
 )
-from caatch_pipelines.precompute import run_ingestion_precompute
+from caatch_pipelines.precompute import (
+    precompute_admin_overview_projection,
+    precompute_person_feed_projections,
+    precompute_person_feed_scope_rankings,
+    run_ingestion_precompute,
+)
 from caatch_pipelines.reference_data import sync_reference_data_for_url
 from caatch_pipelines.retry import RetryPolicy
 from caatch_pipelines.runner import (
@@ -826,6 +843,57 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Target ISO-639-1 language for primary Storyline titles (default: en).",
     )
 
+    # prune-empty-storylines
+    p_prune_sl = subparsers.add_parser(
+        "prune-empty-storylines",
+        help="Prune all orphaned empty Storylines (subevent_count=0) and refresh affected feed projections.",
+    )
+    p_prune_sl.add_argument(
+        "--database-url",
+        type=str,
+        default=os.getenv(
+            "DATABASE_URL", "cockroachdb+asyncpg://root@localhost:26257/caatch"
+        ),
+    )
+
+    # regenerate-storylines (LLM-backed 1-2 sentence Storyline title & summary backfill)
+    p_regen_sl = subparsers.add_parser(
+        "regenerate-storylines",
+        help="Resumably regenerate Storyline titles & summaries into distinctive 1-2 sentence English using Qwen/LLM.",
+    )
+    p_regen_sl.add_argument(
+        "--database-url",
+        type=str,
+        default=os.getenv(
+            "DATABASE_URL", "cockroachdb+asyncpg://root@localhost:26257/caatch"
+        ),
+    )
+    p_regen_sl.add_argument(
+        "--provider",
+        type=str,
+        default=os.getenv("CAATCH_STORYLINE_LLM_PROVIDER", "ollama"),
+    )
+    p_regen_sl.add_argument(
+        "--model",
+        type=str,
+        default=os.getenv("CAATCH_STORYLINE_LLM_MODEL", "qwen2.5:1.5b"),
+    )
+    p_regen_sl.add_argument(
+        "--api-base",
+        type=str,
+        default=os.getenv(
+            "CAATCH_STORYLINE_LLM_API_BASE", "http://caatch-ollama:11434"
+        ),
+    )
+    p_regen_sl.add_argument("--language", type=str, default="en")
+    p_regen_sl.add_argument("--min-subevents", type=int, default=1)
+    p_regen_sl.add_argument("--limit", type=int, default=0)
+    p_regen_sl.add_argument("--concurrency", type=int, default=4)
+    p_regen_sl.add_argument("--threads", type=int, default=6)
+    p_regen_sl.add_argument("--timeout", type=float, default=60.0)
+    p_regen_sl.add_argument("--refresh-every", type=int, default=80)
+    p_regen_sl.add_argument("--force", action="store_true")
+
     # run (consolidated 4-pipeline K8s CronJob entrypoint)
     p_run = subparsers.add_parser(
         "run",
@@ -965,9 +1033,65 @@ def _print_inspect(store: ParquetStore, limit: int) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     configure_pipeline_logging("pipelines")
+    cmd_label = (argv or sys.argv[1:])[0] if (argv or sys.argv[1:]) else "unknown"
+
+    def _handle_term(signum: int, _frame: Any) -> None:
+        sig_name = signal.Signals(signum).name
+        pipeline_logger.error(
+            "Pipeline CLI command '%s' received %s — flushing logs before exit",
+            cmd_label,
+            sig_name,
+            extra={
+                "event": {
+                    "kind": "pipeline_error",
+                    "category": "pipeline",
+                    "outcome": "failure",
+                },
+                "error": {
+                    "type": "SignalTerminated",
+                    "message": f"Terminated by {sig_name} (possible Kubernetes activeDeadlineSeconds timeout)",
+                },
+            },
+        )
+        shutdown_pipeline_logging()
+        raise SystemExit(128 + signum)
+
+    prev_sigterm = None
+    if hasattr(signal, "SIGTERM"):
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_term)
+        except ValueError:
+            prev_sigterm = None
+
     try:
         return _main_impl(argv)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        tb_str = traceback.format_exc()
+        pipeline_logger.error(
+            "Fatal unhandled error in caatch-pipelines '%s': %s: %s",
+            cmd_label,
+            type(exc).__name__,
+            exc,
+            extra={
+                "event": {
+                    "kind": "pipeline_error",
+                    "category": "pipeline",
+                    "outcome": "failure",
+                },
+                "error": {
+                    "type": type(exc).__name__,
+                    "message": str(exc)[:1000],
+                    "stack_trace": tb_str[-8000:],
+                },
+            },
+        )
+        return 1
     finally:
+        if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
+            with suppress(ValueError):
+                signal.signal(signal.SIGTERM, prev_sigterm)
         shutdown_pipeline_logging()
 
 
@@ -1878,8 +2002,110 @@ def _main_impl(argv: list[str] | None = None) -> int:
                 target_language=args.language,
             )
         )
+        print(f"Empty pruned       : {nstats.get('empty_storylines_pruned', 0):,}")
         print(f"Storylines scanned : {nstats['storylines_scanned']:,}")
         print(f"Storylines updated : {nstats['storylines_updated']:,}")
+        return 0
+
+    if args.command == "prune-empty-storylines":
+        run_uid = str(uuid.uuid4())
+
+        async def _prune_and_refresh() -> dict[str, int]:
+            dsn = (
+                args.database_url.replace("cockroachdb+asyncpg://", "postgresql://")
+                .replace("postgresql+asyncpg://", "postgresql://")
+                .replace("cockroachdb://", "postgresql://")
+            )
+            pool = await asyncpg.create_pool(dsn, min_size=1, max_size=4)
+            try:
+                async with pool.acquire() as conn:
+                    res = await prune_empty_storylines_on_conn(
+                        conn, reconcile_counts=True, pool=pool, concurrency=4
+                    )
+                    affected = sorted(res["affected_person_ids"])
+                    p_written = 0
+                    if affected:
+                        pipeline_logger.info(
+                            "Refreshing %d affected person feed projections",
+                            len(affected),
+                        )
+                        p_written, _ = await precompute_person_feed_projections(
+                            conn, person_ids=affected
+                        )
+                    pipeline_logger.info("Refreshing homepage feed scope rankings")
+                    scope_rows = await precompute_person_feed_scope_rankings(
+                        conn, force_refresh_projections=True
+                    )
+                    await precompute_admin_overview_projection(conn)
+                    return {
+                        "empty_storylines_pruned": int(res["empty_storylines_pruned"]),
+                        "affected_people": len(affected),
+                        "person_projections_refreshed": p_written,
+                        "feed_scope_rows_refreshed": scope_rows,
+                    }
+            finally:
+                await pool.close()
+
+        with pipeline_log_context("prune_empty_storylines", run_id=run_uid):
+            pipeline_logger.info("Starting prune_empty_storylines (run_id=%s)", run_uid)
+            pout = asyncio.run(_prune_and_refresh())
+            emit_pipeline_run_log(
+                "prune_empty_storylines",
+                run_id=run_uid,
+                stats=pout,
+                status="succeeded",
+            )
+        print(json.dumps(pout, default=str), flush=True)
+        return 0
+
+    if args.command == "regenerate-storylines":
+        run_uid = str(uuid.uuid4())
+        llm_cfg = StorylineLLMConfig(
+            provider=args.provider,
+            model=args.model,
+            target_language=args.language,
+            api_base=args.api_base,
+            timeout_seconds=args.timeout,
+            cpu_threads=args.threads,
+            concurrency=args.concurrency,
+            min_subevents_for_llm=args.min_subevents,
+        )
+
+        async def _refresh_feed_batch(
+            conn: asyncpg.Connection, person_ids: list[Any]
+        ) -> None:
+            if person_ids:
+                await precompute_person_feed_projections(conn, person_ids=person_ids)
+            await precompute_person_feed_scope_rankings(
+                conn, force_refresh_projections=False
+            )
+
+        with pipeline_log_context("regenerate_storylines", run_id=run_uid):
+            pipeline_logger.info(
+                "Starting regenerate_storylines (model=%s, min_subevents=%d, concurrency=%d)",
+                args.model,
+                args.min_subevents,
+                args.concurrency,
+            )
+            rout = asyncio.run(
+                regenerate_storyline_titles_llm_sql(
+                    args.database_url,
+                    llm_config=llm_cfg,
+                    min_subevents=args.min_subevents,
+                    limit=args.limit,
+                    force=args.force,
+                    concurrency=args.concurrency,
+                    refresh_every=args.refresh_every,
+                    on_batch_saved=_refresh_feed_batch,
+                )
+            )
+            emit_pipeline_run_log(
+                "regenerate_storylines",
+                run_id=run_uid,
+                stats=rout,
+                status="succeeded",
+            )
+        print(json.dumps(rout, default=str), flush=True)
         return 0
 
     if args.command == "run":

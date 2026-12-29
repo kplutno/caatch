@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import queue
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -21,6 +24,8 @@ from caatch_pipelines.db_models import (
     GeoScopeConfig,
     MediaOutlet,
     PipelineRun,
+    PoliticalLeaning,
+    ReliabilityTier,
     SourceReference,
     WeightPolicyConfig,
 )
@@ -35,6 +40,12 @@ from caatch_pipelines.jobs.freshness import (
     load_db_weight_policy_overrides,
 )
 from caatch_pipelines.jobs.quality_pipeline import GOLDEN_LINK_EXPECTATIONS
+from caatch_pipelines.jobs.weight_pipeline import run_link_weight_pipeline
+from caatch_pipelines.logging_utils import (
+    PipelineECSJsonFormatter,
+    _NonBlockingQueueHandler,
+    pipeline_log_context,
+)
 from caatch_pipelines.orchestrator import CONSOLIDATED_PIPELINES, run_batch_stage
 from caatch_pipelines.reference_data import (
     load_entity_filters_yaml,
@@ -364,3 +375,101 @@ def test_source_reliability_scales_both_freshness_and_weight() -> None:
     )
     assert high_score.freshness > low_score.freshness
     assert high_score.weight > low_score.weight * 1.8
+
+
+def test_non_blocking_queue_handler_preserves_pipeline_run_id_off_caller_thread() -> (
+    None
+):
+    """QueueHandler.prepare() must capture ContextVar on caller thread before QueueListener formats."""
+    q: queue.Queue[logging.LogRecord] = queue.Queue(maxsize=16)
+    handler = _NonBlockingQueueHandler(q)
+    formatter = PipelineECSJsonFormatter(service_name="pipelines")
+
+    with pipeline_log_context("live_sync", run_id="run-abc-123", stage="stream_ingest"):
+        rec = logging.LogRecord(
+            name="caatch_pipelines.test",
+            level=logging.INFO,
+            pathname="test.py",
+            lineno=1,
+            msg="ingested batch",
+            args=(),
+            exc_info=None,
+        )
+        handler.emit(rec)
+
+    # Format outside `pipeline_log_context`, simulating the background QueueListener thread
+    queued_record = q.get_nowait()
+    parsed = json.loads(formatter.format(queued_record))
+    assert parsed["pipeline"]["name"] == "live_sync"
+    assert parsed["pipeline"]["run_id"] == "run-abc-123"
+    assert parsed["pipeline"]["stage"] == "stream_ingest"
+    assert parsed["event"]["kind"] == "pipeline_log"
+
+
+@pytest.mark.asyncio
+async def test_weight_pipeline_survives_rollback_without_missing_greenlet(
+    db_session: AsyncSession,
+) -> None:
+    """Detached MediaOutlet lookup must never trigger MissingGreenlet after session.rollback()."""
+    now = datetime.now(UTC).replace(tzinfo=None)
+    outlet = MediaOutlet(
+        domain="reuters.com",
+        name="Reuters",
+        country_code="GB",
+        political_leaning=PoliticalLeaning.CENTER,
+        reliability_tier=ReliabilityTier.HIGH,
+        reliability_score=0.95,
+        is_visible=True,
+        is_filtered_out=False,
+    )
+    person = Entity(type=EntityType.person, name="Ursula von der Leyen")
+    ev1 = Entity(type=EntityType.event, name="EU Council Vote", occurred_at=now)
+    ev2 = Entity(type=EntityType.event, name="Brussels Briefing", occurred_at=now)
+    db_session.add_all([outlet, person, ev1, ev2])
+    await db_session.flush()
+
+    c1 = Connection(
+        source_id=person.id, target_id=ev1.id, label=ConnectionLabel.ATTENDED
+    )
+    c2 = Connection(
+        source_id=person.id, target_id=ev2.id, label=ConnectionLabel.ATTENDED
+    )
+    db_session.add_all([c1, c2])
+    await db_session.flush()
+    db_session.add_all(
+        [
+            SourceReference(
+                target_type="connection",
+                target_id=c1.id,
+                source_name="reuters",
+                external_id="reuters-vote-1",
+                title="EU Council Vote",
+                url="https://www.reuters.com/world/europe/vote-1",
+            ),
+            SourceReference(
+                target_type="connection",
+                target_id=c2.id,
+                source_name="reuters",
+                external_id="reuters-briefing-2",
+                title="Brussels Briefing",
+                url="https://www.reuters.com/world/europe/briefing-2",
+            ),
+        ]
+    )
+    await db_session.commit()
+
+    # Force a rollback right after batch 1 flush to simulate CockroachDB 40001 retry expiry
+    original_commit = db_session.commit
+    call_count = 0
+
+    async def _commit_with_rollback() -> None:
+        nonlocal call_count
+        call_count += 1
+        await original_commit()
+        if call_count == 1:
+            await db_session.rollback()
+
+    db_session.commit = _commit_with_rollback  # type: ignore[method-assign]
+    stats = await run_link_weight_pipeline(db_session, batch_size=1, commit=True)
+    assert stats.links_updated == 2
+    assert stats.entities_updated >= 3

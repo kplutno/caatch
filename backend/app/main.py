@@ -3,9 +3,12 @@ import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api import (
     admin,
@@ -25,6 +28,8 @@ from app.database import async_session_factory
 from app.observability import (
     ObservabilityMiddleware,
     configure_logging,
+    log_backend_error,
+    request_id_ctx,
     shutdown_logging,
 )
 from app.services.security import SecurityHeadersMiddleware, ensure_bootstrap_admin
@@ -44,7 +49,9 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         async with async_session_factory() as session:
             await ensure_bootstrap_admin(session)
     except Exception as exc:  # noqa: BLE001
-        _logger.debug("Skipped bootstrap admin seed during startup: %s", exc)
+        _logger.warning(
+            "Skipped bootstrap admin seed during startup: %s", exc, exc_info=True
+        )
     yield
     _logger.info("Caatch API shutting down — flushing non-blocking log queues")
     await shutdown_logging()
@@ -61,6 +68,62 @@ app = FastAPI(
     openapi_url=None if _is_production else "/openapi.json",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(StarletteHTTPException)
+async def _http_exception_handler(
+    request: Request, exc: StarletteHTTPException
+) -> JSONResponse:
+    # Log every 5xx error and non-routine 4xx errors cleanly into ELK
+    if exc.status_code >= 500 or (
+        exc.status_code >= 400 and request.url.path != "/api/auth/me"
+    ):
+        log_backend_error(
+            method=request.method,
+            path=request.url.path,
+            status_code=exc.status_code,
+            exc=exc,
+            detail=str(exc.detail),
+        )
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail},
+        headers=getattr(exc, "headers", None),
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_exception_handler(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    log_backend_error(
+        method=request.method,
+        path=request.url.path,
+        status_code=422,
+        exc=exc,
+        detail=str(exc.errors())[:600],
+    )
+    return JSONResponse(status_code=422, content={"detail": exc.errors()})
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(
+    request: Request, exc: Exception
+) -> JSONResponse:
+    log_backend_error(
+        method=request.method,
+        path=request.url.path,
+        status_code=500,
+        exc=exc,
+    )
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "Internal server error",
+            "request_id": request_id_ctx.get(),
+        },
+    )
+
 
 # --- Security Headers, Observability & HTTP GZip Compression ---
 app.add_middleware(SecurityHeadersMiddleware)

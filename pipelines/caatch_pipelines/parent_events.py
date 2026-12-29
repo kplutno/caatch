@@ -21,13 +21,16 @@ article/event or copying clickbait headlines verbatim:
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import math
 import re
+import time
 import unicodedata
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -50,6 +53,7 @@ from caatch_pipelines.storyline_i18n import (
 from caatch_pipelines.storyline_llm import (
     StorylineLLMConfig,
     StorylineNamingInput,
+    StorylineNamingOutput,
     StorylineTitleProvider,
     build_storyline_llm_provider,
 )
@@ -3430,7 +3434,94 @@ async def _group_parent_events_sql_impl(
         total_person_rollups += len(b_att_cids)
 
     # Reconcile exact subevent_count against linked children & prune orphaned synthetic Storylines
-    if person_ids is None:
+    prune_res = await prune_empty_storylines_on_conn(
+        conn, reconcile_counts=(person_ids is None)
+    )
+    touched_people.update(prune_res["affected_person_ids"])
+
+    stats = ParentEventGroupingStats(
+        events_classified=total_classified,
+        parent_events_upserted=len(touched_parents),
+        subevents_linked=total_subevents_linked,
+        person_rollups_written=total_person_rollups,
+    )
+    return stats, touched_parents, touched_people
+
+
+async def _delete_single_entity_resilient(
+    conn: asyncpg.Connection,
+    entity_id: uuid.UUID,
+) -> int:
+    """Delete one `entity` row with CockroachDB retry (single-row avoids GIN O(K^2) lock contention)."""
+    for attempt in range(5):
+        try:
+            await conn.execute("DELETE FROM entity WHERE id = $1", entity_id)
+            return 1
+        except asyncpg.PostgresError as exc:
+            if attempt >= 4:
+                _REGEN_LOGGER.error(
+                    "Failed to delete empty Storyline %s after 5 attempts: %s",
+                    entity_id,
+                    exc,
+                    exc_info=True,
+                )
+                raise
+            _REGEN_LOGGER.warning(
+                "Retrying delete of Storyline %s (attempt %d/5): %s",
+                entity_id,
+                attempt + 1,
+                str(exc)[:180],
+            )
+            await asyncio.sleep(0.1 * (attempt + 1))
+    return 0
+
+
+async def _delete_entity_ids_resilient(
+    conn: asyncpg.Connection,
+    entity_ids: Sequence[uuid.UUID],
+    *,
+    pool: asyncpg.Pool | None = None,
+    concurrency: int = 4,
+) -> int:
+    """Delete entity rows strictly 1-by-1 so CockroachDB's GIN trigram index never stalls."""
+    if not entity_ids:
+        return 0
+    if pool is None or len(entity_ids) <= 4 or concurrency <= 1:
+        deleted = 0
+        for eid in entity_ids:
+            deleted += await _delete_single_entity_resilient(conn, eid)
+        return deleted
+
+    sem = asyncio.Semaphore(max(1, min(6, concurrency)))
+
+    async def _worker(eid: uuid.UUID) -> int:
+        async with sem, pool.acquire() as pconn:
+            return await _delete_single_entity_resilient(pconn, eid)
+
+    results = await asyncio.gather(*(_worker(eid) for eid in entity_ids))
+    return sum(results)
+
+
+async def prune_empty_storylines_on_conn(
+    conn: asyncpg.Connection,
+    *,
+    reconcile_counts: bool = True,
+    pool: asyncpg.Pool | None = None,
+    concurrency: int = 4,
+) -> dict[str, Any]:
+    """Delete all orphaned empty synthetic Storylines (`is_parent_event = true AND subevent_count = 0`).
+
+    Cleans dependent projection, vector, source, alias, and connection rows in fast 200-row
+    batches and deletes `entity` rows 1-by-1 (optionally across a bounded asyncpg pool) so
+    CockroachDB's GIN trigram index never hits O(K^2) multi-row lock contention.
+    """
+    t_prune = time.perf_counter()
+    _REGEN_LOGGER.info(
+        "Starting empty Storyline pruning (reconcile_counts=%s, concurrency=%d)",
+        reconcile_counts,
+        concurrency,
+    )
+    if reconcile_counts:
         await conn.execute(
             """
             UPDATE entity AS p
@@ -3443,50 +3534,127 @@ async def _group_parent_events_sql_impl(
                 GROUP BY p2.id
             ) AS c
             WHERE p.id = c.id
+              AND p.subevent_count IS DISTINCT FROM COALESCE(c.cnt, 0)
             """
         )
-        orphan_ids = [
-            r["id"]
-            for r in await conn.fetch(
-                """
-                SELECT id FROM entity
-                WHERE type = 'event'
-                  AND is_parent_event = true
-                  AND origin != 'manual'
-                  AND subevent_count = 0
-                """
-            )
-        ]
-        for off in range(0, len(orphan_ids), 500):
-            batch_ids = orphan_ids[off : off + 500]
-            await conn.execute(
-                "DELETE FROM event_mention_projection WHERE event_id = ANY($1::uuid[])",
-                batch_ids,
-            )
-            await conn.execute(
-                "DELETE FROM entity_vector WHERE entity_id = ANY($1::uuid[])",
-                batch_ids,
-            )
-            await conn.execute(
-                "DELETE FROM connection WHERE target_id = ANY($1::uuid[])",
-                batch_ids,
-            )
-            await conn.execute(
-                "DELETE FROM connection WHERE source_id = ANY($1::uuid[])",
-                batch_ids,
-            )
-        # Delete 1 entity row per autocommit statement (~30ms/row) to avoid CockroachDB's
-        # O(K^2) multi-row lock-table contention on the GIN trigram inverted index.
-        for orphan_id in orphan_ids:
-            await conn.execute("DELETE FROM entity WHERE id = $1", orphan_id)
 
-    stats = ParentEventGroupingStats(
-        events_classified=total_classified,
-        parent_events_upserted=len(touched_parents),
-        subevents_linked=total_subevents_linked,
-        person_rollups_written=total_person_rollups,
+    orphan_ids: list[uuid.UUID] = [
+        r["id"]
+        for r in await conn.fetch(
+            """
+            SELECT e.id
+            FROM entity e
+            WHERE e.type = 'event'
+              AND e.is_parent_event = true
+              AND e.origin != 'manual'
+              AND e.subevent_count = 0
+              AND NOT EXISTS (
+                  SELECT 1 FROM entity ch WHERE ch.parent_event_id = e.id
+              )
+            """
+        )
+    ]
+    _REGEN_LOGGER.info(
+        "Found %d orphaned empty Storylines to prune (reconcile took %.1fs)",
+        len(orphan_ids),
+        time.perf_counter() - t_prune,
     )
-    return stats, touched_parents, touched_people
+    if not orphan_ids:
+        return {
+            "empty_storylines_pruned": 0,
+            "affected_person_ids": set(),
+            "affected_people": 0,
+        }
+
+    affected_person_ids: set[uuid.UUID] = set()
+    deleted = 0
+    for off in range(0, len(orphan_ids), 100):
+        batch_ids = orphan_ids[off : off + 100]
+        for prow in await conn.fetch(
+            """
+            SELECT DISTINCT source_id
+            FROM connection
+            WHERE target_id = ANY($1::uuid[])
+              AND source_type = 'person'
+            """,
+            batch_ids,
+        ):
+            affected_person_ids.add(prow["source_id"])
+
+        await conn.execute(
+            "DELETE FROM event_mention_projection WHERE event_id = ANY($1::uuid[])",
+            batch_ids,
+        )
+        await conn.execute(
+            "DELETE FROM entity_vector WHERE entity_id = ANY($1::uuid[])",
+            batch_ids,
+        )
+        await conn.execute(
+            "DELETE FROM source_reference WHERE target_id = ANY($1::uuid[])",
+            batch_ids,
+        )
+        await conn.execute(
+            "DELETE FROM entity_alias WHERE alias_id = ANY($1::uuid[])",
+            batch_ids,
+        )
+        await conn.execute(
+            "DELETE FROM entity_alias WHERE canonical_id = ANY($1::uuid[])",
+            batch_ids,
+        )
+        await conn.execute(
+            "DELETE FROM connection WHERE target_id = ANY($1::uuid[])",
+            batch_ids,
+        )
+        await conn.execute(
+            "DELETE FROM connection WHERE source_id = ANY($1::uuid[])",
+            batch_ids,
+        )
+        deleted += await _delete_entity_ids_resilient(
+            conn,
+            batch_ids,
+            pool=pool,
+            concurrency=concurrency,
+        )
+        elapsed_s = max(0.1, time.perf_counter() - t_prune)
+        _REGEN_LOGGER.info(
+            "Pruned %d/%d empty Storylines (%.1f rows/s, %d affected people)",
+            deleted,
+            len(orphan_ids),
+            deleted / elapsed_s,
+            len(affected_person_ids),
+        )
+
+    return {
+        "empty_storylines_pruned": deleted,
+        "affected_person_ids": affected_person_ids,
+        "affected_people": len(affected_person_ids),
+    }
+
+
+async def prune_empty_storylines_sql(
+    database_url: str,
+    *,
+    reconcile_counts: bool = True,
+    concurrency: int = 4,
+) -> dict[str, Any]:
+    """Connect to CockroachDB/PostgreSQL and prune all orphaned empty synthetic Storylines."""
+    dsn = (
+        database_url.replace("cockroachdb+asyncpg://", "postgresql://")
+        .replace("postgresql+asyncpg://", "postgresql://")
+        .replace("cockroachdb://", "postgresql://")
+    )
+    pool_size = max(1, min(6, concurrency))
+    pool = await asyncpg.create_pool(dsn, min_size=1, max_size=pool_size)
+    try:
+        async with pool.acquire() as conn:
+            return await prune_empty_storylines_on_conn(
+                conn,
+                reconcile_counts=reconcile_counts,
+                pool=pool,
+                concurrency=pool_size,
+            )
+    finally:
+        await pool.close()
 
 
 async def normalize_existing_storyline_titles_sql(
@@ -3507,6 +3675,7 @@ async def normalize_existing_storyline_titles_sql(
     )
     conn = await asyncpg.connect(dsn)
     try:
+        prune_res = await prune_empty_storylines_on_conn(conn, reconcile_counts=True)
         has_i18n = bool(
             await conn.fetchval(
                 "SELECT COUNT(*) = 1 FROM information_schema.columns "
@@ -3670,10 +3839,289 @@ async def normalize_existing_storyline_titles_sql(
                 )
 
         return {
+            "empty_storylines_pruned": int(prune_res["empty_storylines_pruned"]),
             "storylines_scanned": len(storylines),
             "storylines_renamed": len(rename_rows),
             "storylines_metadata_updated": len(meta_ids),
             "storylines_updated": len(rename_rows) + len(meta_ids),
         }
     finally:
+        await conn.close()
+
+
+_REGEN_LOGGER = logging.getLogger("caatch_pipelines.storyline_regen")
+
+
+def _parse_i18n_payload(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except ValueError:
+        return {}
+
+
+async def regenerate_storyline_titles_llm_sql(
+    database_url: str,
+    *,
+    llm_config: StorylineLLMConfig,
+    min_subevents: int = 1,
+    limit: int = 0,
+    force: bool = False,
+    concurrency: int | None = None,
+    refresh_every: int = 80,
+    on_batch_saved: Callable[[asyncpg.Connection, list[uuid.UUID]], Awaitable[None]]
+    | None = None,
+) -> dict[str, Any]:
+    """Resumably regenerate active Storyline titles & summaries using the configured LLM (e.g., Qwen/Ollama).
+
+    Orders by `subevent_count DESC, relevance_score DESC` so the highest-visibility homepage
+    Storylines are rewritten first. Records `llm_provider` and `llm_model` inside `i18n_json`
+    so re-runs skip already regenerated Storylines unless `force=True`.
+    """
+    t0 = time.perf_counter()
+    lang = resolve_storyline_language(llm_config.target_language)
+    eff_conc = max(1, min(16, int(concurrency or llm_config.concurrency or 4)))
+    provider = build_storyline_llm_provider(llm_config)
+    if not provider.is_llm:
+        raise ValueError(
+            f"regenerate_storyline_titles_llm_sql requires an LLM provider, got {llm_config.provider!r}"
+        )
+
+    dsn = (
+        database_url.replace("cockroachdb+asyncpg://", "postgresql://")
+        .replace("postgresql+asyncpg://", "postgresql://")
+        .replace("cockroachdb://", "postgresql://")
+    )
+    conn = await asyncpg.connect(dsn)
+    try:
+        limit_clause = f"LIMIT {int(limit)}" if limit > 0 else ""
+        rows = await conn.fetch(
+            f"""
+            SELECT id, name, description, country_code, country_name,
+                   occurred_at, ended_at, event_size, event_scope,
+                   subevent_count, i18n_json
+            FROM entity
+            WHERE type = 'event'
+              AND is_parent_event = true
+              AND origin != 'manual'
+              AND subevent_count >= $1
+            ORDER BY subevent_count DESC, relevance_score DESC, id ASC
+            {limit_clause}
+            """,
+            max(1, int(min_subevents)),
+        )
+
+        pending: list[dict[str, Any]] = []
+        skipped_already_llm = 0
+        for r in rows:
+            rec = dict(r)
+            meta = _parse_i18n_payload(rec.get("i18n_json"))
+            if (
+                not force
+                and meta.get("llm_model") == llm_config.model
+                and meta.get("llm_lang") == lang
+            ):
+                skipped_already_llm += 1
+                continue
+            pending.append(rec)
+
+        if not pending:
+            return {
+                "provider": provider.name,
+                "storylines_scanned": len(rows),
+                "skipped_already_llm": skipped_already_llm,
+                "storylines_regenerated": 0,
+                "storylines_failed_validation": 0,
+                "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+        s_ids = [r["id"] for r in pending]
+        children_by_parent: dict[uuid.UUID, list[dict[str, Any]]] = defaultdict(list)
+        child_ids_all: list[uuid.UUID] = []
+        for off in range(0, len(s_ids), 500):
+            for ch in await conn.fetch(
+                """
+                SELECT id, parent_event_id, name, description, country_code, country_name, occurred_at
+                FROM entity
+                WHERE type = 'event' AND parent_event_id = ANY($1::uuid[])
+                ORDER BY relevance_score DESC, occurred_at DESC NULLS LAST
+                """,
+                s_ids[off : off + 500],
+            ):
+                d = dict(ch)
+                bucket = children_by_parent[d["parent_event_id"]]
+                if len(bucket) < 12:
+                    bucket.append(d)
+                    child_ids_all.append(d["id"])
+
+        # For single/small Storylines, pull linked publication headlines for richer factual context
+        pub_titles_by_event: dict[uuid.UUID, list[str]] = defaultdict(list)
+        lookup_ev_ids = list(set(s_ids) | set(child_ids_all))
+        for off in range(0, len(lookup_ev_ids), 500):
+            for pr in await conn.fetch(
+                """
+                SELECT c.target_id AS ev_id, p.name AS pub_name
+                FROM connection c
+                JOIN entity p ON p.id = c.source_id
+                WHERE c.target_id = ANY($1::uuid[])
+                  AND c.label = 'MENTIONS'
+                  AND p.type = 'publication'
+                ORDER BY c.weight DESC
+                """,
+                lookup_ev_ids[off : off + 500],
+            ):
+                lst = pub_titles_by_event[pr["ev_id"]]
+                pname = str(pr["pub_name"] or "").strip()
+                if pname and pname not in lst and len(lst) < 6:
+                    lst.append(pname)
+
+        people_by_story: dict[uuid.UUID, list[str]] = defaultdict(list)
+        person_ids_by_story: dict[uuid.UUID, list[uuid.UUID]] = defaultdict(list)
+        for off in range(0, len(s_ids), 500):
+            for pr in await conn.fetch(
+                """
+                SELECT c.target_id AS sid, p.id AS pid, p.name AS pname
+                FROM connection c
+                JOIN entity p ON p.id = c.source_id
+                WHERE c.target_id = ANY($1::uuid[])
+                  AND c.label = 'ATTENDED'
+                  AND p.type = 'person'
+                  AND p.is_journalist = false
+                ORDER BY c.weight DESC
+                """,
+                s_ids[off : off + 500],
+            ):
+                sid = pr["sid"]
+                person_ids_by_story[sid].append(pr["pid"])
+                lst = people_by_story[sid]
+                if pr["pname"] not in lst and len(lst) < 5:
+                    lst.append(str(pr["pname"]))
+
+        sem = asyncio.Semaphore(eff_conc)
+        regenerated = 0
+        failed_validation = 0
+        updated_since_refresh = 0
+        dirty_people: set[uuid.UUID] = set()
+
+        async def _generate_one(
+            st: dict[str, Any],
+        ) -> tuple[dict[str, Any], StorylineNamingOutput | None]:
+            sid = st["id"]
+            members = children_by_parent.get(sid) or []
+            headlines: list[str] = []
+            seen_h: set[str] = set()
+            for m in members:
+                h = str(m.get("name") or "").strip()
+                if h and h.lower() not in seen_h:
+                    headlines.append(h)
+                    seen_h.add(h.lower())
+            # Enrich with linked publication titles when few sub-event headlines exist
+            if len(headlines) < 6:
+                for ev_ref in [sid, *(m["id"] for m in members[:4])]:
+                    for ph in pub_titles_by_event.get(ev_ref, ()):
+                        if ph.lower() not in seen_h and len(headlines) < 10:
+                            headlines.append(ph)
+                            seen_h.add(ph.lower())
+            if not headlines:
+                headlines = [str(st.get("name") or "")]
+
+            country_names: list[str] = []
+            seen_c: set[str] = set()
+            for src in (st, *members):
+                cc = str(src.get("country_code") or "").upper()
+                cn = str(
+                    src.get("country_name") or _COUNTRY_DISPLAY_NAME.get(cc) or ""
+                ).strip()
+                if cn and cn not in seen_c:
+                    country_names.append(cn)
+                    seen_c.add(cn)
+
+            inp = StorylineNamingInput(
+                member_headlines=tuple(headlines[:10]),
+                top_people=tuple(people_by_story.get(sid, ())[:5]),
+                country_names=tuple(country_names[:6]),
+                event_size=str(st.get("event_size") or "minor"),
+                event_scope=str(st.get("event_scope") or "national"),
+                subevent_count=int(st.get("subevent_count") or len(members) or 1),
+                earliest=st.get("occurred_at"),
+                latest=st.get("ended_at"),
+                target_language=lang,
+            )
+            async with sem:
+                out = await provider.generate(inp)
+            return st, out
+
+        chunk_size = max(16, eff_conc * 6)
+        for off in range(0, len(pending), chunk_size):
+            batch = pending[off : off + chunk_size]
+            results = await asyncio.gather(*(_generate_one(st) for st in batch))
+            for st, out in results:
+                if out is None:
+                    failed_validation += 1
+                    continue
+                sid = st["id"]
+                new_title = out.title
+                new_desc = out.description or str(st.get("description") or "")
+                i18n_data = _parse_i18n_payload(st.get("i18n_json"))
+                i18n_data[lang] = {"name": new_title, "description": new_desc}
+                i18n_data["llm_provider"] = out.provider
+                i18n_data["llm_model"] = llm_config.model
+                i18n_data["llm_lang"] = lang
+                i18n_data["llm_subevent_count"] = int(st.get("subevent_count") or 1)
+                new_i18n_json = json.dumps(i18n_data, ensure_ascii=False)
+
+                for attempt in range(4):
+                    try:
+                        await conn.execute(
+                            "UPDATE entity SET name = $2, description = $3, i18n_json = $4 WHERE id = $1",
+                            sid,
+                            new_title,
+                            new_desc,
+                            new_i18n_json,
+                        )
+                        break
+                    except asyncpg.PostgresError:
+                        if attempt >= 3:
+                            raise
+                        await asyncio.sleep(0.1 * (attempt + 1))
+
+                regenerated += 1
+                updated_since_refresh += 1
+                dirty_people.update(person_ids_by_story.get(sid, ()))
+
+            elapsed_s = time.perf_counter() - t0
+            rate = (off + len(batch)) / max(elapsed_s, 0.1)
+            _REGEN_LOGGER.info(
+                "Regenerated %d/%d Storylines (ok=%d, skipped_val=%d, %.2f/s)",
+                min(off + len(batch), len(pending)),
+                len(pending),
+                regenerated,
+                failed_validation,
+                rate,
+            )
+
+            if (
+                on_batch_saved is not None
+                and refresh_every > 0
+                and updated_since_refresh >= refresh_every
+            ):
+                await on_batch_saved(conn, sorted(dirty_people))
+                dirty_people.clear()
+                updated_since_refresh = 0
+
+        if on_batch_saved is not None and dirty_people:
+            await on_batch_saved(conn, sorted(dirty_people))
+
+        return {
+            "provider": provider.name,
+            "storylines_scanned": len(rows),
+            "skipped_already_llm": skipped_already_llm,
+            "storylines_regenerated": regenerated,
+            "storylines_failed_validation": failed_validation,
+            "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+    finally:
+        await provider.aclose()
         await conn.close()
