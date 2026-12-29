@@ -257,14 +257,21 @@ def build_kibana_objects(
         for d in cfg.get("dashboards", [])
     ]
 
+    dv_extras = cfg.get("data_view", {})
+    data_view: dict[str, Any] = {
+        "id": data_view_id,
+        "title": index_pattern,
+        "name": f"Caatch Logs ({env.upper()})",
+        "timeFieldName": "@timestamp",
+    }
+    if dv_extras.get("runtimeFieldMap"):
+        data_view["runtimeFieldMap"] = dv_extras["runtimeFieldMap"]
+    if dv_extras.get("fieldFormats"):
+        data_view["fieldFormats"] = dv_extras["fieldFormats"]
+
     return {
         "env": env,
-        "data_view": {
-            "id": data_view_id,
-            "title": index_pattern,
-            "name": f"Caatch Logs ({env.upper()})",
-            "timeFieldName": "@timestamp",
-        },
+        "data_view": data_view,
         "visualizations": visualizations,
         "saved_searches": saved_searches,
         "dashboards": dashboards,
@@ -345,12 +352,29 @@ def provision(
             build_ilm_policy(retention_days=retention_days),
             api_key=api_key,
         )
+        tpl = build_index_template(env=env, index_prefix=index_prefix, spec=spec)
         _http_json(
             "PUT",
             f"{es_base}/_index_template/{index_prefix}-{env}-template",
-            build_index_template(env=env, index_prefix=index_prefix, spec=spec),
+            tpl,
             api_key=api_key,
         )
+        # Apply runtime fields (e.g. latency_s, pipeline.duration_s) retroactively to existing indices
+        runtime_fields = tpl.get("template", {}).get("mappings", {}).get("runtime")
+        if runtime_fields:
+            try:
+                _http_json(
+                    "PUT",
+                    f"{es_base}/{index_prefix}-{env}-*/_mapping",
+                    {"runtime": runtime_fields},
+                    api_key=api_key,
+                )
+            except urllib.error.HTTPError as exc:
+                if exc.code != 404:
+                    print(
+                        f"Runtime mapping update note ({exc.code}): {exc.read().decode('utf-8', errors='replace')}",
+                        flush=True,
+                    )
         print(
             f"Configured ES ILM policy ({retention_days}d) & index template for {index_prefix}-{env}-*",
             flush=True,

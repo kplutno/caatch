@@ -64,12 +64,28 @@ def test_elk_index_template_and_kibana_objects_validate_cleanly() -> None:
         dv = bundle["data_view"]
         assert dv["id"] == f"caatch-logs-{env}"
         assert dv["title"] == f"caatch-logs-{env}-*"
+        assert "latency_s" in dv.get("runtimeFieldMap", {})
+        assert "pipeline.duration_s" in dv.get("runtimeFieldMap", {})
+        assert "latency_s" in dv.get("fieldFormats", {})
+        assert "pipeline.duration_s" in dv.get("fieldFormats", {})
 
         vis_by_id = {v["id"]: v for v in bundle["visualizations"]}
         search_by_id = {s["id"]: s for s in bundle["saved_searches"]}
         assert len(vis_by_id) >= 8
         assert len(search_by_id) >= 2
         assert len(bundle["dashboards"]) >= 2
+
+        # All duration visualizations & saved searches display seconds, not milliseconds
+        for v in bundle["visualizations"]:
+            assert " ms" not in v["attributes"]["title"].lower()
+            assert "(ms)" not in v["attributes"]["title"].lower()
+            vis_state_raw = v["attributes"]["visState"]
+            assert '"latency_ms"' not in vis_state_raw
+            assert '"pipeline.duration_ms"' not in vis_state_raw
+        for s in bundle["saved_searches"]:
+            cols = s["attributes"]["columns"]
+            assert "latency_ms" not in cols
+            assert "pipeline.duration_ms" not in cols
 
         # Every visualization and saved search has valid embedded JSON and valid index ref
         for obj in [*bundle["visualizations"], *bundle["saved_searches"]]:

@@ -4,6 +4,20 @@
   "index_template": {
     "priority": 200,
     "mappings": {
+      "runtime": {
+        "latency_s": {
+          "type": "double",
+          "script": {
+            "source": "if (doc['latency_ms'].size() > 0) { emit(doc['latency_ms'].value / 1000.0); }"
+          }
+        },
+        "pipeline.duration_s": {
+          "type": "double",
+          "script": {
+            "source": "if (doc['pipeline.duration_ms'].size() > 0) { emit(doc['pipeline.duration_ms'].value / 1000.0); }"
+          }
+        }
+      },
       "properties": {
         "@timestamp": { "type": "date" },
         "environment": { "type": "keyword" },
@@ -79,6 +93,48 @@
       }
     }
   },
+  "data_view": {
+    "runtimeFieldMap": {
+      "latency_s": {
+        "type": "double",
+        "script": {
+          "source": "if (doc['latency_ms'].size() > 0) { emit(doc['latency_ms'].value / 1000.0); }"
+        }
+      },
+      "pipeline.duration_s": {
+        "type": "double",
+        "script": {
+          "source": "if (doc['pipeline.duration_ms'].size() > 0) { emit(doc['pipeline.duration_ms'].value / 1000.0); }"
+        }
+      }
+    },
+    "fieldFormats": {
+      "latency_s": {
+        "id": "number",
+        "params": { "pattern": "0,0.000" }
+      },
+      "pipeline.duration_s": {
+        "id": "number",
+        "params": { "pattern": "0,0.00" }
+      },
+      "latency_ms": {
+        "id": "duration",
+        "params": {
+          "inputFormat": "milliseconds",
+          "outputFormat": "seconds",
+          "outputPrecision": 3
+        }
+      },
+      "pipeline.duration_ms": {
+        "id": "duration",
+        "params": {
+          "inputFormat": "milliseconds",
+          "outputFormat": "seconds",
+          "outputPrecision": 2
+        }
+      }
+    }
+  },
   "visualizations": [
     {
       "id": "caatch-vis-requests-{env}",
@@ -108,11 +164,11 @@
     },
     {
       "id": "caatch-vis-latency-{env}",
-      "title": "[{ENV}] API Latency Percentiles (p50 / p95 / p99 ms)",
+      "title": "[{ENV}] API Latency Percentiles (p50 / p95 / p99 s)",
       "type": "line",
       "query": "event.kind : \"http_request\"",
       "aggs": [
-        { "id": "1", "enabled": true, "type": "percentiles", "schema": "metric", "params": { "field": "latency_ms", "percents": [50, 95, 99] } },
+        { "id": "1", "enabled": true, "type": "percentiles", "schema": "metric", "params": { "field": "latency_s", "percents": [50, 95, 99] } },
         { "id": "2", "enabled": true, "type": "date_histogram", "schema": "segment", "params": { "field": "@timestamp", "interval": "auto" } }
       ],
       "params": {
@@ -124,13 +180,13 @@
     },
     {
       "id": "caatch-vis-routes-{env}",
-      "title": "[{ENV}] Top API Routes (Requests & Avg Latency ms)",
+      "title": "[{ENV}] Top API Routes (Requests & Latency s)",
       "type": "table",
       "query": "event.kind : \"http_request\"",
       "aggs": [
         { "id": "1", "enabled": true, "type": "count", "schema": "metric", "params": { "customLabel": "Requests" } },
-        { "id": "2", "enabled": true, "type": "avg", "schema": "metric", "params": { "field": "latency_ms", "customLabel": "Avg ms" } },
-        { "id": "3", "enabled": true, "type": "max", "schema": "metric", "params": { "field": "latency_ms", "customLabel": "Max ms" } },
+        { "id": "2", "enabled": true, "type": "avg", "schema": "metric", "params": { "field": "latency_s", "customLabel": "Avg (s)" } },
+        { "id": "3", "enabled": true, "type": "max", "schema": "metric", "params": { "field": "latency_s", "customLabel": "Max (s)" } },
         { "id": "4", "enabled": true, "type": "terms", "schema": "bucket", "params": { "field": "http.route", "size": 15, "order": "desc", "orderBy": "1", "customLabel": "Route" } }
       ],
       "params": {
@@ -167,13 +223,13 @@
     },
     {
       "id": "caatch-vis-pipelines-{env}",
-      "title": "[{ENV}] Pipeline & Precompute Runs (Count & Avg Duration ms)",
+      "title": "[{ENV}] Pipeline & Precompute Runs (Count & Duration s)",
       "type": "table",
       "query": "event.kind : \"pipeline_run\"",
       "aggs": [
         { "id": "1", "enabled": true, "type": "count", "schema": "metric", "params": { "customLabel": "Runs" } },
-        { "id": "2", "enabled": true, "type": "avg", "schema": "metric", "params": { "field": "pipeline.duration_ms", "customLabel": "Avg ms" } },
-        { "id": "3", "enabled": true, "type": "max", "schema": "metric", "params": { "field": "pipeline.duration_ms", "customLabel": "Max ms" } },
+        { "id": "2", "enabled": true, "type": "avg", "schema": "metric", "params": { "field": "pipeline.duration_s", "customLabel": "Avg (s)" } },
+        { "id": "3", "enabled": true, "type": "max", "schema": "metric", "params": { "field": "pipeline.duration_s", "customLabel": "Max (s)" } },
         { "id": "4", "enabled": true, "type": "terms", "schema": "bucket", "params": { "field": "pipeline.name", "size": 15, "order": "desc", "orderBy": "1", "customLabel": "Pipeline" } }
       ],
       "params": {
@@ -184,11 +240,11 @@
     },
     {
       "id": "caatch-vis-pipeline-timeline-{env}",
-      "title": "[{ENV}] Pipeline & Precompute Duration Over Time (ms)",
+      "title": "[{ENV}] Pipeline & Precompute Duration Over Time (s)",
       "type": "histogram",
       "query": "event.kind : \"pipeline_run\"",
       "aggs": [
-        { "id": "1", "enabled": true, "type": "avg", "schema": "metric", "params": { "field": "pipeline.duration_ms", "customLabel": "Avg Duration (ms)" } },
+        { "id": "1", "enabled": true, "type": "avg", "schema": "metric", "params": { "field": "pipeline.duration_s", "customLabel": "Avg Duration (s)" } },
         { "id": "2", "enabled": true, "type": "date_histogram", "schema": "segment", "params": { "field": "@timestamp", "interval": "auto" } },
         { "id": "3", "enabled": true, "type": "terms", "schema": "group", "params": { "field": "pipeline.name", "size": 10, "order": "desc", "orderBy": "1" } }
       ],
@@ -253,13 +309,13 @@
       "id": "caatch-search-logs-{env}",
       "title": "[{ENV}] Recent Structured Logs & Errors",
       "query": "",
-      "columns": ["level", "service.name", "http.route", "http.status_code", "latency_ms", "pipeline.name", "message"]
+      "columns": ["level", "service.name", "http.route", "http.status_code", "latency_s", "pipeline.name", "message"]
     },
     {
       "id": "caatch-search-pipeline-logs-{env}",
       "title": "[{ENV}] Recent Pipeline & Precompute Runs",
       "query": "event.kind : \"pipeline_run\" or service.name : \"ingestion\"",
-      "columns": ["level", "service.name", "pipeline.name", "pipeline.duration_ms", "event.outcome", "message"]
+      "columns": ["level", "service.name", "pipeline.name", "pipeline.duration_s", "event.outcome", "message"]
     }
   ],
   "dashboards": [
