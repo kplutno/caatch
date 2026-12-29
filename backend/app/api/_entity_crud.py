@@ -889,6 +889,7 @@ async def list_entity_connections_paginated(
     group_duplicate_articles: bool = False,
     event_sort: PersonEventSort | None = None,
     major_events_only: bool = False,
+    storylines_only: bool = False,
     page: int = 1,
     page_size: int = 20,
 ) -> PaginatedResponse[WeightedConnectionRead]:
@@ -905,6 +906,7 @@ async def list_entity_connections_paginated(
             group_duplicate_articles=group_duplicate_articles,
             event_sort=event_sort,
             major_events_only=major_events_only,
+            storylines_only=storylines_only,
             page=page,
             page_size=page_size,
         ),
@@ -924,6 +926,7 @@ async def _list_entity_connections_paginated_once(
     group_duplicate_articles: bool = False,
     event_sort: PersonEventSort | None = None,
     major_events_only: bool = False,
+    storylines_only: bool = False,
     page: int = 1,
     page_size: int = 20,
 ) -> PaginatedResponse[WeightedConnectionRead]:
@@ -969,29 +972,34 @@ async def _list_entity_connections_paginated_once(
     offset = (page - 1) * page_size
     top_cap = offset + page_size
 
-    # Fast SQL-native big-events / storylines path for Person Detail Events tab:
-    # Single indexed join returning ONLY storylines & major/medium/high-coverage top-level
-    # events (hiding folded sub-events and minor noise), with graceful fallback for smaller profiles.
+    # Fast SQL-native Storylines-only / Big-events path for Person Detail Events tab:
+    # Single indexed join returning Storylines only (when storylines_only=True) or top-level
+    # storylines + big events (when major_events_only=True).
     if (
-        major_events_only
+        (storylines_only or major_events_only)
         and entity_type == EntityType.person
         and counterpart_type == EntityType.event
     ):
-        big_event_cond = or_(
-            col(Entity.is_parent_event) == True,
-            and_(
-                col(Entity.parent_event_id).is_(None),
-                or_(
-                    col(Entity.event_size).in_(["major", "medium"]),
-                    col(Entity.connection_count) >= 5,
+        event_filter_cond: Any = (
+            (col(Entity.is_parent_event) == True)
+            if storylines_only
+            else or_(
+                col(Entity.is_parent_event) == True,
+                and_(
+                    col(Entity.parent_event_id).is_(None),
+                    or_(
+                        col(Entity.event_size).in_(["major", "medium"]),
+                        col(Entity.connection_count) >= 5,
+                    ),
                 ),
-            ),
+            )
         )
         major_order: list[Any] = [
             col(Entity.is_parent_event).desc(),
             func.coalesce(
                 col(Connection.smart_rank_score), col(Connection.weight)
             ).desc(),
+            col(Entity.subevent_count).desc(),
             col(Connection.weight).desc(),
             col(Connection.id).desc(),
         ]
@@ -1007,7 +1015,7 @@ async def _list_entity_connections_paginated_once(
                     col(Connection.source_id) == entity_id,
                     col(Connection.label) == ConnectionLabel.ATTENDED.value,
                     col(Entity.type) == EntityType.event,
-                    big_event_cond,
+                    event_filter_cond,
                 )
             )
             .order_by(*major_order)
@@ -1015,7 +1023,7 @@ async def _list_entity_connections_paginated_once(
             .limit(page_size)
         )
         major_raw = list((await session.execute(major_stmt)).all())
-        if not major_raw and page == 1:
+        if not major_raw and page == 1 and not storylines_only:
             fallback_stmt = (
                 sa_select(
                     Connection,

@@ -880,8 +880,15 @@ async def _check_publication_timestamp_separation(
 
 
 async def _check_provenance_coverage(session: AsyncSession) -> QualityCheckResult:
+    # Exclude synthetic Storyline containers (their provenance is inherited via sub-events)
     total_entities = int(
-        (await session.exec(select(func.count()).select_from(Entity))).one()
+        (
+            await session.exec(
+                select(func.count())
+                .select_from(Entity)
+                .where(col(Entity.is_parent_event) == False)
+            )
+        ).one()
     )
     if total_entities == 0:
         return QualityCheckResult(
@@ -1015,7 +1022,13 @@ async def _check_weight_freshness_consistency(
 
 async def _check_duplicate_rate(session: AsyncSession) -> QualityCheckResult:
     total_entities = int(
-        (await session.exec(select(func.count()).select_from(Entity))).one()
+        (
+            await session.exec(
+                select(func.count())
+                .select_from(Entity)
+                .where(col(Entity.is_parent_event) == False)
+            )
+        ).one()
     )
     if total_entities == 0:
         return QualityCheckResult(
@@ -1035,6 +1048,7 @@ async def _check_duplicate_rate(session: AsyncSession) -> QualityCheckResult:
                 norm_name.label("n"),
                 func.count().label("cnt"),
             )
+            .where(col(Entity.is_parent_event) == False)
             .group_by(col(Entity.type), norm_name)
             .having(func.count() > 1)
             .order_by(func.count().desc())

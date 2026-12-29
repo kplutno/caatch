@@ -95,7 +95,7 @@ function PersonDetailContent() {
       });
       if (tab === 'event') {
         params.set('sort', 'smart');
-        params.set('major_only', 'true');
+        params.set('storylines_only', 'true');
         params.set('include_sources', 'false');
       } else {
         params.set('include_sources', 'true');
@@ -518,7 +518,7 @@ function PersonDetailContent() {
                   No linked items yet.
                 </div>
               ) : (
-                <ol className="rounded-lg border border-[#E5E3DD] bg-white divide-y divide-[#EFECE6] overflow-hidden shadow-[0_1px_2px_rgba(20,20,19,0.03)]">
+                <ol className="rounded-lg border border-[#E5E3DD] bg-white divide-y divide-[#EFECE6] overflow-hidden">
                   {connections.map((conn) => {
                     const isPublication =
                       conn.counterpart_type === 'publication';
@@ -553,148 +553,108 @@ function PersonDetailContent() {
                       : undefined;
                     const isExpanded = Boolean(drawer?.open);
 
-                    return (
-                      <li
-                        key={conn.id}
-                        onClick={
-                          detailHref
-                            ? (e) => {
-                                const target = e.target as HTMLElement | null;
-                                if (target?.closest('a, button')) {
-                                  return;
-                                }
-                                router.push(detailHref);
-                              }
-                            : undefined
-                        }
-                        className={`px-4 py-3.5 space-y-2${
-                          detailHref
-                            ? ' cursor-pointer hover:bg-[#FAF9F7] transition-colors'
-                            : ''
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
-                            {conn.counterpart_is_parent_event && (
-                              <span className="inline-flex items-center h-5 px-1.5 rounded text-[10px] uppercase tracking-wider font-medium leading-none text-[#5E5C57] bg-[#F5F4F0] border border-[#E5E3DD] shrink-0">
-                                Storyline
-                              </span>
-                            )}
-                            {detailHref ? (
-                              <Link
-                                href={detailHref}
-                                className="text-[13.5px] font-semibold text-[#141413] hover:text-[#E54D2E] leading-5 transition-colors"
-                              >
-                                {decodeDisplayText(conn.counterpart_name)}
-                              </Link>
-                            ) : (
-                              <h2 className="text-[13.5px] font-semibold text-[#141413] leading-5">
-                                {decodeDisplayText(conn.counterpart_name)}
-                              </h2>
-                            )}
-                            {isEvent &&
-                              (conn.counterpart_is_parent_event ||
-                                conn.counterpart_event_size ||
-                                conn.counterpart_event_scope) && (
-                                <span className="text-[11px] tabular-nums text-[#8A8780] leading-5 shrink-0">
-                                  {[
-                                    conn.counterpart_event_size
-                                      ? conn.counterpart_event_size[0].toUpperCase() +
-                                        conn.counterpart_event_size.slice(1)
-                                      : null,
-                                    conn.counterpart_event_scope
-                                      ? conn.counterpart_event_scope[0].toUpperCase() +
-                                        conn.counterpart_event_scope.slice(1)
-                                      : null,
-                                    conn.counterpart_is_parent_event &&
-                                    (conn.counterpart_subevent_count || 0) > 0
-                                      ? `${conn.counterpart_subevent_count} events`
-                                      : null,
-                                  ]
-                                    .filter(Boolean)
-                                    .join(' · ')}
-                                </span>
-                              )}
-                            {conn.counterpart_publisher && (
-                              <span className="text-[11px] font-medium text-[#8A8780] leading-5 shrink-0">
-                                {conn.counterpart_publisher}
-                              </span>
-                            )}
-                          </div>
+                    if (isEvent) {
+                      const storylineMeta = [
+                        conn.counterpart_event_size
+                          ? conn.counterpart_event_size[0].toUpperCase() +
+                            conn.counterpart_event_size.slice(1)
+                          : null,
+                        conn.counterpart_event_scope
+                          ? conn.counterpart_event_scope[0].toUpperCase() +
+                            conn.counterpart_event_scope.slice(1)
+                          : null,
+                        (conn.counterpart_subevent_count || 0) > 0
+                          ? `${conn.counterpart_subevent_count} ${
+                              conn.counterpart_subevent_count === 1
+                                ? 'event'
+                                : 'events'
+                            }`
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ');
 
-                          <div className="flex items-center gap-2 shrink-0">
-                            {(range || updatedDate) && (
-                              <div className="flex flex-col items-end gap-0.5 shrink-0">
+                      return (
+                        <li key={conn.id}>
+                          <div
+                            onClick={() => handleToggleUnwrapEvent(conn)}
+                            className="group flex items-stretch cursor-pointer hover:bg-[#FAF9F7] transition-colors"
+                          >
+                            <div className="flex-1 min-w-0 px-4 py-3.5 space-y-1.5">
+                              <div className="flex items-baseline justify-between gap-3">
+                                <h2 className="text-[13.5px] font-semibold text-[#141413] leading-5">
+                                  {decodeDisplayText(conn.counterpart_name)}
+                                </h2>
                                 {range && (
-                                  <span className="text-[11px] tabular-nums text-[#6B6965] leading-5">
-                                    {isPublication && publishedDate
-                                      ? `Published ${publishedDate}`
-                                      : range}
-                                  </span>
-                                )}
-                                {updatedDate && (
-                                  <span className="text-[10px] tabular-nums text-[#8A8780] leading-4">
-                                    Updated {updatedDate}
+                                  <span className="text-[11px] tabular-nums text-[#6B6965] leading-5 shrink-0">
+                                    {range}
                                   </span>
                                 )}
                               </div>
-                            )}
 
-                            {isEvent && (
-                              <button
-                                type="button"
-                                aria-expanded={isExpanded}
-                                aria-label={
-                                  isExpanded
-                                    ? `Collapse ${decodeDisplayText(conn.counterpart_name)}`
-                                    : `Expand ${decodeDisplayText(conn.counterpart_name)}`
-                                }
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleToggleUnwrapEvent(conn);
-                                }}
-                                className="inline-flex items-center justify-center w-7 h-7 rounded-md border border-[#E5E3DD] bg-white hover:bg-[#F3F2EE] hover:border-[#CBC7BE] text-[#5E5C57] hover:text-[#141413] cursor-pointer transition-colors shrink-0"
-                              >
+                              {storylineMeta && (
+                                <div className="text-[11px] tabular-nums text-[#8A8780] leading-4">
+                                  {storylineMeta}
+                                </div>
+                              )}
+
+                              {conn.counterpart_description && (
+                                <p className="text-[13px] text-[#5E5C57] leading-relaxed line-clamp-2">
+                                  {decodeDisplayText(
+                                    conn.counterpart_description
+                                  )}
+                                </p>
+                              )}
+                            </div>
+
+                            <button
+                              type="button"
+                              aria-expanded={isExpanded}
+                              aria-label={
+                                isExpanded
+                                  ? `Collapse ${decodeDisplayText(conn.counterpart_name)}`
+                                  : `Expand ${decodeDisplayText(conn.counterpart_name)}`
+                              }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleToggleUnwrapEvent(conn);
+                              }}
+                              className="w-10 self-stretch flex items-stretch text-[#9C9992] group-hover:text-[#4F4E4A] hover:text-[#141413] cursor-pointer transition-colors shrink-0 shadow-none focus:outline-none focus-visible:text-[#141413]"
+                            >
+                              <span
+                                aria-hidden="true"
+                                className="w-px self-stretch my-2.5 bg-[#EFECE6]"
+                              />
+                              <span className="flex-1 flex items-center justify-center">
                                 {isExpanded ? (
                                   <ChevronUpIcon className="w-3.5 h-3.5" />
                                 ) : (
                                   <ChevronDownIcon className="w-3.5 h-3.5" />
                                 )}
-                              </button>
-                            )}
+                              </span>
+                            </button>
                           </div>
-                        </div>
 
-                        {conn.counterpart_description && (
-                          <p className="text-[13px] text-[#5E5C57] leading-relaxed line-clamp-2">
-                            {decodeDisplayText(conn.counterpart_description)}
-                          </p>
-                        )}
-
-                        {/* Dynamically loaded unwrap drawer for big events */}
-                        {isEvent && isExpanded && drawer && (
-                          <div
-                            onClick={(e) => e.stopPropagation()}
-                            className="mt-2 pt-2.5 border-t border-[#EFECE6] space-y-2"
-                          >
-                            {drawer.loading ? (
-                              <div className="py-1">
-                                <LoadingSpinner
-                                  label="Loading details…"
-                                  showLabel
-                                />
-                              </div>
-                            ) : drawer.error ? (
-                              <p className="text-xs text-[#A82B13]">
-                                {drawer.error}
-                              </p>
-                            ) : drawer.kind === 'subevents' ? (
-                              drawer.subevents.length === 0 ? (
-                                <p className="text-xs text-[#8A8780]">
-                                  No individual events linked yet.
+                          {/* Dynamically loaded unwrap drawer */}
+                          {isExpanded && drawer && (
+                            <div className="px-4 pb-3.5 pt-2.5 border-t border-[#EFECE6] bg-[#FCFBF9] space-y-2.5">
+                              {drawer.loading ? (
+                                <div className="py-1">
+                                  <LoadingSpinner
+                                    label="Loading events…"
+                                    showLabel
+                                  />
+                                </div>
+                              ) : drawer.error ? (
+                                <p className="text-xs text-[#A82B13]">
+                                  {drawer.error}
                                 </p>
-                              ) : (
-                                <div className="space-y-2">
+                              ) : drawer.kind === 'subevents' ? (
+                                drawer.subevents.length === 0 ? (
+                                  <p className="text-xs text-[#8A8780]">
+                                    No individual events linked yet.
+                                  </p>
+                                ) : (
                                   <ul className="space-y-1.5 pl-3 border-l-2 border-[#E5E3DD]">
                                     {drawer.subevents.map((sub) => {
                                       const subDate = formatEventDateSpan(
@@ -725,54 +685,12 @@ function PersonDetailContent() {
                                       );
                                     })}
                                   </ul>
-                                  <div className="flex items-center justify-between gap-3 pt-0.5 text-[11px]">
-                                    {drawer.page < drawer.totalPages ? (
-                                      <button
-                                        type="button"
-                                        disabled={drawer.loadingMore}
-                                        onClick={() =>
-                                          void fetchUnwrappedEventPage(
-                                            conn.counterpart_id,
-                                            'subevents',
-                                            drawer.page + 1,
-                                            true
-                                          )
-                                        }
-                                        className="inline-flex items-center gap-1.5 font-medium text-[#141413] hover:text-[#E54D2E] cursor-pointer disabled:opacity-40"
-                                      >
-                                        {drawer.loadingMore && (
-                                          <LoadingSpinner label="Loading more" />
-                                        )}
-                                        <span>
-                                          Show more ({drawer.subevents.length}{' '}
-                                          of {drawer.total})
-                                        </span>
-                                      </button>
-                                    ) : (
-                                      <span className="text-[#8A8780] tabular-nums">
-                                        {drawer.total}{' '}
-                                        {drawer.total === 1
-                                          ? 'event'
-                                          : 'events'}
-                                      </span>
-                                    )}
-                                    {detailHref && (
-                                      <Link
-                                        href={detailHref}
-                                        className="font-medium text-[#5E5C57] hover:text-[#141413] hover:underline"
-                                      >
-                                        Open storyline
-                                      </Link>
-                                    )}
-                                  </div>
-                                </div>
-                              )
-                            ) : drawer.publications.length === 0 ? (
-                              <p className="text-xs text-[#8A8780]">
-                                No articles attached yet.
-                              </p>
-                            ) : (
-                              <div className="space-y-2">
+                                )
+                              ) : drawer.publications.length === 0 ? (
+                                <p className="text-xs text-[#8A8780]">
+                                  No articles attached yet.
+                                </p>
+                              ) : (
                                 <ul className="space-y-1.5 pl-3 border-l-2 border-[#E5E3DD]">
                                   {drawer.publications.map((pub) => {
                                     const pubUrl = safeExternalUrl(
@@ -821,19 +739,113 @@ function PersonDetailContent() {
                                     );
                                   })}
                                 </ul>
+                              )}
+
+                              <div className="flex items-center justify-between gap-3 pt-1">
+                                <div>
+                                  {drawer.kind === 'subevents' &&
+                                    drawer.page < drawer.totalPages && (
+                                      <button
+                                        type="button"
+                                        disabled={drawer.loadingMore}
+                                        onClick={() =>
+                                          void fetchUnwrappedEventPage(
+                                            conn.counterpart_id,
+                                            'subevents',
+                                            drawer.page + 1,
+                                            true
+                                          )
+                                        }
+                                        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#5E5C57] hover:text-[#141413] cursor-pointer disabled:opacity-40"
+                                      >
+                                        {drawer.loadingMore && (
+                                          <LoadingSpinner label="Loading more" />
+                                        )}
+                                        <span>
+                                          Show more ({drawer.subevents.length}{' '}
+                                          of {drawer.total})
+                                        </span>
+                                      </button>
+                                    )}
+                                </div>
                                 {detailHref && (
-                                  <div className="flex justify-end pt-0.5 text-[11px]">
-                                    <Link
-                                      href={detailHref}
-                                      className="font-medium text-[#5E5C57] hover:text-[#141413] hover:underline"
-                                    >
-                                      All mentions ({drawer.total})
-                                    </Link>
-                                  </div>
+                                  <Link
+                                    href={detailHref}
+                                    className="text-xs font-medium text-[#6B6965] hover:text-[#141413] hover:underline underline-offset-4 transition-colors"
+                                  >
+                                    Details
+                                  </Link>
                                 )}
                               </div>
+                            </div>
+                          )}
+                        </li>
+                      );
+                    }
+
+                    return (
+                      <li
+                        key={conn.id}
+                        onClick={
+                          detailHref
+                            ? (e) => {
+                                const target = e.target as HTMLElement | null;
+                                if (target?.closest('a, button')) {
+                                  return;
+                                }
+                                router.push(detailHref);
+                              }
+                            : undefined
+                        }
+                        className={`px-4 py-3.5 space-y-2${
+                          detailHref
+                            ? ' cursor-pointer hover:bg-[#FAF9F7] transition-colors'
+                            : ''
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+                            {detailHref ? (
+                              <Link
+                                href={detailHref}
+                                className="text-[13.5px] font-semibold text-[#141413] hover:text-[#E54D2E] leading-5 transition-colors"
+                              >
+                                {decodeDisplayText(conn.counterpart_name)}
+                              </Link>
+                            ) : (
+                              <h2 className="text-[13.5px] font-semibold text-[#141413] leading-5">
+                                {decodeDisplayText(conn.counterpart_name)}
+                              </h2>
+                            )}
+                            {conn.counterpart_publisher && (
+                              <span className="text-[11px] font-medium text-[#8A8780] leading-5 shrink-0">
+                                {conn.counterpart_publisher}
+                              </span>
                             )}
                           </div>
+
+                          {(range || updatedDate) && (
+                            <div className="flex flex-col items-end gap-0.5 shrink-0">
+                              {range && (
+                                <span className="text-[11px] tabular-nums text-[#6B6965] leading-5">
+                                  {isPublication && publishedDate
+                                    ? `Published ${publishedDate}`
+                                    : range}
+                                </span>
+                              )}
+                              {updatedDate && (
+                                <span className="text-[10px] tabular-nums text-[#8A8780] leading-4">
+                                  Updated {updatedDate}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {conn.counterpart_description && (
+                          <p className="text-[13px] text-[#5E5C57] leading-relaxed line-clamp-2">
+                            {decodeDisplayText(conn.counterpart_description)}
+                          </p>
                         )}
 
                         {conn.sources && conn.sources.length > 0 && (

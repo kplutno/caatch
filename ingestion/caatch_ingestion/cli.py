@@ -33,6 +33,10 @@ from caatch_ingestion.runner import (
 from caatch_ingestion.schemas import ENTITY_TYPES
 from caatch_ingestion.sources.wiki_current_events import WikiCurrentEventsClient
 from caatch_ingestion.storage import ParquetStore
+from caatch_ingestion.storyline_llm import (
+    StorylineLLMConfig,
+    list_storyline_llm_providers,
+)
 
 DEFAULT_CONFIG_PATH = (
     Path(__file__).resolve().parent.parent / "config" / "eu_nato_us_europe.yaml"
@@ -621,7 +625,37 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pc.add_argument("--max-publications", type=int, default=1000)
     p_pc.add_argument("--limit-event-projections", type=int, default=2000)
     p_pc.add_argument("--limit-person-projections", type=int, default=3000)
-    p_pc.add_argument("--min-parent-subevents", type=int, default=10)
+    p_pc.add_argument("--min-parent-subevents", type=int, default=3)
+    p_pc.add_argument("--max-people-storylines", type=int, default=600)
+    p_pc.add_argument(
+        "--rebuild-storylines",
+        action="store_true",
+        help="Reset non-manual synthetic Storylines before materializing fresh ones.",
+    )
+    p_pc.add_argument(
+        "--storyline-llm-provider",
+        type=str,
+        default=None,
+        help=f"Optional Storyline headline/summary LLM provider ({', '.join(list_storyline_llm_providers())}). Defaults to env or 'heuristic'.",
+    )
+    p_pc.add_argument(
+        "--storyline-llm-model",
+        type=str,
+        default=None,
+        help="Model name for the Storyline LLM provider (e.g. 'qwen2.5:0.5b', 'qwen2.5:1.5b', 'gemini-2.5-flash-lite').",
+    )
+    p_pc.add_argument(
+        "--storyline-llm-api-base",
+        type=str,
+        default=None,
+        help="Optional API base URL for Ollama / OpenAI-compatible / llama-server.",
+    )
+    p_pc.add_argument(
+        "--storyline-llm-max-calls",
+        type=int,
+        default=None,
+        help="Maximum LLM calls per precompute run (budget guard).",
+    )
     p_pc.add_argument(
         "--dirty-only",
         action="store_true",
@@ -1182,6 +1216,24 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "precompute":
+        base_llm_cfg = StorylineLLMConfig.from_env()
+        llm_cfg = StorylineLLMConfig(
+            provider=(args.storyline_llm_provider or base_llm_cfg.provider),
+            model=(args.storyline_llm_model or base_llm_cfg.model),
+            api_base=(args.storyline_llm_api_base or base_llm_cfg.api_base),
+            api_key_env=base_llm_cfg.api_key_env,
+            model_path=base_llm_cfg.model_path,
+            temperature=base_llm_cfg.temperature,
+            max_output_tokens=base_llm_cfg.max_output_tokens,
+            timeout_seconds=base_llm_cfg.timeout_seconds,
+            max_llm_calls_per_run=(
+                args.storyline_llm_max_calls
+                if args.storyline_llm_max_calls is not None
+                else base_llm_cfg.max_llm_calls_per_run
+            ),
+            min_subevents_for_llm=base_llm_cfg.min_subevents_for_llm,
+            cpu_threads=base_llm_cfg.cpu_threads,
+        )
         pc_stats = asyncio.run(
             run_ingestion_precompute(
                 args.database_url,
@@ -1195,8 +1247,13 @@ def main(argv: list[str] | None = None) -> int:
                 limit_person_projections=(
                     0 if args.dirty_only else args.limit_person_projections
                 ),
-                group_parent_events=not args.dirty_only,
+                group_parent_events=True,
                 min_parent_subevents=args.min_parent_subevents,
+                max_people_storylines=(
+                    0 if args.dirty_only else args.max_people_storylines
+                ),
+                rebuild_storylines=bool(args.rebuild_storylines and not args.dirty_only),
+                storyline_llm_config=llm_cfg,
             )
         )
         print(f"Queue items drained  : {pc_stats.queue_items_drained}")

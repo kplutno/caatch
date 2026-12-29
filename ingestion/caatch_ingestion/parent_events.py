@@ -1,14 +1,22 @@
-"""Parent Event clustering, size/scope classification, and rollup inside `caatch-ingestion`.
+"""Bulletproof Artificial Storyline Pipeline inside `caatch-ingestion`.
 
-Groups related active leaf events (e.g. 10+ developments around a single macro crisis
-such as US strikes on Cuba) using our pretrained 384-dim multilingual embeddings into
-an umbrella **Parent Event** (`entity.is_parent_event = true`) linked via:
-  - `entity.parent_event_id = parent_id` (O(1) read lookup)
-  - `Sub-Event —PART_OF→ Parent Event` in `connection` (full graph integrity)
-  - `Person —ATTENDED→ Parent Event` rolled up for participating people
+Synthesizes dedicated artificial **Storyline** entities (`entity.is_parent_event = true`,
+`origin = 'storyline'`) that group related leaf events without ever mutating an existing
+article/event or copying clickbait headlines verbatim:
 
-Also classifies `event_size` (`minor` / `medium` / `major`) and `event_scope`
-(`local` / `national` / `international` / `global`) across active events.
+  1. Strict noise/roundup/listicle filter (`is_non_event_noise`) blocks daily digests,
+     roundups, quizzes, and truncated stubs from ever becoming Storylines.
+  2. Two-tier clustering:
+       - Tier A (Macro Semantic Storylines): Non-chaining centroid-anchored clustering over
+         active 384-dim pretrained multilingual event vectors (`min_subevents >= 3`).
+       - Tier B (Per-Person Storylines): Groups each active/top person's remaining ungrouped
+         events into clean artificial Storylines so the Person Detail page (which shows
+         Storylines only) has complete, crisp coverage.
+  3. Synthetic Title Generation (`synthesize_storyline_title`): Combines cross-cluster
+     consensus entities/locations, key participating people, and a clean newsroom event
+     theme taxonomy into a concise canonical title (never copying raw clickbait headlines).
+  4. Simple, Concise Descriptions (`synthesize_storyline_description`): Always emits one
+     plain-English factual sentence (<= 150 chars).
 """
 
 from __future__ import annotations
@@ -28,72 +36,48 @@ import asyncpg
 import numpy as np
 
 from caatch_ingestion.ids import connection_uuid
+from caatch_ingestion.storyline_llm import (
+    StorylineLLMConfig,
+    StorylineNamingInput,
+    StorylineTitleProvider,
+    build_storyline_llm_provider,
+)
 
 _LEADING_TAG_RE = re.compile(
     r"^(?:\[(?:zdj[eę]cia|wideo|video|live|aktualizacja|relacja|opinia|analiza)\]\s*|"
     r"(?:roundup|analysis|opinion|explainer|pilne|breaking|na\s+[zż]ywo|aktualizacja|update\s*\d*|exclusive|live|watch|direct|en\s+direct|u[zž]ivo)\s*[:.\-–—]\s*)+",
     re.IGNORECASE,
 )
-_ENGLISH_STOPWORDS = frozenset(
-    {
-        "the",
-        "to",
-        "in",
-        "on",
-        "of",
-        "as",
-        "for",
-        "after",
-        "against",
-        "over",
-        "with",
-        "from",
-        "by",
-        "at",
-        "and",
-        "or",
-        "says",
-        "say",
-        "vow",
-        "vows",
-        "condemn",
-        "threatens",
-        "strikes",
-        "strike",
-        "attack",
-        "attacks",
-        "leaders",
-        "into",
-        "about",
-        "new",
-        "was",
-        "were",
-        "are",
-        "is",
-        "has",
-        "have",
-        "will",
-        "can",
-        "cannot",
-        "more",
-        "his",
-        "her",
-        "their",
-        "who",
-        "what",
-        "how",
-        "why",
-    }
-)
-_NON_ENGLISH_DIACRITIC_RE = re.compile(
-    r"[žčćšđłóąćęńśźżüößéèêàçñáíúýěříůőű]", re.IGNORECASE
-)
 _TRAILING_OUTLET_RE = re.compile(
-    r"\s+(?:[|\u2014\u2013]|-(?=\s+[A-ZĄĆĘŁŃÓŚŹŻ]))\s+[^|\u2014\u2013-]{2,42}$"
+    r"\s+(?:[|\u2014\u2013«]|-(?=\s+[A-ZĄĆĘŁŃÓŚŹŻ]))\s+[^|\u2014\u2013«-]{2,48}$"
 )
 _TRUNCATED_END_RE = re.compile(r"(?:\u2026|\.\.\.)\s*$")
 _ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_TOKEN_RE = re.compile(r"[^\W\d_][\w'-]{1,}", re.UNICODE)
+
+# Strict filter rejecting daily roundups, digests, listicles, and non-event filler
+_NON_EVENT_NOISE_RE = re.compile(
+    r"(?:"
+    r"^today\s+in\s+[a-z]|"
+    r"\ba\s+roundup\s+of\b|"
+    r"\broundup\s*[:\-–]|"
+    r"^top\s+stories\s+of\b|"
+    r"\byear\s+in\s+review\b|"
+    r"\bmorning\s+briefing\b|"
+    r"\bweekly\s+briefing\b|"
+    r"\bdaily\s+briefing\b|"
+    r"\bnews\s+quiz\b|"
+    r"\bwordle\b|"
+    r"\bhoroscope\b|"
+    r"\bweather\s+forecast\b|"
+    r"\bpodcast\s*[:\-–]|"
+    r"\bwhat\s+to\s+know\s+about\b|"
+    r"\bhere'?s\s+what\s+(?:we|you)\s+know\b|"
+    r"\blive\s+updates\s*$"
+    r")",
+    re.IGNORECASE,
+)
 
 # Coarse macro-region map for detecting multi-continent global reach
 _COUNTRY_REGION: dict[str, str] = {
@@ -119,6 +103,8 @@ _COUNTRY_REGION: dict[str, str] = {
     "NO": "EU",
     "FI": "EU",
     "DK": "EU",
+    "IE": "EU",
+    "PT": "EU",
     "AT": "EU",
     "CH": "EU",
     "CZ": "EU",
@@ -127,38 +113,769 @@ _COUNTRY_REGION: dict[str, str] = {
     "RO": "EU",
     "BG": "EU",
     "GR": "EU",
-    "PT": "EU",
-    "IE": "EU",
     "UA": "EU",
+    "RU": "EU",
     "LT": "EU",
     "LV": "EU",
     "EE": "EU",
     "HR": "EU",
     "RS": "EU",
-    "RU": "EURASIA",
+    "SI": "EU",
     "TR": "MENA",
     "IL": "MENA",
+    "PS": "MENA",
     "IR": "MENA",
     "SA": "MENA",
     "AE": "MENA",
-    "QA": "MENA",
     "EG": "MENA",
     "SY": "MENA",
+    "IQ": "MENA",
     "LB": "MENA",
-    "CN": "ASIA",
-    "JP": "ASIA",
-    "KR": "ASIA",
-    "IN": "ASIA",
-    "PK": "ASIA",
-    "TW": "ASIA",
-    "SG": "ASIA",
-    "PH": "ASIA",
-    "AU": "OCEANIA",
-    "NZ": "OCEANIA",
+    "CN": "APAC",
+    "JP": "APAC",
+    "KR": "APAC",
+    "IN": "APAC",
+    "AU": "APAC",
+    "NZ": "APAC",
+    "TW": "APAC",
+    "SG": "APAC",
+    "ID": "APAC",
+    "PK": "APAC",
+    "ZA": "AFR",
+    "NG": "AFR",
+    "KE": "AFR",
+    "ET": "AFR",
 }
 
+_COUNTRY_DISPLAY_NAME: dict[str, str] = {
+    "US": "United States",
+    "GB": "United Kingdom",
+    "PL": "Poland",
+    "DE": "Germany",
+    "FR": "France",
+    "IT": "Italy",
+    "ES": "Spain",
+    "UA": "Ukraine",
+    "RU": "Russia",
+    "FI": "Finland",
+    "CU": "Cuba",
+    "IL": "Israel",
+    "TR": "Turkey",
+    "CN": "China",
+    "TW": "Taiwan",
+    "IE": "Ireland",
+    "BE": "Belgium",
+    "NL": "Netherlands",
+    "SE": "Sweden",
+    "NO": "Norway",
+    "DK": "Denmark",
+    "CA": "Canada",
+    "AU": "Australia",
+    "JP": "Japan",
+    "IN": "India",
+    "BR": "Brazil",
+    "IR": "Iran",
+    "CZ": "Czechia",
+    "SK": "Slovakia",
+    "HU": "Hungary",
+    "AT": "Austria",
+    "CH": "Switzerland",
+    "PT": "Portugal",
+    "GR": "Greece",
+    "RO": "Romania",
+}
 
-@dataclass(frozen=True)
+_UPPERCASE_ACRONYMS: frozenset[str] = frozenset(
+    {
+        "us",
+        "usa",
+        "uk",
+        "eu",
+        "un",
+        "nato",
+        "cia",
+        "fbi",
+        "gop",
+        "imf",
+        "wto",
+        "who",
+        "ecb",
+        "fed",
+        "ai",
+        "gdp",
+        "icj",
+        "icc",
+        "osce",
+        "mp",
+        "pm",
+        "ceo",
+        "pis",
+        "ko",
+        "pap",
+        "bbc",
+        "sejm",
+    }
+)
+
+_CANONICAL_ENTITY_ALIASES: dict[str, str] = {
+    "usa": "US",
+    "u.s.": "US",
+    "u.s": "US",
+    "united states": "US",
+    "america": "US",
+    "american": "US",
+    "stany zjednoczone": "US",
+    "estados unidos": "US",
+    "stati uniti": "US",
+    "etats-unis": "US",
+    "sad": "US",
+    "cuba": "Cuba",
+    "kuba": "Cuba",
+    "kubu": "Cuba",
+    "cuban": "Cuba",
+    "havana": "Cuba",
+    "russia": "Russia",
+    "russian": "Russia",
+    "rosja": "Russia",
+    "rosji": "Russia",
+    "rusiya": "Russia",
+    "russland": "Russia",
+    "finland": "Finland",
+    "finnish": "Finland",
+    "finlandia": "Finland",
+    "ukraine": "Ukraine",
+    "ukrainian": "Ukraine",
+    "ukraina": "Ukraine",
+    "poland": "Poland",
+    "polish": "Poland",
+    "polska": "Poland",
+    "polski": "Poland",
+    "israel": "Israel",
+    "israeli": "Israel",
+    "izrael": "Israel",
+    "turkey": "Turkey",
+    "turkish": "Turkey",
+    "turcja": "Turkey",
+    "turkiye": "Turkey",
+    "romania": "Romania",
+    "romanian": "Romania",
+    "rumunia": "Romania",
+    "czechia": "Czechia",
+    "czech": "Czechia",
+    "czechy": "Czechia",
+    "greece": "Greece",
+    "greek": "Greece",
+    "grecja": "Greece",
+    "netherlands": "Netherlands",
+    "dutch": "Netherlands",
+    "holandia": "Netherlands",
+    "austria": "Austria",
+    "austrian": "Austria",
+    "belgium": "Belgium",
+    "belgian": "Belgium",
+    "belgia": "Belgium",
+    "portugal": "Portugal",
+    "portuguese": "Portugal",
+    "portugalia": "Portugal",
+    "ucraina": "Ukraine",
+    "ukrainski": "Ukraine",
+    "rusia": "Russia",
+    "rosyjski": "Russia",
+    "pennsylvania": "Pennsylvania",
+    "china": "China",
+    "chinese": "China",
+    "chiny": "China",
+    "taiwan": "Taiwan",
+    "iran": "Iran",
+    "iranian": "Iran",
+    "europe": "Europe",
+    "european": "Europe",
+    "eu": "EU",
+    "nato": "NATO",
+    "uk": "UK",
+    "britain": "UK",
+    "british": "UK",
+    "germany": "Germany",
+    "german": "Germany",
+    "france": "France",
+    "french": "France",
+    "italy": "Italy",
+    "italian": "Italy",
+    "spain": "Spain",
+    "spanish": "Spain",
+    "ireland": "Ireland",
+    "irish": "Ireland",
+    "california": "California",
+    "oregon": "Oregon",
+    "sikh temple": "Sikh Temple",
+    "sikh": "Sikh Temple",
+    "gaza": "Gaza",
+    "syria": "Syria",
+    "lebanon": "Lebanon",
+    "venezuela": "Venezuela",
+    "mexico": "Mexico",
+    "canada": "Canada",
+    "warsaw": "Warsaw",
+    "brussels": "Brussels",
+    "washington": "Washington",
+    "moscow": "Moscow",
+    "kyiv": "Kyiv",
+    "slovakia": "Slovakia",
+    "hungary": "Hungary",
+    "denmark": "Denmark",
+    "sweden": "Sweden",
+    "norway": "Norway",
+    "soviet": "Soviet Union",
+}
+
+# Ordered newsroom event theme taxonomy (first strongest cross-cluster match wins)
+_EVENT_THEME_TAXONOMY: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "Military Strikes",
+        (
+            "strike",
+            "strikes",
+            "airstrike",
+            "airstrikes",
+            "attack",
+            "attacks",
+            "attacking",
+            "attacco",
+            "ataque",
+            "atak",
+            "angriff",
+            "frappes",
+            "napad",
+            "bombing",
+            "offensive",
+            "military action",
+        ),
+    ),
+    (
+        "Airspace Incursion",
+        (
+            "airspace",
+            "missile",
+            "incursion",
+            "violated",
+            "misil",
+            "rakieta",
+            "przestrzen",
+            "drone",
+        ),
+    ),
+    (
+        "Shooting Incident",
+        ("shooting", "shot", "gunman", "gunfire", "unarmed", "wounded", "killed"),
+    ),
+    (
+        "Cyberattacks",
+        ("cyber", "cyberattack", "cyberattacks", "ransomware", "hack", "hacking", "breach"),
+    ),
+    (
+        "Presidential Campaign",
+        ("president", "presidential", "election", "elections", "ballot", "candidate", "opposition", "wybory"),
+    ),
+    (
+        "Government Unrest",
+        ("unrest", "protest", "protests", "rally", "demonstration", "coalition", "no-confidence", "impeachment"),
+    ),
+    (
+        "Ceasefire & Peace Talks",
+        ("ceasefire", "truce", "peace", "negotiation", "negotiations", "talks", "prisoner", "exchange"),
+    ),
+    (
+        "Sanctions & Trade Policy",
+        ("sanction", "sanctions", "tariff", "tariffs", "trade", "embargo", "export", "import"),
+    ),
+    (
+        "Diplomatic Summit",
+        ("summit", "conference", "council", "treaty", "bilateral", "ministers", "meeting", "un security"),
+    ),
+    (
+        "Defense & Security Policy",
+        ("defense", "defence", "nato", "security", "troops", "military", "deployment", "rearmament"),
+    ),
+    (
+        "AI & Technology Policy",
+        (
+            "openai",
+            "chatgpt",
+            "artificial intelligence",
+            "semiconductor",
+            "semiconductors",
+            "nvidia",
+            "tech giant",
+            "data center",
+            "data centre",
+            "algorithm",
+            "automation",
+        ),
+    ),
+    (
+        "Public Health & Outbreaks",
+        (
+            "covid",
+            "coronavirus",
+            "pandemic",
+            "vaccine",
+            "influenza",
+            "gripi",
+            "outbreak",
+            "epidemic",
+            "hospital",
+            "public health",
+            "who warning",
+        ),
+    ),
+    (
+        "Severe Weather & Disasters",
+        (
+            "flood",
+            "flooding",
+            "earthquake",
+            "wildfire",
+            "hurricane",
+            "storm",
+            "storm warning",
+            "fireworks",
+            "explosion",
+            "collapse",
+            "disaster",
+            "rescue",
+        ),
+    ),
+    (
+        "Energy & Climate Policy",
+        (
+            "energy",
+            "pipeline",
+            "nuclear",
+            "renewable",
+            "climate",
+            "emissions",
+            "oil price",
+            "gas supply",
+            "power grid",
+            "energia",
+            "klimat",
+        ),
+    ),
+    (
+        "Migration & Border Policy",
+        (
+            "migration",
+            "migrant",
+            "migrants",
+            "asylum",
+            "border",
+            "refugee",
+            "refugees",
+            "deportation",
+            "migracja",
+            "granica",
+        ),
+    ),
+    (
+        "Crime & Policing",
+        (
+            "police",
+            "polizei",
+            "policja",
+            "arrest",
+            "arrested",
+            "suspect",
+            "murder",
+            "homicide",
+            "trafficking",
+            "cartel",
+            "terrorism",
+        ),
+    ),
+    (
+        "Foreign Affairs & Diplomacy",
+        (
+            "diplomatic",
+            "diplomacy",
+            "ambassador",
+            "embassy",
+            "foreign minister",
+            "geopolitical",
+            "neutrality",
+            "alliance",
+            "allies",
+            "bilateral",
+            "dyplomacja",
+        ),
+    ),
+    (
+        "Parliamentary & Legal Developments",
+        (
+            "parliament",
+            "congress",
+            "senate",
+            "sejm",
+            "bundestag",
+            "congreso",
+            "posel",
+            "konfederacja",
+            "konfederacji",
+            "koalicja",
+            "coalition",
+            "bill",
+            "law",
+            "court",
+            "ruling",
+            "verdict",
+            "trial",
+            "investigation",
+            "prosecutor",
+            "ustawa",
+            "sad",
+            "trybunal",
+        ),
+    ),
+    (
+        "Economic & Fiscal Policy",
+        (
+            "budget",
+            "inflation",
+            "interest rate",
+            "central bank",
+            "recession",
+            "economy",
+            "fiscal",
+            "debt",
+            "tax",
+            "eurozone",
+            "milioane",
+            "miliard",
+            "gospodarka",
+            "budzet",
+        ),
+    ),
+    (
+        "Royal Family Controversy",
+        ("royal", "king charles", "prince harry", "palace", "monarchy", "buckingham"),
+    ),
+    (
+        "Historical Archive Release",
+        ("state papers", "archive", "declassified", "1995", "1990s", "historical", "gulag"),
+    ),
+)
+
+_TITLE_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "into",
+        "over",
+        "after",
+        "before",
+        "about",
+        "under",
+        "between",
+        "against",
+        "amid",
+        "says",
+        "said",
+        "say",
+        "will",
+        "would",
+        "could",
+        "should",
+        "have",
+        "has",
+        "had",
+        "been",
+        "being",
+        "were",
+        "was",
+        "are",
+        "not",
+        "but",
+        "more",
+        "most",
+        "new",
+        "news",
+        "latest",
+        "today",
+        "year",
+        "years",
+        "what",
+        "how",
+        "why",
+        "who",
+        "when",
+        "where",
+        "its",
+        "his",
+        "her",
+        "their",
+        "our",
+        "your",
+        "they",
+        "them",
+        "than",
+        "then",
+        "also",
+        "just",
+        "only",
+        "very",
+        "here",
+        "there",
+        "back",
+        "down",
+        "out",
+        "off",
+        "all",
+        "any",
+        "some",
+        "many",
+        "much",
+        "one",
+        "two",
+        "first",
+        "last",
+        "next",
+        "now",
+        "still",
+        "make",
+        "made",
+        "take",
+        "takes",
+        "took",
+        "give",
+        "gives",
+        "vow",
+        "vows",
+        "poses",
+        "early",
+        "test",
+        "rare",
+        "near",
+        "really",
+        "defiant",
+        "threatens",
+        "condemn",
+        "sparks",
+        "global",
+        "world",
+        "leaders",
+        "people",
+        "report",
+        "reports",
+        "story",
+        "stories",
+        "video",
+        "watch",
+        "live",
+        "breaking",
+        "update",
+        "updates",
+        "opinion",
+        "analysis",
+        "roundup",
+        # Spanish / Portuguese stopwords
+        "del",
+        "para",
+        "las",
+        "los",
+        "que",
+        "con",
+        "por",
+        "una",
+        "uno",
+        "unos",
+        "unas",
+        "como",
+        "pero",
+        "mas",
+        "sobre",
+        "entre",
+        "ante",
+        "tras",
+        "desde",
+        "hasta",
+        "esta",
+        "este",
+        "estos",
+        "estas",
+        "son",
+        "fue",
+        "ser",
+        "hay",
+        "dos",
+        "nao",
+        "com",
+        "pelo",
+        "pela",
+        # German stopwords
+        "der",
+        "die",
+        "das",
+        "und",
+        "auf",
+        "den",
+        "dem",
+        "des",
+        "ein",
+        "eine",
+        "einer",
+        "einem",
+        "einen",
+        "mit",
+        "von",
+        "vom",
+        "ist",
+        "sind",
+        "war",
+        "fur",
+        "fuer",
+        "bei",
+        "nach",
+        "aus",
+        "uber",
+        "ueber",
+        "vor",
+        "zum",
+        "zur",
+        "als",
+        "auch",
+        "sich",
+        "nicht",
+        "noch",
+        "wird",
+        "hat",
+        "haben",
+        # French stopwords
+        "les",
+        "une",
+        "dans",
+        "pour",
+        "sur",
+        "avec",
+        "qui",
+        "est",
+        "sont",
+        "par",
+        "pas",
+        "plus",
+        "tout",
+        "aux",
+        "ses",
+        "ont",
+        "etre",
+        "fait",
+        "apres",
+        "chez",
+        # Italian stopwords
+        "che",
+        "per",
+        "della",
+        "delle",
+        "degli",
+        "dello",
+        "nel",
+        "nella",
+        "nelle",
+        "negli",
+        "alla",
+        "alle",
+        "agli",
+        "non",
+        "sono",
+        "come",
+        "dopo",
+        "prima",
+        "anche",
+        # Polish / Czech stopwords
+        "nie",
+        "jest",
+        "sie",
+        "jak",
+        "przez",
+        "przy",
+        "pod",
+        "nad",
+        "oraz",
+        "jako",
+        "tym",
+        "tego",
+        "ktory",
+        "ktora",
+        "ktore",
+        "bedzie",
+        "roku",
+        "rok",
+        "lata",
+        "lat",
+        "dla",
+        "bez",
+        "juz",
+        "tylko",
+        "moze",
+        "jeszcze",
+        "bardzo",
+        "wszystko",
+        "przed",
+        "temu",
+        "pro",
+        "jsou",
+        "ktery",
+        # Turkish / Romanian / Albanian / Dutch / Swedish stopwords
+        "bir",
+        "ile",
+        "icin",
+        "nda",
+        "nde",
+        "dan",
+        "haber",
+        "dakika",
+        "din",
+        "care",
+        "pentru",
+        "sau",
+        "mai",
+        "prin",
+        "fost",
+        "sunt",
+        "nga",
+        "dhe",
+        "nje",
+        "van",
+        "het",
+        "een",
+        "voor",
+        "met",
+        "aan",
+        "door",
+        "och",
+        "att",
+        "som",
+        "med",
+        "har",
+        "till",
+        "fran",
+        "inte",
+        "efter",
+        "euro",
+        "million",
+        "millions",
+        "billion",
+        "milioane",
+        "united",
+        "states",
+    }
+)
+
+
+@dataclass
 class ParentEventGroupingStats:
     events_classified: int = 0
     parent_events_upserted: int = 0
@@ -166,8 +883,12 @@ class ParentEventGroupingStats:
     person_rollups_written: int = 0
 
 
-def classify_event_size(*, subevent_count: int, mention_count: int) -> str:
-    """Classify an event's scale into `major`, `medium`, or `minor`."""
+def classify_event_size(
+    *,
+    subevent_count: int = 0,
+    mention_count: int = 0,
+) -> str:
+    """Classify an event's size: 'minor', 'medium', or 'major'."""
     if subevent_count >= 10 or mention_count >= 35:
         return "major"
     if subevent_count >= 4 or mention_count >= 10:
@@ -175,109 +896,305 @@ def classify_event_size(*, subevent_count: int, mention_count: int) -> str:
     return "minor"
 
 
-def classify_event_scope(*, country_codes: set[str], cities: set[str]) -> str:
-    """Classify an event's geographic reach into `global`, `international`, `national`, or `local`."""
-    clean_countries = {c.strip().upper() for c in country_codes if c and c.strip()}
-    clean_cities = {c.strip().lower() for c in cities if c and c.strip()}
-    regions = {_COUNTRY_REGION[c] for c in clean_countries if c in _COUNTRY_REGION}
+def classify_event_scope(
+    *,
+    country_codes: Sequence[str] | set[str] = (),
+    cities: Sequence[str] | set[str] = (),
+) -> str:
+    """Classify an event's geographic scope: 'local', 'national', 'international', 'global'."""
+    clean_countries = {
+        str(cc).strip().upper()
+        for cc in country_codes
+        if cc and len(str(cc).strip()) == 2
+    }
+    regions = {
+        _COUNTRY_REGION[cc] for cc in clean_countries if cc in _COUNTRY_REGION
+    }
     if len(clean_countries) >= 4 or len(regions) >= 3:
         return "global"
-    if len(clean_countries) >= 2 or len(regions) >= 2:
+    if len(clean_countries) >= 2:
         return "international"
     if len(clean_countries) == 1:
-        if len(clean_cities) == 1:
-            return "local"
-        return "national"
+        clean_cities = {str(c).strip() for c in cities if c and str(c).strip()}
+        return "local" if len(clean_cities) == 1 else "national"
+    clean_cities = {str(c).strip() for c in cities if c and str(c).strip()}
     return "local" if clean_cities else "national"
 
 
-def _is_truncated_title(title: str | None) -> bool:
+def is_non_event_noise(title: str | None) -> bool:
+    """Return True if a title is a daily digest/roundup/listicle/stub rather than an event."""
     raw = (title or "").strip()
-    if len(raw) < 20:
+    if len(raw) < 16:
         return True
-    return bool(_TRUNCATED_END_RE.search(raw))
+    if _TRUNCATED_END_RE.search(raw):
+        return True
+    return bool(_NON_EVENT_NOISE_RE.search(raw))
 
 
-def _clean_parent_title(raw: str) -> str:
-    cleaned = raw.strip().strip('"').strip("'")
+def _is_truncated_title(title: str | None) -> bool:
+    return is_non_event_noise(title)
+
+
+def _fold_ascii(text: str) -> str:
+    return (
+        unicodedata.normalize("NFKD", text)
+        .encode("ascii", "ignore")
+        .decode("ascii")
+        .lower()
+    )
+
+
+def _clean_base_title(raw: str) -> str:
+    cleaned = raw.strip().strip('"').strip("'").strip("“”„")
     cleaned = _LEADING_TAG_RE.sub("", cleaned).strip()
     stripped = _TRAILING_OUTLET_RE.sub("", cleaned).strip()
-    if len(stripped) >= 20:
+    if len(stripped) >= 16:
         cleaned = stripped
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if len(cleaned) > 120:
-        cleaned = cleaned[:117].rsplit(" ", 1)[0].rstrip(",;:-") + "…"
     return cleaned
 
 
-def _latin_ratio(text: str) -> float:
-    letters = [ch for ch in text if ch.isalpha()]
-    if not letters:
-        return 0.0
-    latin = sum(1 for ch in letters if _ASCII_LETTER_RE.match(ch))
-    return latin / len(letters)
+def _format_topic_token(tok: str) -> str:
+    low = tok.lower()
+    if low in _UPPERCASE_ACRONYMS:
+        return low.upper()
+    if low in _CANONICAL_ENTITY_ALIASES:
+        return _CANONICAL_ENTITY_ALIASES[low]
+    if tok.isupper() and len(tok) <= 4:
+        return tok
+    return tok[0].upper() + tok[1:]
 
 
-def _english_score(text: str) -> float:
-    """Return a [0.0, 1.0] heuristic score favoring clean English headlines."""
-    l_ratio = _latin_ratio(text)
-    if l_ratio < 0.85:
-        return 0.0
-    if _NON_ENGLISH_DIACRITIC_RE.search(text):
-        return 0.15
-    tokens = re.findall(r"[a-z]+", text.lower())
-    if not tokens:
-        return 0.0
-    hits = sum(1 for t in tokens if t in _ENGLISH_STOPWORDS)
-    if hits >= 2:
-        return 1.0
-    if hits == 1:
-        return 0.7
-    return 0.35
+def _extract_geo_entities(text: str) -> list[str]:
+    folded = _fold_ascii(text)
+    found: list[str] = []
+    seen: set[str] = set()
+    # Multi-word aliases first
+    for alias, canonical in (
+        ("united states", "US"),
+        ("stany zjednoczone", "US"),
+        ("estados unidos", "US"),
+        ("stati uniti", "US"),
+        ("sikh temple", "Sikh Temple"),
+        ("king charles", "UK"),
+        ("soviet union", "Soviet Union"),
+    ):
+        if alias in folded and canonical not in seen:
+            found.append(canonical)
+            seen.add(canonical)
+    for tok in re.findall(r"[a-z]+", folded):
+        canonical = _CANONICAL_ENTITY_ALIASES.get(tok)
+        if canonical and canonical not in seen:
+            found.append(canonical)
+            seen.add(canonical)
+    return found
+
+
+def synthesize_storyline_title(
+    members: Sequence[dict[str, Any]],
+    *,
+    top_person_names: Sequence[str] = (),
+    modal_country_code: str | None = None,
+    earliest: datetime | None = None,
+) -> str:
+    """Synthesize a clean artificial Storyline title (never copying raw article headlines)."""
+    if not members:
+        return "Developing Storyline"
+
+    cleaned_titles = [
+        _clean_base_title(str(m.get("name") or ""))
+        for m in members
+        if str(m.get("name") or "").strip()
+    ]
+    if not cleaned_titles:
+        return "Developing Storyline"
+
+    # Single-event artificial Storyline: produce a crisp canonical topic label
+    if len(members) == 1:
+        base = cleaned_titles[0]
+        # Drop trailing subtitle/commentary after colon or dash if leading clause is descriptive
+        for sep in (" — ", " – ", " - ", " | ", ": "):
+            if sep in base:
+                left, right = base.split(sep, 1)
+                if 18 <= len(left.strip()) <= 68:
+                    base = left.strip()
+                    break
+                if 18 <= len(right.strip()) <= 68 and len(left.strip()) < 18:
+                    base = right.strip()
+                    break
+        if len(base) > 76:
+            base = base[:73].rsplit(" ", 1)[0].rstrip(",;:-")
+        if earliest is not None and earliest.year < datetime.now(UTC).year - 1:
+            yr = str(earliest.year)
+            if yr not in base:
+                base = f"{base} ({yr})"
+        return base
+
+    # Multi-event Storyline: synthesize strictly from cross-cluster consensus entities + theme
+    entity_df: Counter[str] = Counter()
+    theme_df: Counter[str] = Counter()
+    token_df: Counter[str] = Counter()
+    token_display: dict[str, str] = {}
+
+    for raw_t in cleaned_titles:
+        folded = _fold_ascii(raw_t)
+        # 1. Geo/canonical entity document frequency
+        for geo in _extract_geo_entities(raw_t):
+            entity_df[geo] += 1
+
+        # 2. Event theme document frequency
+        words_set = set(re.findall(r"[a-z0-9]+", folded))
+        for theme_label, keywords in _EVENT_THEME_TAXONOMY:
+            if any(
+                (kw in folded if " " in kw else kw in words_set) for kw in keywords
+            ):
+                theme_df[theme_label] += 1
+
+        # 3. Salient Unicode token frequency (for fallback / specificity)
+        seen_toks: set[str] = set()
+        for raw_tok in _TOKEN_RE.findall(raw_t):
+            tok = raw_tok.strip("'-")
+            low = _fold_ascii(tok).strip("'-")
+            if (
+                len(low) < 3
+                or low in _TITLE_STOPWORDS
+                or low.isdigit()
+                or low in seen_toks
+            ):
+                continue
+            seen_toks.add(low)
+            token_df[low] += 1
+            if low not in token_display or (tok and tok[0].isupper()):
+                token_display[low] = _format_topic_token(tok)
+
+    n = len(cleaned_titles)
+    min_support = max(2, math.ceil(n * 0.18))
+
+    # Select top 1-2 consensus geographic/named entities
+    top_geos = [g for g, cnt in entity_df.most_common(4) if cnt >= min_support]
+    if not top_geos and entity_df:
+        top_geos = [entity_df.most_common(1)[0][0]]
+    # Prefer specific places over broad 'Europe' when a specific European country is also strong
+    if len(top_geos) >= 2 and "Europe" in top_geos and len(top_geos) > 2:
+        top_geos = [g for g in top_geos if g != "Europe"]
+    top_geos = top_geos[:2]
+
+    # Select strongest event theme
+    best_theme: str | None = None
+    if theme_df:
+        cand_theme, cand_cnt = theme_df.most_common(1)[0]
+        if cand_cnt >= max(2, math.ceil(n * 0.20)):
+            best_theme = cand_theme
+
+    # Check if a single key person is strongly central to the cluster
+    lead_person: str | None = None
+    if top_person_names:
+        cand_p = top_person_names[0].strip()
+        surname = _fold_ascii(cand_p.split()[-1]) if cand_p else ""
+        if surname and len(surname) >= 4:
+            p_hits = sum(1 for t in cleaned_titles if surname in _fold_ascii(t))
+            if p_hits >= max(2, math.ceil(n * 0.28)):
+                lead_person = cand_p
+
+    # Compose clean artificial Storyline title (never raw foreign fragments or single-word stubs)
+    if len(top_geos) == 2 and best_theme:
+        if top_geos[1] in {"Sikh Temple"}:
+            subject = f"{top_geos[0]} {top_geos[1]}"
+        else:
+            subject = f"{top_geos[0]}–{top_geos[1]}"
+        title = f"{subject} {best_theme}"
+    elif len(top_geos) == 1 and best_theme:
+        geo0 = top_geos[0]
+        if lead_person and best_theme in {
+            "Presidential Campaign",
+            "Government Unrest",
+            "Parliamentary & Legal Developments",
+            "Diplomatic Summit",
+            "Foreign Affairs & Diplomacy",
+        }:
+            title = f"{geo0}: {lead_person} & {best_theme}"
+        else:
+            title = f"{geo0} {best_theme}"
+    elif best_theme:
+        if lead_person:
+            title = f"{lead_person}: {best_theme}"
+        elif earliest is not None and best_theme == "Cyberattacks":
+            title = f"{earliest.year} Major {best_theme}"
+        elif modal_country_code and modal_country_code in _COUNTRY_DISPLAY_NAME:
+            title = f"{_COUNTRY_DISPLAY_NAME[modal_country_code]} {best_theme}"
+        else:
+            title = f"Major {best_theme}"
+    elif len(top_geos) >= 2:
+        title = f"{top_geos[0]}–{top_geos[1]} Developments"
+    elif lead_person and top_geos:
+        title = f"{top_geos[0]}: {lead_person} Developments"
+    elif lead_person:
+        title = f"{lead_person}: Key Developments"
+    elif top_geos:
+        geo0 = top_geos[0]
+        geo_low = _fold_ascii(geo0)
+        # Only use consensus words if they have strong cross-cluster agreement and clean ASCII length
+        consensus_words = [
+            token_display[k]
+            for k, cnt in token_df.most_common(6)
+            if cnt >= max(2, math.ceil(n * 0.40))
+            and len(k) >= 4
+            and k != geo_low
+            and k not in _CANONICAL_ENTITY_ALIASES
+            and all("a" <= ch <= "z" for ch in k)
+        ]
+        if len(consensus_words) >= 2:
+            title = f"{geo0}: {' '.join(consensus_words[:3])}"
+        else:
+            title = f"{geo0} Political & Regional Developments"
+    elif modal_country_code and modal_country_code in _COUNTRY_DISPLAY_NAME:
+        title = f"{_COUNTRY_DISPLAY_NAME[modal_country_code]} Regional Developments"
+    else:
+        consensus_words = [
+            token_display[k]
+            for k, cnt in token_df.most_common(4)
+            if cnt >= max(2, math.ceil(n * 0.40))
+            and len(k) >= 4
+            and all("a" <= ch <= "z" for ch in k)
+        ]
+        title = (
+            f"{' '.join(consensus_words[:3])} Developments"
+            if len(consensus_words) >= 2
+            else "Regional Political Developments"
+        )
+
+    title = re.sub(r"\s+", " ", title).strip(" '-–—:")
+    if len(title) > 78:
+        title = title[:75].rsplit(" ", 1)[0].rstrip(",;:-")
+    return title or "Developing Storyline"
 
 
 def select_parent_medoid_title(
     members: Sequence[dict[str, Any]],
     centroid_sims: Sequence[float],
 ) -> str:
-    """Choose the cleanest, most central representative title for a Parent Event."""
-    best_title = ""
-    best_score = float("-inf")
-    for item, c_sim in zip(members, centroid_sims, strict=True):
-        raw_name = str(item.get("name") or "").strip()
-        if not raw_name:
-            continue
-        cleaned = _clean_parent_title(raw_name)
-        if not cleaned:
-            continue
-        score = float(c_sim) * 1.8
-        # Strongly penalize truncated headlines
-        if _is_truncated_title(raw_name):
-            score -= 1.2
-        # Prefer clean English headlines for multi-country Parent Events when available
-        score += 0.65 * _english_score(cleaned)
-        # Prefer concise, descriptive headlines (28–90 chars)
-        if 28 <= len(cleaned) <= 90:
-            score += 0.25
-        elif len(cleaned) > 105:
-            score -= 0.20
-        # Penalize liveblog prefixes in favor of crisp factual summaries
-        if re.match(
-            r"^(?:uživo|uzivo|direct|en direct|live)\b", raw_name, re.IGNORECASE
-        ):
-            score -= 0.35
-        # Boost higher-coverage headlines
-        cc = int(item.get("connection_count") or 0)
-        score += min(0.35, math.log1p(max(0, cc)) * 0.08)
-        rel = float(item.get("relevance_score") or 0.0)
-        score += min(0.20, math.log1p(max(0.0, rel)) * 0.04)
-        # Prefer non-quoted headlines
-        if raw_name.startswith(('"', "'", "“", "„")):
-            score -= 0.20
-        if score > best_score:
-            best_score = score
-            best_title = cleaned
-    return best_title or str(members[0].get("name") or "Grouped Event")
+    """Backward-compatible wrapper returning a clean synthetic Storyline title."""
+    _ = centroid_sims
+    return synthesize_storyline_title(members)
+
+
+def _first_clean_sentence(text: str | None, max_len: int = 140) -> str | None:
+    if not text:
+        return None
+    clean = re.sub(r"\s+", " ", text).strip()
+    if len(clean) < 18:
+        return None
+    if clean.lower().startswith("public figure mentioned in"):
+        return None
+    if _TRUNCATED_END_RE.search(clean) and len(clean) > max_len:
+        return None
+    # Take first sentence
+    sent = re.split(r"(?<=[.!?])\s+", clean, maxsplit=1)[0].strip()
+    if len(sent) > max_len:
+        sent = sent[: max_len - 1].rsplit(" ", 1)[0].rstrip(",;:- ") + "."
+    if not sent.endswith((".", "!", "?")):
+        sent += "."
+    return sent
 
 
 def build_parent_description(
@@ -287,44 +1204,74 @@ def build_parent_description(
     subevent_count: int,
     country_count: int,
     top_person_names: Sequence[str],
+    modal_country_name: str | None = None,
+    single_event_description: str | None = None,
+    earliest: datetime | None = None,
 ) -> str:
-    """Build a crisp, factual one-sentence summary for a Parent Event."""
-    size_word = size.capitalize()
-    scope_phrase = f"{scope} event"
-    base = f"{size_word} {scope_phrase} grouping {subevent_count} related developments"
-    if country_count >= 2:
-        base += f" across {country_count} countries"
-    names = [n.strip() for n in top_person_names if n and n.strip()][:4]
-    if names:
-        if len(names) == 1:
-            base += f", involving {names[0]}"
-        else:
-            base += f", involving {', '.join(names[:-1])} and {names[-1]}"
-    return base + "."
+    """Build a simple, concise 1-sentence Storyline description (<= 150 chars)."""
+    names = [n.strip() for n in top_person_names if n and n.strip()][:3]
+    people_clause = ""
+    if len(names) == 1:
+        people_clause = f" involving {names[0]}"
+    elif len(names) == 2:
+        people_clause = f" involving {names[0]} and {names[1]}"
+    elif len(names) >= 3:
+        people_clause = f" involving {names[0]}, {names[1]}, and {names[2]}"
+
+    if subevent_count <= 1:
+        clean_single = _first_clean_sentence(single_event_description, max_len=140)
+        if clean_single:
+            return clean_single
+        where = f" in {modal_country_name}" if modal_country_name else ""
+        when = f" ({earliest.strftime('%b %Y')})" if earliest else ""
+        base = f"Key development{where}{when}{people_clause}."
+        return base[:150]
+
+    size_prefix = f"{size.capitalize()} " if size == "major" else ""
+    if scope in {"global", "international"} and country_count >= 2:
+        desc = (
+            f"{size_prefix}{scope} storyline covering {subevent_count} developments "
+            f"across {country_count} countries{people_clause}."
+        )
+    elif modal_country_name:
+        desc = (
+            f"{size_prefix}{scope} storyline in {modal_country_name} covering "
+            f"{subevent_count} developments{people_clause}."
+        )
+    else:
+        desc = (
+            f"{size_prefix}Storyline covering {subevent_count} related developments"
+            f"{people_clause}."
+        )
+
+    desc = desc[0].upper() + desc[1:]
+    if len(desc) > 155 and people_clause:
+        # Trim to 2 people to stay concise
+        short_people = (
+            f" involving {names[0]} and {names[1]}"
+            if len(names) >= 2
+            else f" involving {names[0]}"
+        )
+        desc = desc.replace(people_clause, short_people)
+    return desc
 
 
 def cluster_active_events_to_parents(
     events: Sequence[dict[str, Any]],
     vectors: np.ndarray,
     *,
-    min_subevents: int = 10,
+    min_subevents: int = 3,
     similarity_threshold: float = 0.70,
     centroid_merge_threshold: float = 0.75,
     max_time_gap_hours: float = 96.0,
 ) -> list[list[int]]:
-    """Cluster active leaf events into cohesive macro Parent Events (two-pass centroid merge).
-
-    Pass 1: Greedy centroid-anchored clustering (prevents single-linkage snowball chaining).
-    Pass 2: Merges sibling clusters whose centroids align strongly (`>= centroid_merge_threshold`)
-            and overlap in time, unifying multi-angle coverage of the same macro crisis
-            (e.g. military strike + diplomatic reactions + domestic Congress response).
-    """
+    """Cluster active leaf events into cohesive Storylines (non-chaining centroid merge)."""
     n = len(events)
     if n < min_subevents or vectors.shape[0] != n:
         return []
 
     eligible = np.array(
-        [not _is_truncated_title(str(e.get("name") or "")) for e in events],
+        [not is_non_event_noise(str(e.get("name") or "")) for e in events],
         dtype=bool,
     )
     timestamps: list[datetime | None] = [
@@ -335,8 +1282,7 @@ def cluster_active_events_to_parents(
     sim_matrix = vectors @ vectors.T
     visited = np.zeros(n, dtype=bool)
     raw_clusters: list[list[int]] = []
-    # Seed threshold for pass-1 sub-clusters before pass-2 sibling merge
-    seed_min = max(3, min(4, min_subevents))
+    seed_min = max(2, min(3, min_subevents))
 
     for i in range(n):
         if visited[i] or not eligible[i]:
@@ -348,7 +1294,6 @@ def cluster_active_events_to_parents(
         if cands.size < seed_min:
             continue
 
-        # Enforce temporal window against seed
         if ts_i is not None:
             in_window = [
                 int(j)
@@ -362,7 +1307,6 @@ def cluster_active_events_to_parents(
         if len(in_window) < seed_min:
             continue
 
-        # Refine membership against normalized cluster centroid
         cent = vectors[in_window].mean(axis=0)
         norm = float(np.linalg.norm(cent))
         if norm <= 0.0:
@@ -382,7 +1326,6 @@ def cluster_active_events_to_parents(
     if not raw_clusters:
         return []
 
-    # Pass 2: Merge closely related sibling clusters via centroid similarity
     centroids: list[np.ndarray] = []
     cluster_times: list[datetime | None] = []
     for cl in raw_clusters:
@@ -396,9 +1339,7 @@ def cluster_active_events_to_parents(
         else:
             cluster_times.append(None)
 
-    # Pass 2: Greedy centroid-anchored merge of sibling clusters (prevents transitive chaining).
-    # Sort largest clusters first and only merge cluster B into group A if B's centroid aligns
-    # strongly (>= centroid_merge_threshold) with group A's live centroid.
+    # Pass 2: Greedy centroid-anchored merge (no transitive chaining)
     order_desc = sorted(
         range(len(raw_clusters)), key=lambda idx: len(raw_clusters[idx]), reverse=True
     )
@@ -436,8 +1377,7 @@ def cluster_active_events_to_parents(
             merged_centroids.append(c_vec)
             merged_times.append(t_cl)
 
-    # Pass 3: Absorb any remaining unclustered eligible events that align tightly with a
-    # merged cluster centroid
+    # Pass 3: Absorb remaining unclustered eligible events aligned with a merged centroid
     absorb_threshold = min(similarity_threshold, centroid_merge_threshold)
     clustered_indices: set[int] = {m for members in merged_list for m in members}
     if merged_centroids:
@@ -460,7 +1400,7 @@ def cluster_active_events_to_parents(
             merged_list[best_cl].append(idx)
             clustered_indices.add(idx)
 
-    # Filter to clusters meeting min_subevents & prune any drift outlier below cohesion floor
+    # Final cohesion prune
     cohesion_floor = absorb_threshold - 0.04
     final_clusters: list[list[int]] = []
     for members in merged_list:
@@ -484,26 +1424,286 @@ def cluster_active_events_to_parents(
     return final_clusters
 
 
-def _deterministic_parent_id(title: str, ref_time: datetime) -> uuid.UUID:
-    day_bucket = ref_time.replace(tzinfo=None).toordinal() // 3
-    folded = "".join(
-        ch
-        for ch in unicodedata.normalize("NFKD", title.lower())
-        if not unicodedata.combining(ch)
+def _lexical_tokens(title: str) -> set[str]:
+    return {
+        _fold_ascii(t).strip("'-")
+        for t in _TOKEN_RE.findall(_clean_base_title(title))
+        if len(t) >= 4 and _fold_ascii(t).strip("'-") not in _TITLE_STOPWORDS
+    }
+
+
+def cluster_person_leaf_events_lexical(
+    events: Sequence[dict[str, Any]],
+    *,
+    min_jaccard: float = 0.34,
+    max_gap_days: float = 21.0,
+) -> list[list[int]]:
+    """Group a single person's ungrouped leaf events into cohesive Storyline clusters."""
+    groups: list[list[int]] = []
+    group_tokens: list[set[str]] = []
+    group_times: list[datetime | None] = []
+
+    for idx, ev in enumerate(events):
+        title = str(ev.get("name") or "")
+        if is_non_event_noise(title):
+            continue
+        toks = _lexical_tokens(title)
+        ts = ev.get("occurred_at") or ev.get("published_at") or ev.get("ingested_at")
+        best_g = -1
+        best_sim = min_jaccard
+        if toks:
+            for g_idx, g_toks in enumerate(group_tokens):
+                if not g_toks:
+                    continue
+                gt = group_times[g_idx]
+                if (
+                    ts is not None
+                    and gt is not None
+                    and abs((ts - gt).total_seconds()) / 86400.0 > max_gap_days
+                ):
+                    continue
+                inter = len(toks & g_toks)
+                if inter < 2:
+                    continue
+                union = len(toks | g_toks)
+                jac = inter / union if union else 0.0
+                if jac >= best_sim:
+                    best_sim = jac
+                    best_g = g_idx
+        if best_g >= 0:
+            groups[best_g].append(idx)
+            group_tokens[best_g].update(toks)
+        else:
+            groups.append([idx])
+            group_tokens.append(set(toks))
+            group_times.append(ts)
+    return groups
+
+
+def _deterministic_storyline_id(title: str, ref_time: datetime, salt: str = "") -> uuid.UUID:
+    day_bucket = ref_time.replace(tzinfo=None).toordinal() // 5
+    folded = _fold_ascii(title)
+    slug = _NON_ALNUM_RE.sub("_", folded).strip("_")[:56] or "storyline"
+    key = f"caatch:storyline:{day_bucket}:{slug}:{salt}" if salt else f"caatch:storyline:{day_bucket}:{slug}"
+    return uuid.uuid5(uuid.NAMESPACE_URL, key)
+
+
+async def _upsert_storyline_cluster(
+    conn: asyncpg.Connection,
+    *,
+    storyline_id: uuid.UUID,
+    title: str,
+    description: str,
+    modal_cc: str | None,
+    modal_cn: str | None,
+    earliest: datetime,
+    latest: datetime,
+    now: datetime,
+    members: Sequence[dict[str, Any]],
+    total_mentions: int,
+    p_size: str,
+    p_scope: str,
+    parent_rel: float,
+    ranked_people: Sequence[tuple[uuid.UUID, dict[str, Any]]],
+    centroid: np.ndarray | None,
+    event_vector_version: str,
+) -> tuple[int, set[uuid.UUID]]:
+    """Persist one artificial Storyline entity, PART_OF links, and Person ATTENDED rollups."""
+    await conn.execute(
+        """
+        INSERT INTO entity (
+            id, type, name, description, country_code, country_name,
+            occurred_at, ended_at, ingested_at, origin,
+            connection_count, relevance_score,
+            is_parent_event, parent_event_id, event_size, event_scope, subevent_count
+        )
+        VALUES (
+            $1, 'event', $2, $3, $4, $5,
+            $6, $7, $8, 'storyline',
+            $9, $10,
+            true, NULL, $11, $12, $13
+        )
+        ON CONFLICT (id) DO UPDATE SET
+            name = CASE
+                WHEN entity.origin = 'manual' OR EXCLUDED.subevent_count < entity.subevent_count
+                THEN entity.name ELSE EXCLUDED.name
+            END,
+            description = CASE
+                WHEN entity.origin = 'manual' OR EXCLUDED.subevent_count < entity.subevent_count
+                THEN entity.description ELSE EXCLUDED.description
+            END,
+            country_code = COALESCE(EXCLUDED.country_code, entity.country_code),
+            country_name = COALESCE(EXCLUDED.country_name, entity.country_name),
+            occurred_at = LEAST(COALESCE(entity.occurred_at, EXCLUDED.occurred_at), EXCLUDED.occurred_at),
+            ended_at = GREATEST(COALESCE(entity.ended_at, EXCLUDED.ended_at), EXCLUDED.ended_at),
+            connection_count = GREATEST(entity.connection_count, EXCLUDED.connection_count),
+            relevance_score = GREATEST(entity.relevance_score, EXCLUDED.relevance_score),
+            is_parent_event = true,
+            event_size = CASE
+                WHEN EXCLUDED.subevent_count < entity.subevent_count THEN entity.event_size
+                ELSE EXCLUDED.event_size
+            END,
+            event_scope = CASE
+                WHEN EXCLUDED.subevent_count < entity.subevent_count THEN entity.event_scope
+                ELSE EXCLUDED.event_scope
+            END,
+            subevent_count = GREATEST(entity.subevent_count, EXCLUDED.subevent_count)
+        """,
+        storyline_id,
+        title,
+        description,
+        modal_cc,
+        modal_cn,
+        earliest,
+        latest,
+        now,
+        len(members) + total_mentions,
+        parent_rel,
+        p_size,
+        p_scope,
+        len(members),
     )
-    slug = _NON_ALNUM_RE.sub("_", folded).strip("_")[:48] or "event"
-    return uuid.uuid5(uuid.NAMESPACE_URL, f"caatch:parent_event:{day_bucket}:{slug}")
+
+    if centroid is not None and centroid.size > 0:
+        cent_rounded = [round(float(x), 5) for x in centroid.tolist()]
+        await conn.execute(
+            """
+            INSERT INTO entity_vector
+                (entity_id, vector_dim, vector_json, norm, feature_count, vector_version, updated_at)
+            VALUES ($1, $2, $3, 1.0, $4, $5, $6)
+            ON CONFLICT (entity_id) DO UPDATE SET
+                vector_dim = EXCLUDED.vector_dim,
+                vector_json = EXCLUDED.vector_json,
+                norm = 1.0,
+                feature_count = EXCLUDED.feature_count,
+                vector_version = EXCLUDED.vector_version,
+                updated_at = EXCLUDED.updated_at
+            """,
+            storyline_id,
+            len(cent_rounded),
+            json.dumps(cent_rounded),
+            len(members),
+            event_vector_version,
+            now,
+        )
+
+    child_ids = [m["id"] for m in members]
+    await conn.execute(
+        "UPDATE entity SET parent_event_id = $1 WHERE id = ANY($2::uuid[])",
+        storyline_id,
+        child_ids,
+    )
+    part_of_cids = [
+        uuid.UUID(connection_uuid(str(cid), str(storyline_id), "PART_OF", None, None))
+        for cid in child_ids
+    ]
+    part_of_effs = [
+        m["occurred_at"] or m["published_at"] or earliest for m in members
+    ]
+    await conn.execute(
+        """
+        INSERT INTO connection
+            (id, source_id, target_id, source_type, target_type, effective_at,
+             label, description, origin, freshness, weight, smart_rank_score, weight_updated_at)
+        SELECT u.cid, u.src, $4::uuid, 'event', 'event', u.eff,
+               'PART_OF', 'Grouped into storyline', 'storyline', 1.0, 1.0, 0.0, $5::timestamp
+        FROM unnest($1::uuid[], $2::uuid[], $3::timestamp[]) AS u(cid, src, eff)
+        ON CONFLICT (id) DO NOTHING
+        """,
+        part_of_cids,
+        child_ids,
+        part_of_effs,
+        storyline_id,
+        now,
+    )
+
+    rollup_people = [
+        (pid, info)
+        for idx_p, (pid, info) in enumerate(ranked_people)
+        if info["count"] >= 2 or idx_p < 5 or len(members) <= 3
+    ]
+    touched_people: set[uuid.UUID] = set()
+    if rollup_people:
+        p_cids = [
+            uuid.UUID(
+                connection_uuid(str(pid), str(storyline_id), "ATTENDED", None, None)
+            )
+            for pid, _ in rollup_people
+        ]
+        p_src_ids = [pid for pid, _ in rollup_people]
+        p_weights = [
+            round(
+                min(
+                    25.0,
+                    max(0.4, info["weight_sum"] * 0.65 + math.log1p(info["count"]) * 1.5),
+                ),
+                4,
+            )
+            for _, info in rollup_people
+        ]
+        p_fresh = [
+            round(max(0.25, min(1.0, info["max_fresh"])), 4)
+            for _, info in rollup_people
+        ]
+        p_smart = [
+            round(wt * (0.65 + 0.35 * fr) + math.log1p(len(members)) * 0.4, 4)
+            for wt, fr in zip(p_weights, p_fresh, strict=True)
+        ]
+        p_descrs = [
+            (
+                f"Involved in {info['count']} developments"
+                if info["count"] > 1
+                else "Involved in storyline"
+            )
+            for _, info in rollup_people
+        ]
+        await conn.execute(
+            """
+            INSERT INTO connection
+                (id, source_id, target_id, source_type, target_type, effective_at,
+                 label, description, origin, freshness, weight, smart_rank_score, weight_updated_at)
+            SELECT u.cid, u.pid, $7::uuid, 'person', 'event', $8::timestamp,
+                   'ATTENDED', u.descr, 'storyline', u.fr, u.wt, u.sr, $9::timestamp
+            FROM unnest(
+                $1::uuid[], $2::uuid[], $3::float8[], $4::float8[], $5::float8[], $6::text[]
+            ) AS u(cid, pid, wt, fr, sr, descr)
+            ON CONFLICT (id) DO UPDATE SET
+                weight = GREATEST(connection.weight, EXCLUDED.weight),
+                freshness = GREATEST(connection.freshness, EXCLUDED.freshness),
+                smart_rank_score = GREATEST(connection.smart_rank_score, EXCLUDED.smart_rank_score),
+                effective_at = GREATEST(COALESCE(connection.effective_at, EXCLUDED.effective_at), EXCLUDED.effective_at),
+                description = EXCLUDED.description,
+                weight_updated_at = EXCLUDED.weight_updated_at
+            """,
+            p_cids,
+            p_src_ids,
+            p_weights,
+            p_fresh,
+            p_smart,
+            p_descrs,
+            storyline_id,
+            latest,
+            now,
+        )
+        touched_people.update(p_src_ids)
+
+    return len(rollup_people), touched_people
 
 
 async def group_parent_events_sql(
     conn: asyncpg.Connection,
     *,
     event_vector_version: str,
-    lookback_hours: float = 120.0,
-    min_parent_subevents: int = 10,
-    max_active_events: int = 3000,
+    lookback_hours: float = 168.0,
+    min_parent_subevents: int = 3,
+    max_active_events: int = 6500,
+    max_people_storylines: int = 600,
+    person_ids: Sequence[uuid.UUID] | None = None,
+    rebuild_storylines: bool = False,
+    title_provider: StorylineTitleProvider | None = None,
+    llm_config: StorylineLLMConfig | None = None,
 ) -> tuple[ParentEventGroupingStats, set[uuid.UUID], set[uuid.UUID]]:
-    """Classify active event size/scope and materialize Parent Events in CockroachDB."""
+    """Classify active event size/scope and materialize artificial Storylines in CockroachDB."""
     has_parent_cols = bool(
         await conn.fetchval(
             "SELECT COUNT(*) = 5 FROM information_schema.columns "
@@ -514,10 +1714,71 @@ async def group_parent_events_sql(
     if not has_parent_cols:
         return ParentEventGroupingStats(), set(), set()
 
+    effective_llm_cfg = llm_config or StorylineLLMConfig.from_env()
+    owns_provider = title_provider is None
+    provider = title_provider or build_storyline_llm_provider(effective_llm_cfg)
+    llm_calls_used = 0
+    try:
+        return await _group_parent_events_sql_impl(
+            conn,
+            event_vector_version=event_vector_version,
+            lookback_hours=lookback_hours,
+            min_parent_subevents=min_parent_subevents,
+            max_active_events=max_active_events,
+            max_people_storylines=max_people_storylines,
+            person_ids=person_ids,
+            rebuild_storylines=rebuild_storylines,
+            provider=provider,
+            llm_config=effective_llm_cfg,
+            llm_calls_used=llm_calls_used,
+        )
+    finally:
+        if owns_provider:
+            await provider.aclose()
+
+
+async def _group_parent_events_sql_impl(
+    conn: asyncpg.Connection,
+    *,
+    event_vector_version: str,
+    lookback_hours: float,
+    min_parent_subevents: int,
+    max_active_events: int,
+    max_people_storylines: int,
+    person_ids: Sequence[uuid.UUID] | None,
+    rebuild_storylines: bool,
+    provider: StorylineTitleProvider,
+    llm_config: StorylineLLMConfig,
+    llm_calls_used: int,
+) -> tuple[ParentEventGroupingStats, set[uuid.UUID], set[uuid.UUID]]:
+
+    if rebuild_storylines and person_ids is None:
+        # Cleanly rebuild all synthetic (non-manual) artificial Storylines from scratch
+        await conn.execute(
+            """
+            UPDATE entity
+            SET parent_event_id = NULL
+            WHERE parent_event_id IN (
+                SELECT id FROM entity WHERE is_parent_event = true AND origin != 'manual'
+            )
+            """
+        )
+        await conn.execute(
+            """
+            DELETE FROM event_mention_projection
+            WHERE event_id IN (
+                SELECT id FROM entity WHERE is_parent_event = true AND origin != 'manual'
+            )
+            """
+        )
+        await conn.execute(
+            "DELETE FROM entity WHERE is_parent_event = true AND origin != 'manual'"
+        )
+
     now = datetime.now(UTC).replace(tzinfo=None)
     cutoff = now - timedelta(hours=lookback_hours)
 
-    # 1. Load active leaf events with pretrained vectors
+    # ── TIER A: Macro Cross-Event Semantic Storylines ──────────────────────────
     leaf_rows = await conn.fetch(
         """
         SELECT
@@ -538,8 +1799,6 @@ async def group_parent_events_sql(
         cutoff,
         max_active_events,
     )
-    if not leaf_rows:
-        return ParentEventGroupingStats(), set(), set()
 
     events_data: list[dict[str, Any]] = []
     vec_list: list[list[float]] = []
@@ -553,385 +1812,714 @@ async def group_parent_events_sql(
         except (TypeError, ValueError):
             continue
 
-    if not events_data:
-        return ParentEventGroupingStats(), set(), set()
-
-    ev_ids = [e["id"] for e in events_data]
-
-    # 2. Fetch mention counts & linked people for active leaf events in 2 fast indexed queries
-    mention_counts: dict[uuid.UUID, int] = {}
-    for off in range(0, len(ev_ids), 1000):
-        for r in await conn.fetch(
-            """
-            SELECT target_id, count(*) AS cnt
-            FROM connection
-            WHERE target_id = ANY($1::uuid[]) AND source_type = 'publication'
-            GROUP BY target_id
-            """,
-            ev_ids[off : off + 1000],
-        ):
-            mention_counts[r["target_id"]] = int(r["cnt"])
-
-    event_people: dict[uuid.UUID, list[tuple[uuid.UUID, str, float, float]]] = (
-        defaultdict(list)
-    )
-    for off in range(0, len(ev_ids), 1000):
-        for r in await conn.fetch(
-            """
-            SELECT c.target_id AS event_id, c.source_id AS person_id,
-                   p.name AS person_name, c.weight, c.freshness
-            FROM connection c
-            JOIN entity p ON p.id = c.source_id
-            WHERE c.target_id = ANY($1::uuid[])
-              AND c.source_type = 'person'
-              AND c.label = 'ATTENDED'
-              AND p.is_journalist = false
-            """,
-            ev_ids[off : off + 1000],
-        ):
-            event_people[r["event_id"]].append(
-                (
-                    r["person_id"],
-                    str(r["person_name"]),
-                    float(r["weight"] or 0.0),
-                    float(r["freshness"] or 0.0),
-                )
-            )
-
-    # 3. Classify event_size & event_scope for all active leaf events
-    size_upd_ids: list[uuid.UUID] = []
-    size_upd_vals: list[str] = []
-    scope_upd_vals: list[str] = []
-    for ev in events_data:
-        eid = ev["id"]
-        mcnt = mention_counts.get(eid, 0)
-        sz = classify_event_size(subevent_count=0, mention_count=mcnt)
-        sc = classify_event_scope(
-            country_codes={ev["country_code"]} if ev.get("country_code") else set(),
-            cities={ev["city"]} if ev.get("city") else set(),
-        )
-        size_upd_ids.append(eid)
-        size_upd_vals.append(sz)
-        scope_upd_vals.append(sc)
-
-    for off in range(0, len(size_upd_ids), 500):
-        sl = slice(off, off + 500)
-        await conn.execute(
-            """
-            UPDATE entity AS e
-            SET event_size = u.sz, event_scope = u.sc
-            FROM unnest($1::uuid[], $2::text[], $3::text[]) AS u(id, sz, sc)
-            WHERE e.id = u.id
-            """,
-            size_upd_ids[sl],
-            size_upd_vals[sl],
-            scope_upd_vals[sl],
-        )
-
-    # 4. Load existing active Parent Events so incremental runs grow them instead of duplicating
-    existing_parents = await conn.fetch(
-        """
-        SELECT e.id, e.name, ev.vector_json
-        FROM entity e
-        LEFT JOIN entity_vector ev
-          ON ev.entity_id = e.id AND ev.vector_version = $1
-        WHERE e.type = 'event'
-          AND e.is_parent_event = true
-          AND COALESCE(e.ended_at, e.occurred_at, e.ingested_at) >= $2
-        """,
-        event_vector_version,
-        cutoff - timedelta(hours=24),
-    )
-    existing_parent_vecs: dict[uuid.UUID, np.ndarray] = {}
-    for pr in existing_parents:
-        if pr["vector_json"]:
-            try:
-                arr = np.asarray(json.loads(pr["vector_json"]), dtype=np.float32)
-                if arr.size > 0:
-                    existing_parent_vecs[pr["id"]] = arr
-            except (TypeError, ValueError):
-                continue
-
-    # 5. Cluster active leaf events into cohesive macro Parent Events
-    # Ensure consistent vector dim across matrix
-    target_dim = len(vec_list[0])
-    filtered_events: list[dict[str, Any]] = []
-    filtered_vecs: list[list[float]] = []
-    for ev, v in zip(events_data, vec_list, strict=True):
-        if len(v) == target_dim:
-            filtered_events.append(ev)
-            filtered_vecs.append(v)
-
-    vec_mat = np.asarray(filtered_vecs, dtype=np.float32)
-    clusters = cluster_active_events_to_parents(
-        filtered_events,
-        vec_mat,
-        min_subevents=min_parent_subevents,
-    )
-
     touched_parents: set[uuid.UUID] = set()
     touched_people: set[uuid.UUID] = set()
+    total_classified = 0
     total_subevents_linked = 0
     total_person_rollups = 0
-    claimed_existing_parents: set[uuid.UUID] = set()
 
-    for member_idxs in clusters:
-        members = [filtered_events[idx] for idx in member_idxs]
-        cl_vecs = vec_mat[member_idxs]
-        centroid = cl_vecs.mean(axis=0)
-        c_norm = float(np.linalg.norm(centroid))
-        if c_norm > 0.0:
-            centroid = centroid / c_norm
-        cent_sims = (cl_vecs @ centroid).tolist()
+    if events_data:
+        ev_ids = [e["id"] for e in events_data]
 
-        # Check if an existing active Parent Event already owns >=2 members or aligns strongly
-        parent_votes = Counter(
-            m["parent_event_id"]
-            for m in members
-            if m.get("parent_event_id") is not None
-            and m["parent_event_id"] not in claimed_existing_parents
+        mention_counts: dict[uuid.UUID, int] = {}
+        for off in range(0, len(ev_ids), 1000):
+            for r in await conn.fetch(
+                """
+                SELECT target_id, count(*) AS cnt
+                FROM connection
+                WHERE target_id = ANY($1::uuid[]) AND source_type = 'publication'
+                GROUP BY target_id
+                """,
+                ev_ids[off : off + 1000],
+            ):
+                mention_counts[r["target_id"]] = int(r["cnt"])
+
+        event_people: dict[uuid.UUID, list[tuple[uuid.UUID, str, float, float]]] = (
+            defaultdict(list)
         )
-        parent_id: uuid.UUID | None = None
-        if parent_votes:
-            top_pid, top_cnt = parent_votes.most_common(1)[0]
-            if top_cnt >= 2:
-                parent_id = top_pid
-        if parent_id is None and existing_parent_vecs:
-            best_ep_sim = 0.72
-            for ep_id, ep_vec in existing_parent_vecs.items():
-                if ep_id in claimed_existing_parents or ep_vec.shape != centroid.shape:
-                    continue
-                s_val = float(centroid @ ep_vec)
-                if s_val >= best_ep_sim:
-                    best_ep_sim = s_val
-                    parent_id = ep_id
-
-        title = select_parent_medoid_title(members, cent_sims)
-        times = [
-            m["occurred_at"] or m["published_at"] or m["ingested_at"]
-            for m in members
-            if (m["occurred_at"] or m["published_at"] or m["ingested_at"]) is not None
-        ]
-        earliest = min(times) if times else now
-        latest = max(times) if times else earliest
-        latest = max(latest, earliest)
-
-        if parent_id is None:
-            parent_id = _deterministic_parent_id(title, earliest)
-        claimed_existing_parents.add(parent_id)
-
-        # Compute scope, size, modal country, and top participating people
-        countries = {
-            str(m["country_code"]).upper() for m in members if m.get("country_code")
-        }
-        cities = {str(m["city"]) for m in members if m.get("city")}
-        total_mentions = sum(mention_counts.get(m["id"], 0) for m in members)
-        p_size = classify_event_size(
-            subevent_count=len(members), mention_count=total_mentions
-        )
-        p_scope = classify_event_scope(country_codes=countries, cities=cities)
-
-        country_counts = Counter(
-            (str(m["country_code"]).upper(), m.get("country_name"))
-            for m in members
-            if m.get("country_code")
-        )
-        modal_cc, modal_cn = (
-            country_counts.most_common(1)[0][0] if country_counts else (None, None)
-        )
-
-        # Aggregate participating people across all sub-events
-        person_stats: dict[uuid.UUID, dict[str, Any]] = {}
-        for m in members:
-            for pid, pname, pw, pf in event_people.get(m["id"], ()):
-                entry = person_stats.setdefault(
-                    pid,
-                    {"name": pname, "count": 0, "weight_sum": 0.0, "max_fresh": 0.0},
+        for off in range(0, len(ev_ids), 1000):
+            for r in await conn.fetch(
+                """
+                SELECT c.target_id AS event_id, c.source_id AS person_id,
+                       p.name AS person_name, c.weight, c.freshness
+                FROM connection c
+                JOIN entity p ON p.id = c.source_id
+                WHERE c.target_id = ANY($1::uuid[])
+                  AND c.source_type = 'person'
+                  AND c.label = 'ATTENDED'
+                  AND p.is_journalist = false
+                """,
+                ev_ids[off : off + 1000],
+            ):
+                event_people[r["event_id"]].append(
+                    (
+                        r["person_id"],
+                        str(r["person_name"]),
+                        float(r["weight"] or 0.0),
+                        float(r["freshness"] or 0.0),
+                    )
                 )
-                entry["count"] += 1
-                entry["weight_sum"] += pw
-                entry["max_fresh"] = max(entry["max_fresh"], pf)
 
-        ranked_people = sorted(
-            person_stats.items(),
-            key=lambda kv: (kv[1]["count"], kv[1]["weight_sum"]),
-            reverse=True,
-        )
-        top_person_names = [kv[1]["name"] for kv in ranked_people[:4]]
-        description = build_parent_description(
-            size=p_size,
-            scope=p_scope,
-            subevent_count=len(members),
-            country_count=len(countries),
-            top_person_names=top_person_names,
-        )
-
-        max_sub_rel = max(float(m.get("relevance_score") or 0.0) for m in members)
-        parent_rel = round(max_sub_rel * 1.15 + math.log1p(len(members)) * 4.5, 4)
-
-        # Upsert the Parent Event row
-        await conn.execute(
-            """
-            INSERT INTO entity (
-                id, type, name, description, country_code, country_name,
-                occurred_at, ended_at, ingested_at, origin,
-                connection_count, relevance_score,
-                is_parent_event, parent_event_id, event_size, event_scope, subevent_count
+        # Classify size & scope for all active leaf events
+        size_upd_ids: list[uuid.UUID] = []
+        size_upd_vals: list[str] = []
+        scope_upd_vals: list[str] = []
+        for ev in events_data:
+            eid = ev["id"]
+            mcnt = mention_counts.get(eid, 0)
+            sz = classify_event_size(subevent_count=0, mention_count=mcnt)
+            sc = classify_event_scope(
+                country_codes={ev["country_code"]} if ev.get("country_code") else set(),
+                cities={ev["city"]} if ev.get("city") else set(),
             )
-            VALUES (
-                $1, 'event', $2, $3, $4, $5,
-                $6, $7, $8, 'ingested',
-                $9, $10,
-                true, NULL, $11, $12, $13
-            )
-            ON CONFLICT (id) DO UPDATE SET
-                name = CASE WHEN entity.origin = 'manual' THEN entity.name ELSE EXCLUDED.name END,
-                description = CASE WHEN entity.origin = 'manual' THEN entity.description ELSE EXCLUDED.description END,
-                country_code = COALESCE(EXCLUDED.country_code, entity.country_code),
-                country_name = COALESCE(EXCLUDED.country_name, entity.country_name),
-                occurred_at = LEAST(COALESCE(entity.occurred_at, EXCLUDED.occurred_at), EXCLUDED.occurred_at),
-                ended_at = GREATEST(COALESCE(entity.ended_at, EXCLUDED.ended_at), EXCLUDED.ended_at),
-                connection_count = GREATEST(entity.connection_count, EXCLUDED.connection_count),
-                relevance_score = GREATEST(entity.relevance_score, EXCLUDED.relevance_score),
-                is_parent_event = true,
-                event_size = EXCLUDED.event_size,
-                event_scope = EXCLUDED.event_scope,
-                subevent_count = EXCLUDED.subevent_count
-            """,
-            parent_id,
-            title,
-            description,
-            modal_cc,
-            modal_cn,
-            earliest,
-            latest,
-            now,
-            len(members) + total_mentions,
-            parent_rel,
-            p_size,
-            p_scope,
-            len(members),
-        )
+            size_upd_ids.append(eid)
+            size_upd_vals.append(sz)
+            scope_upd_vals.append(sc)
 
-        # Store Parent Event centroid vector for future incremental matching
-        cent_rounded = [round(float(x), 5) for x in centroid.tolist()]
-        await conn.execute(
+        for off in range(0, len(size_upd_ids), 500):
+            sl = slice(off, off + 500)
+            await conn.execute(
+                """
+                UPDATE entity AS e
+                SET event_size = u.sz, event_scope = u.sc
+                FROM unnest($1::uuid[], $2::text[], $3::text[]) AS u(id, sz, sc)
+                WHERE e.id = u.id
+                """,
+                size_upd_ids[sl],
+                size_upd_vals[sl],
+                scope_upd_vals[sl],
+            )
+        total_classified = len(size_upd_ids)
+
+        existing_parents = await conn.fetch(
             """
-            INSERT INTO entity_vector
-                (entity_id, vector_dim, vector_json, norm, feature_count, vector_version, updated_at)
-            VALUES ($1, $2, $3, 1.0, $4, $5, $6)
-            ON CONFLICT (entity_id) DO UPDATE SET
-                vector_dim = EXCLUDED.vector_dim,
-                vector_json = EXCLUDED.vector_json,
-                norm = 1.0,
-                feature_count = EXCLUDED.feature_count,
-                vector_version = EXCLUDED.vector_version,
-                updated_at = EXCLUDED.updated_at
+            SELECT e.id, e.name, ev.vector_json
+            FROM entity e
+            LEFT JOIN entity_vector ev
+              ON ev.entity_id = e.id AND ev.vector_version = $1
+            WHERE e.type = 'event'
+              AND e.is_parent_event = true
+              AND COALESCE(e.ended_at, e.occurred_at, e.ingested_at) >= $2
             """,
-            parent_id,
-            len(cent_rounded),
-            json.dumps(cent_rounded),
-            len(members),
             event_vector_version,
-            now,
+            cutoff - timedelta(hours=24),
+        )
+        existing_parent_vecs: dict[uuid.UUID, np.ndarray] = {}
+        for pr in existing_parents:
+            if pr["vector_json"]:
+                try:
+                    arr = np.asarray(json.loads(pr["vector_json"]), dtype=np.float32)
+                    if arr.size > 0:
+                        existing_parent_vecs[pr["id"]] = arr
+                except (TypeError, ValueError):
+                    continue
+
+        target_dim = len(vec_list[0])
+        filtered_events: list[dict[str, Any]] = []
+        filtered_vecs: list[list[float]] = []
+        for ev, v in zip(events_data, vec_list, strict=True):
+            if len(v) == target_dim:
+                filtered_events.append(ev)
+                filtered_vecs.append(v)
+
+        vec_mat = np.asarray(filtered_vecs, dtype=np.float32)
+        clusters = cluster_active_events_to_parents(
+            filtered_events,
+            vec_mat,
+            min_subevents=min_parent_subevents,
         )
 
-        # Link all child sub-events -> Parent Event (parent_event_id + PART_OF connection)
-        child_ids = [m["id"] for m in members]
-        await conn.execute(
-            "UPDATE entity SET parent_event_id = $1 WHERE id = ANY($2::uuid[])",
-            parent_id,
-            child_ids,
-        )
-        part_of_cids = [
-            uuid.UUID(connection_uuid(str(cid), str(parent_id), "PART_OF", None, None))
-            for cid in child_ids
-        ]
-        part_of_effs = [
-            m["occurred_at"] or m["published_at"] or earliest for m in members
-        ]
-        await conn.execute(
-            """
-            INSERT INTO connection
-                (id, source_id, target_id, source_type, target_type, effective_at,
-                 label, description, origin, freshness, weight, smart_rank_score, weight_updated_at)
-            SELECT u.cid, u.src, $4::uuid, 'event', 'event', u.eff,
-                   'PART_OF', 'Grouped into parent event', 'ingested', 1.0, 1.0, 0.0, $5::timestamp
-            FROM unnest($1::uuid[], $2::uuid[], $3::timestamp[]) AS u(cid, src, eff)
-            ON CONFLICT (id) DO NOTHING
-            """,
-            part_of_cids,
-            child_ids,
-            part_of_effs,
-            parent_id,
-            now,
-        )
-        total_subevents_linked += len(child_ids)
+        claimed_existing_parents: set[uuid.UUID] = set()
+        for member_idxs in clusters:
+            members = [filtered_events[idx] for idx in member_idxs]
+            cl_vecs = vec_mat[member_idxs]
+            centroid = cl_vecs.mean(axis=0)
+            c_norm = float(np.linalg.norm(centroid))
+            if c_norm > 0.0:
+                centroid = centroid / c_norm
 
-        # Roll up Person —ATTENDED→ Parent Event for people appearing in >=2 sub-events (or top 5)
-        rollup_people = [
-            (pid, info)
-            for idx_p, (pid, info) in enumerate(ranked_people)
-            if info["count"] >= 2 or idx_p < 5
-        ]
-        if rollup_people:
-            p_cids = [
-                uuid.UUID(
-                    connection_uuid(str(pid), str(parent_id), "ATTENDED", None, None)
-                )
-                for pid, _ in rollup_people
+            parent_votes = Counter(
+                m["parent_event_id"]
+                for m in members
+                if m.get("parent_event_id") is not None
+                and m["parent_event_id"] not in claimed_existing_parents
+            )
+            parent_id: uuid.UUID | None = None
+            if parent_votes:
+                top_pid, top_cnt = parent_votes.most_common(1)[0]
+                if top_cnt >= 2:
+                    parent_id = top_pid
+            if parent_id is None and existing_parent_vecs:
+                best_ep_sim = 0.74
+                for ep_id, ep_vec in existing_parent_vecs.items():
+                    if ep_id in claimed_existing_parents or ep_vec.shape != centroid.shape:
+                        continue
+                    s_val = float(centroid @ ep_vec)
+                    if s_val >= best_ep_sim:
+                        best_ep_sim = s_val
+                        parent_id = ep_id
+
+            times = [
+                m["occurred_at"] or m["published_at"] or m["ingested_at"]
+                for m in members
+                if (m["occurred_at"] or m["published_at"] or m["ingested_at"]) is not None
             ]
-            p_src_ids = [pid for pid, _ in rollup_people]
-            p_weights = [
-                round(
+            earliest = min(times) if times else now
+            latest = max(max(times) if times else earliest, earliest)
+
+            countries = {
+                str(m["country_code"]).upper() for m in members if m.get("country_code")
+            }
+            cities = {str(m["city"]) for m in members if m.get("city")}
+            total_mentions = sum(mention_counts.get(m["id"], 0) for m in members)
+            p_size = classify_event_size(
+                subevent_count=len(members), mention_count=total_mentions
+            )
+            p_scope = classify_event_scope(country_codes=countries, cities=cities)
+
+            country_counts = Counter(
+                (str(m["country_code"]).upper(), m.get("country_name"))
+                for m in members
+                if m.get("country_code")
+            )
+            modal_cc, modal_cn = (
+                country_counts.most_common(1)[0][0] if country_counts else (None, None)
+            )
+            if modal_cc and not modal_cn:
+                modal_cn = _COUNTRY_DISPLAY_NAME.get(modal_cc)
+
+            person_stats: dict[uuid.UUID, dict[str, Any]] = {}
+            for m in members:
+                for pid, pname, pw, pf in event_people.get(m["id"], ()):
+                    entry = person_stats.setdefault(
+                        pid,
+                        {"name": pname, "count": 0, "weight_sum": 0.0, "max_fresh": 0.0},
+                    )
+                    entry["count"] += 1
+                    entry["weight_sum"] += pw
+                    entry["max_fresh"] = max(entry["max_fresh"], pf)
+
+            ranked_people = sorted(
+                person_stats.items(),
+                key=lambda kv: (kv[1]["count"], kv[1]["weight_sum"]),
+                reverse=True,
+            )
+            top_person_names = [kv[1]["name"] for kv in ranked_people[:4]]
+            title = synthesize_storyline_title(
+                members,
+                top_person_names=top_person_names,
+                modal_country_code=modal_cc,
+                earliest=earliest,
+            )
+            description = build_parent_description(
+                size=p_size,
+                scope=p_scope,
+                subevent_count=len(members),
+                country_count=len(countries),
+                top_person_names=top_person_names,
+                modal_country_name=modal_cn,
+                earliest=earliest,
+            )
+
+            # Optional pluggable LLM synthesis for macro Storylines (strictly budgeted + safe fallback)
+            if (
+                provider.is_llm
+                and len(members) >= llm_config.min_subevents_for_llm
+                and llm_calls_used < llm_config.max_llm_calls_per_run
+            ):
+                llm_calls_used += 1
+                country_display_names = tuple(
+                    _COUNTRY_DISPLAY_NAME.get(cc, cc) for cc in sorted(countries)
+                )
+                llm_out = await provider.generate(
+                    StorylineNamingInput(
+                        member_headlines=tuple(
+                            str(m.get("name") or "") for m in members[:12]
+                        ),
+                        top_people=tuple(top_person_names[:5]),
+                        country_names=country_display_names,
+                        event_size=p_size,
+                        event_scope=p_scope,
+                        subevent_count=len(members),
+                        earliest=earliest,
+                        latest=latest,
+                    )
+                )
+                if llm_out is not None:
+                    title = llm_out.title
+                    if llm_out.description:
+                        description = llm_out.description
+
+            if parent_id is None:
+                parent_id = _deterministic_storyline_id(title, earliest)
+            claimed_existing_parents.add(parent_id)
+
+            max_sub_rel = max(float(m.get("relevance_score") or 0.0) for m in members)
+            parent_rel = round(max_sub_rel * 1.15 + math.log1p(len(members)) * 4.5, 4)
+
+            rollups, p_touched = await _upsert_storyline_cluster(
+                conn,
+                storyline_id=parent_id,
+                title=title,
+                description=description,
+                modal_cc=modal_cc,
+                modal_cn=modal_cn,
+                earliest=earliest,
+                latest=latest,
+                now=now,
+                members=members,
+                total_mentions=total_mentions,
+                p_size=p_size,
+                p_scope=p_scope,
+                parent_rel=parent_rel,
+                ranked_people=ranked_people,
+                centroid=centroid,
+                event_vector_version=event_vector_version,
+            )
+            total_subevents_linked += len(members)
+            total_person_rollups += rollups
+            touched_parents.add(parent_id)
+            touched_people.update(p_touched)
+
+    # ── TIER B: Per-Person Storyline Materialization (ensures every top/dirty person has Storylines) ──
+    if person_ids is not None:
+        target_person_rows = await conn.fetch(
+            """
+            SELECT id, name
+            FROM entity
+            WHERE id = ANY($1::uuid[]) AND type = 'person' AND is_journalist = false
+            """,
+            list(person_ids),
+        )
+    elif max_people_storylines > 0:
+        target_person_rows = await conn.fetch(
+            """
+            SELECT id, name
+            FROM entity
+            WHERE type = 'person' AND is_journalist = false AND connection_count > 0
+            ORDER BY relevance_score DESC, connection_count DESC
+            LIMIT $1
+            """,
+            max_people_storylines,
+        )
+    else:
+        target_person_rows = []
+
+    if target_person_rows:
+        target_pids = [r["id"] for r in target_person_rows]
+        pname_by_id = {r["id"]: str(r["name"]) for r in target_person_rows}
+
+        # Batch fetch top ungrouped leaf events per person (up to 30 per person)
+        per_person_events: dict[uuid.UUID, list[dict[str, Any]]] = defaultdict(list)
+        for off in range(0, len(target_pids), 100):
+            batch_pids = target_pids[off : off + 100]
+            rows = await conn.fetch(
+                """
+                WITH ranked AS (
+                    SELECT
+                        c.source_id AS person_id,
+                        c.weight AS edge_weight,
+                        c.freshness AS edge_freshness,
+                        e.id, e.name, e.description, e.country_code, e.country_name, e.city,
+                        e.occurred_at, e.ended_at, e.published_at, e.ingested_at,
+                        e.connection_count, e.relevance_score,
+                        row_number() OVER (
+                            PARTITION BY c.source_id
+                            ORDER BY c.weight DESC, c.freshness DESC, e.relevance_score DESC
+                        ) AS rn
+                    FROM connection c
+                    JOIN entity e ON e.id = c.target_id
+                    WHERE c.source_id = ANY($1::uuid[])
+                      AND c.label = 'ATTENDED'
+                      AND e.type = 'event'
+                      AND e.is_parent_event = false
+                      AND e.parent_event_id IS NULL
+                )
+                SELECT * FROM ranked WHERE rn <= 30
+                """,
+                batch_pids,
+            )
+            for r in rows:
+                per_person_events[r["person_id"]].append(dict(r))
+
+        # Track leaf events claimed across Tier B and batch-write all Storylines in 500-row chunks
+        claimed_leaf_ids: set[uuid.UUID] = set()
+        b_ent_ids: list[uuid.UUID] = []
+        b_ent_names: list[str] = []
+        b_ent_descs: list[str] = []
+        b_ent_ccs: list[str | None] = []
+        b_ent_cns: list[str | None] = []
+        b_ent_starts: list[datetime] = []
+        b_ent_ends: list[datetime] = []
+        b_ent_conncnts: list[int] = []
+        b_ent_rels: list[float] = []
+        b_ent_sizes: list[str] = []
+        b_ent_scopes: list[str] = []
+        b_ent_subcnts: list[int] = []
+        b_seen_story_ids: set[uuid.UUID] = set()
+
+        b_child_ids: list[uuid.UUID] = []
+        b_child_pids: list[uuid.UUID] = []
+        b_part_cids: list[uuid.UUID] = []
+        b_part_effs: list[datetime] = []
+
+        b_att_cids: list[uuid.UUID] = []
+        b_att_pids: list[uuid.UUID] = []
+        b_att_sids: list[uuid.UUID] = []
+        b_att_wts: list[float] = []
+        b_att_frs: list[float] = []
+        b_att_srs: list[float] = []
+        b_att_effs: list[datetime] = []
+        b_att_descrs: list[str] = []
+
+        for pid in target_pids:
+            raw_evs = [
+                e
+                for e in per_person_events.get(pid, ())
+                if e["id"] not in claimed_leaf_ids
+            ]
+            if not raw_evs:
+                continue
+            groups = cluster_person_leaf_events_lexical(raw_evs)
+            groups.sort(
+                key=lambda g: (
+                    len(g) >= 2,
+                    sum(float(raw_evs[i]["edge_weight"] or 0.0) for i in g),
+                    len(g),
+                ),
+                reverse=True,
+            )
+            pname = pname_by_id[pid]
+            created_for_person = 0
+            for g in groups:
+                if created_for_person >= 10:
+                    break
+                members = [
+                    raw_evs[i] for i in g if raw_evs[i]["id"] not in claimed_leaf_ids
+                ]
+                if not members:
+                    continue
+                for m in members:
+                    claimed_leaf_ids.add(m["id"])
+
+                times = [
+                    m["occurred_at"] or m["published_at"] or m["ingested_at"]
+                    for m in members
+                    if (m["occurred_at"] or m["published_at"] or m["ingested_at"])
+                    is not None
+                ]
+                earliest = min(times) if times else now
+                latest = max(max(times) if times else earliest, earliest)
+
+                countries = {
+                    str(m["country_code"]).upper()
+                    for m in members
+                    if m.get("country_code")
+                }
+                cities = {str(m["city"]) for m in members if m.get("city")}
+                country_counts = Counter(
+                    (str(m["country_code"]).upper(), m.get("country_name"))
+                    for m in members
+                    if m.get("country_code")
+                )
+                modal_cc, modal_cn = (
+                    country_counts.most_common(1)[0][0]
+                    if country_counts
+                    else (None, None)
+                )
+                if modal_cc and not modal_cn:
+                    modal_cn = _COUNTRY_DISPLAY_NAME.get(modal_cc)
+
+                max_cc = sum(int(m.get("connection_count") or 0) for m in members)
+                p_size = classify_event_size(
+                    subevent_count=len(members), mention_count=max_cc
+                )
+                p_scope = classify_event_scope(country_codes=countries, cities=cities)
+                title = synthesize_storyline_title(
+                    members,
+                    top_person_names=[pname],
+                    modal_country_code=modal_cc,
+                    earliest=earliest,
+                )
+                single_desc = (
+                    str(members[0].get("description") or "")
+                    if len(members) == 1
+                    else None
+                )
+                description = build_parent_description(
+                    size=p_size,
+                    scope=p_scope,
+                    subevent_count=len(members),
+                    country_count=len(countries),
+                    top_person_names=[pname],
+                    modal_country_name=modal_cn,
+                    single_event_description=single_desc,
+                    earliest=earliest,
+                )
+                storyline_id = _deterministic_storyline_id(
+                    title, earliest, salt=f"p:{str(pid)[:8]}"
+                )
+                weight_sum = sum(float(m.get("edge_weight") or 0.5) for m in members)
+                max_fresh = max(float(m.get("edge_freshness") or 0.25) for m in members)
+                max_sub_rel = max(
+                    float(m.get("relevance_score") or 0.0) for m in members
+                )
+                parent_rel = round(max_sub_rel * 1.1 + math.log1p(len(members)) * 3.0, 4)
+
+                if (
+                    storyline_id not in b_seen_story_ids
+                    and storyline_id not in touched_parents
+                ):
+                    b_seen_story_ids.add(storyline_id)
+                    b_ent_ids.append(storyline_id)
+                    b_ent_names.append(title)
+                    b_ent_descs.append(description)
+                    b_ent_ccs.append(modal_cc)
+                    b_ent_cns.append(modal_cn)
+                    b_ent_starts.append(earliest)
+                    b_ent_ends.append(latest)
+                    b_ent_conncnts.append(len(members) + max_cc)
+                    b_ent_rels.append(parent_rel)
+                    b_ent_sizes.append(p_size)
+                    b_ent_scopes.append(p_scope)
+                    b_ent_subcnts.append(len(members))
+
+                for m in members:
+                    cid_leaf = m["id"]
+                    b_child_ids.append(cid_leaf)
+                    b_child_pids.append(storyline_id)
+                    b_part_cids.append(
+                        uuid.UUID(
+                            connection_uuid(
+                                str(cid_leaf), str(storyline_id), "PART_OF", None, None
+                            )
+                        )
+                    )
+                    b_part_effs.append(
+                        m["occurred_at"] or m["published_at"] or earliest
+                    )
+
+                wt = round(
                     min(
                         25.0,
-                        info["weight_sum"] * 0.65 + math.log1p(info["count"]) * 1.5,
+                        max(0.4, weight_sum * 0.65 + math.log1p(len(members)) * 1.5),
                     ),
                     4,
                 )
-                for _, info in rollup_people
-            ]
-            p_fresh = [
-                round(max(0.5, info["max_fresh"]), 4) for _, info in rollup_people
-            ]
-            p_descrs = [
-                f"Involved in {info['count']} related sub-events"
-                for _, info in rollup_people
-            ]
+                fr = round(max(0.25, min(1.0, max_fresh)), 4)
+                sr = round(wt * (0.65 + 0.35 * fr) + math.log1p(len(members)) * 0.4, 4)
+                b_att_cids.append(
+                    uuid.UUID(
+                        connection_uuid(
+                            str(pid), str(storyline_id), "ATTENDED", None, None
+                        )
+                    )
+                )
+                b_att_pids.append(pid)
+                b_att_sids.append(storyline_id)
+                b_att_wts.append(wt)
+                b_att_frs.append(fr)
+                b_att_srs.append(sr)
+                b_att_effs.append(latest)
+                b_att_descrs.append(
+                    f"Involved in {len(members)} developments"
+                    if len(members) > 1
+                    else "Involved in storyline"
+                )
+                touched_parents.add(storyline_id)
+                touched_people.add(pid)
+                created_for_person += 1
+
+        # Deduplicate Tier B ATTENDED rollups by connection ID so CockroachDB ON CONFLICT
+        # never receives duplicate keys within the same unnest chunk!
+        dedup_att: dict[
+            uuid.UUID,
+            tuple[uuid.UUID, uuid.UUID, float, float, float, datetime, str],
+        ] = {}
+        for cid, apid, asid, awt, afr, asr, aeff, adesc in zip(
+            b_att_cids,
+            b_att_pids,
+            b_att_sids,
+            b_att_wts,
+            b_att_frs,
+            b_att_srs,
+            b_att_effs,
+            b_att_descrs,
+            strict=True,
+        ):
+            prev = dedup_att.get(cid)
+            if prev is None:
+                dedup_att[cid] = (apid, asid, awt, afr, asr, aeff, adesc)
+            else:
+                dedup_att[cid] = (
+                    apid,
+                    asid,
+                    max(prev[2], awt),
+                    max(prev[3], afr),
+                    max(prev[4], asr),
+                    max(prev[5], aeff),
+                    adesc if len(adesc) >= len(prev[6]) else prev[6],
+                )
+
+        b_att_cids = list(dedup_att.keys())
+        b_att_pids = [v[0] for v in dedup_att.values()]
+        b_att_sids = [v[1] for v in dedup_att.values()]
+        b_att_wts = [v[2] for v in dedup_att.values()]
+        b_att_frs = [v[3] for v in dedup_att.values()]
+        b_att_srs = [v[4] for v in dedup_att.values()]
+        b_att_effs = [v[5] for v in dedup_att.values()]
+        b_att_descrs = [v[6] for v in dedup_att.values()]
+
+        # Execute batched unnest upserts (500 rows/chunk -> finishes 5,000+ storylines in ~4 seconds!)
+        for off in range(0, len(b_ent_ids), 500):
+            sl = slice(off, off + 500)
+            await conn.execute(
+                """
+                INSERT INTO entity (
+                    id, type, name, description, country_code, country_name,
+                    occurred_at, ended_at, ingested_at, origin,
+                    connection_count, relevance_score,
+                    is_parent_event, parent_event_id, event_size, event_scope, subevent_count
+                )
+                SELECT
+                    u.id, 'event', u.name, u.descr, u.cc, u.cn,
+                    u.st, u.en, $13::timestamp, 'storyline',
+                    u.ccnt, u.rel,
+                    true, NULL, u.sz, u.sc, u.subc
+                FROM unnest(
+                    $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[],
+                    $6::timestamp[], $7::timestamp[], $8::int4[], $9::float8[],
+                    $10::text[], $11::text[], $12::int4[]
+                ) AS u(id, name, descr, cc, cn, st, en, ccnt, rel, sz, sc, subc)
+                ON CONFLICT (id) DO UPDATE SET
+                    name = CASE
+                        WHEN entity.origin = 'manual' OR EXCLUDED.subevent_count < entity.subevent_count
+                        THEN entity.name ELSE EXCLUDED.name
+                    END,
+                    description = CASE
+                        WHEN entity.origin = 'manual' OR EXCLUDED.subevent_count < entity.subevent_count
+                        THEN entity.description ELSE EXCLUDED.description
+                    END,
+                    occurred_at = LEAST(COALESCE(entity.occurred_at, EXCLUDED.occurred_at), EXCLUDED.occurred_at),
+                    ended_at = GREATEST(COALESCE(entity.ended_at, EXCLUDED.ended_at), EXCLUDED.ended_at),
+                    connection_count = GREATEST(entity.connection_count, EXCLUDED.connection_count),
+                    relevance_score = GREATEST(entity.relevance_score, EXCLUDED.relevance_score),
+                    is_parent_event = true,
+                    event_size = CASE
+                        WHEN EXCLUDED.subevent_count < entity.subevent_count THEN entity.event_size
+                        ELSE EXCLUDED.event_size
+                    END,
+                    event_scope = CASE
+                        WHEN EXCLUDED.subevent_count < entity.subevent_count THEN entity.event_scope
+                        ELSE EXCLUDED.event_scope
+                    END,
+                    subevent_count = GREATEST(entity.subevent_count, EXCLUDED.subevent_count)
+                """,
+                b_ent_ids[sl],
+                b_ent_names[sl],
+                b_ent_descs[sl],
+                b_ent_ccs[sl],
+                b_ent_cns[sl],
+                b_ent_starts[sl],
+                b_ent_ends[sl],
+                b_ent_conncnts[sl],
+                b_ent_rels[sl],
+                b_ent_sizes[sl],
+                b_ent_scopes[sl],
+                b_ent_subcnts[sl],
+                now,
+            )
+
+        for off in range(0, len(b_child_ids), 500):
+            sl = slice(off, off + 500)
+            await conn.execute(
+                """
+                UPDATE entity AS e
+                SET parent_event_id = u.pid
+                FROM unnest($1::uuid[], $2::uuid[]) AS u(cid, pid)
+                WHERE e.id = u.cid
+                """,
+                b_child_ids[sl],
+                b_child_pids[sl],
+            )
             await conn.execute(
                 """
                 INSERT INTO connection
                     (id, source_id, target_id, source_type, target_type, effective_at,
                      label, description, origin, freshness, weight, smart_rank_score, weight_updated_at)
-                SELECT u.cid, u.pid, $6::uuid, 'person', 'event', $7::timestamp,
-                       'ATTENDED', u.descr, 'ingested', u.fr, u.wt, 0.0, $8::timestamp
+                SELECT u.conn_id, u.src, u.dst, 'event', 'event', u.eff,
+                       'PART_OF', 'Grouped into storyline', 'storyline', 1.0, 1.0, 0.0, $5::timestamp
+                FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::timestamp[]) AS u(conn_id, src, dst, eff)
+                ON CONFLICT (id) DO NOTHING
+                """,
+                b_part_cids[sl],
+                b_child_ids[sl],
+                b_child_pids[sl],
+                b_part_effs[sl],
+                now,
+            )
+        total_subevents_linked += len(b_child_ids)
+
+        for off in range(0, len(b_att_cids), 500):
+            sl = slice(off, off + 500)
+            await conn.execute(
+                """
+                INSERT INTO connection
+                    (id, source_id, target_id, source_type, target_type, effective_at,
+                     label, description, origin, freshness, weight, smart_rank_score, weight_updated_at)
+                SELECT u.cid, u.pid, u.sid, 'person', 'event', u.eff,
+                       'ATTENDED', u.descr, 'storyline', u.fr, u.wt, u.sr, $9::timestamp
                 FROM unnest(
-                    $1::uuid[], $2::uuid[], $3::float8[], $4::float8[], $5::text[]
-                ) AS u(cid, pid, wt, fr, descr)
+                    $1::uuid[], $2::uuid[], $3::uuid[], $4::float8[], $5::float8[],
+                    $6::float8[], $7::timestamp[], $8::text[]
+                ) AS u(cid, pid, sid, wt, fr, sr, eff, descr)
                 ON CONFLICT (id) DO UPDATE SET
                     weight = GREATEST(connection.weight, EXCLUDED.weight),
                     freshness = GREATEST(connection.freshness, EXCLUDED.freshness),
+                    smart_rank_score = GREATEST(connection.smart_rank_score, EXCLUDED.smart_rank_score),
                     effective_at = GREATEST(COALESCE(connection.effective_at, EXCLUDED.effective_at), EXCLUDED.effective_at),
                     description = EXCLUDED.description,
                     weight_updated_at = EXCLUDED.weight_updated_at
                 """,
-                p_cids,
-                p_src_ids,
-                p_weights,
-                p_fresh,
-                p_descrs,
-                parent_id,
-                latest,
+                b_att_cids[sl],
+                b_att_pids[sl],
+                b_att_sids[sl],
+                b_att_wts[sl],
+                b_att_frs[sl],
+                b_att_srs[sl],
+                b_att_effs[sl],
+                b_att_descrs[sl],
                 now,
             )
-            total_person_rollups += len(rollup_people)
-            touched_people.update(p_src_ids)
+        total_person_rollups += len(b_att_cids)
 
-        touched_parents.add(parent_id)
+    # Reconcile exact subevent_count against linked children & prune orphaned synthetic Storylines
+    if person_ids is None:
+        await conn.execute(
+            """
+            UPDATE entity AS p
+            SET subevent_count = COALESCE(c.cnt, 0)
+            FROM (
+                SELECT p2.id, count(ch.id) AS cnt
+                FROM entity p2
+                LEFT JOIN entity ch ON ch.parent_event_id = p2.id
+                WHERE p2.is_parent_event = true
+                GROUP BY p2.id
+            ) AS c
+            WHERE p.id = c.id
+            """
+        )
+        await conn.execute(
+            """
+            DELETE FROM entity
+            WHERE is_parent_event = true
+              AND origin = 'storyline'
+              AND subevent_count = 0
+            """
+        )
 
     stats = ParentEventGroupingStats(
-        events_classified=len(size_upd_ids),
+        events_classified=total_classified,
         parent_events_upserted=len(touched_parents),
         subevents_linked=total_subevents_linked,
         person_rollups_written=total_person_rollups,

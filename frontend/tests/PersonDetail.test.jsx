@@ -104,10 +104,10 @@ describe('PersonDetailPage', () => {
       screen.queryByRole('button', { name: /share/i })
     ).not.toBeInTheDocument();
 
-    // Verify backend DB-paginated connections endpoint defaults to big Events with smart sorting
+    // Verify backend DB-paginated connections endpoint defaults to Storylines only with smart sorting
     expect(global.fetch).toHaveBeenCalledWith(
       expect.stringContaining(
-        '/api/persons/p-1/connections?page=1&page_size=15&entity_type=event&sort=smart&major_only=true&include_sources=false'
+        '/api/persons/p-1/connections?page=1&page_size=15&entity_type=event&sort=smart&storylines_only=true&include_sources=false'
       ),
       expect.any(Object)
     );
@@ -241,20 +241,6 @@ describe('PersonDetailPage', () => {
     }
   });
 
-  it('links event name and navigates to event details when clicking event tile', async () => {
-    const user = userEvent.setup();
-    render(<PersonDetailPage />);
-
-    const eventLink = await screen.findByRole('link', {
-      name: 'European Council Summit 2025',
-    });
-    expect(eventLink).toHaveAttribute('href', '/event?id=e-1&from_person=p-1');
-
-    // Clicking the event description area inside the tile navigates to the event page
-    await user.click(screen.getByText('Meeting of EU heads of state.'));
-    expect(mockPush).toHaveBeenCalledWith('/event?id=e-1&from_person=p-1');
-  });
-
   it('displays Fiction badge when person is marked is_fictional', async () => {
     vi.stubGlobal(
       'fetch',
@@ -289,7 +275,7 @@ describe('PersonDetailPage', () => {
     });
   });
 
-  it('shows Storyline badge and dynamically unwraps sub-events when clicking the right-hand expand button', async () => {
+  it('unwraps storyline events on tile click and shows a simple Details button to open the storyline page', async () => {
     const user = userEvent.setup();
     vi.stubGlobal(
       'fetch',
@@ -306,10 +292,10 @@ describe('PersonDetailPage', () => {
                     id: 'c-story-1',
                     label: 'ATTENDED',
                     counterpart_id: 'story-1',
-                    counterpart_name: 'US Military Strikes on Cuba',
+                    counterpart_name: 'US–Cuba Military Strikes',
                     counterpart_type: 'event',
                     counterpart_description:
-                      'Major global event grouping 12 related developments.',
+                      'Major global storyline covering 12 developments across 6 countries.',
                     counterpart_is_parent_event: true,
                     counterpart_event_size: 'major',
                     counterpart_event_scope: 'global',
@@ -361,20 +347,20 @@ describe('PersonDetailPage', () => {
     render(<PersonDetailPage />);
 
     await waitFor(() => {
-      expect(screen.getByText('Storyline')).toBeInTheDocument();
+      expect(screen.getByText('US–Cuba Military Strikes')).toBeInTheDocument();
       expect(screen.getByText('Major · Global · 12 events')).toBeInTheDocument();
     });
 
-    // Sub-events are NOT fetched until user clicks the expand button
+    // Sub-events are NOT fetched and Details button is NOT shown until unwrapped
     expect(
       global.fetch.mock.calls.some(([u]) => String(u).includes('/subevents'))
     ).toBe(false);
+    expect(
+      screen.queryByRole('link', { name: 'Details' })
+    ).not.toBeInTheDocument();
 
-    const expandBtn = screen.getByRole('button', {
-      name: /Expand US Military Strikes on Cuba/i,
-    });
-    expect(expandBtn).toHaveAttribute('aria-expanded', 'false');
-    await user.click(expandBtn);
+    // Clicking anywhere on the Storyline tile unwraps its events without navigating away
+    await user.click(screen.getByText('US–Cuba Military Strikes'));
 
     await waitFor(() => {
       expect(
@@ -389,18 +375,21 @@ describe('PersonDetailPage', () => {
       ),
       expect.any(Object)
     );
+    // Simple Details button opens the full Storyline page
+    expect(screen.getByRole('link', { name: 'Details' })).toHaveAttribute(
+      'href',
+      '/event?id=story-1&from_person=p-1'
+    );
     expect(mockPush).not.toHaveBeenCalled();
 
-    // Collapsing hides the drawer
+    // Clicking the right-edge full-height arrow button collapses the unwrapped drawer
     await user.click(
       screen.getByRole('button', {
-        name: /Collapse US Military Strikes on Cuba/i,
+        name: /Collapse US–Cuba Military Strikes/i,
       })
     );
     expect(
-      screen.queryByRole('link', {
-        name: 'World leaders condemn US strike on Cuba',
-      })
+      screen.queryByRole('link', { name: 'Details' })
     ).not.toBeInTheDocument();
   });
 });

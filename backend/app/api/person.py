@@ -166,7 +166,13 @@ async def read_person_connections(
     major_only: Annotated[
         bool,
         Query(
-            description="When entity_type='event', return top-level storylines and big events only (hiding folded sub-events and minor noise)"
+            description="When entity_type='event', return top-level storylines and big events only"
+        ),
+    ] = False,
+    storylines_only: Annotated[
+        bool,
+        Query(
+            description="When entity_type='event', return artificial Storyline entities only (is_parent_event=true)"
         ),
     ] = False,
     page: int = Query(default=1, ge=1, description="1-based page number"),
@@ -181,6 +187,7 @@ async def read_person_connections(
         include_sources=include_sources,
         event_sort=sort if entity_type == EntityType.event else None,
         major_events_only=major_only and entity_type == EntityType.event,
+        storylines_only=storylines_only and entity_type == EntityType.event,
         page=page,
         page_size=page_size,
     )

@@ -128,6 +128,14 @@ ingestion:
     model: "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
     threads: "2"
     apiBase: ""
+  storylineLlm:
+    # Pluggable Storyline headline/summary LLM: heuristic (default) | ollama | llamacpp | openai | gemini | anthropic
+    provider: "heuristic"
+    model: "qwen2.5:0.5b"
+    apiBase: ""
+    maxCallsPerRun: "60"
+    minSubevents: "3"
+    threads: "2"
   resources:
     requests:
       cpu: 100m

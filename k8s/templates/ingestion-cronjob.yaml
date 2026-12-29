@@ -41,6 +41,9 @@ spec:
           automountServiceAccountToken: false
           securityContext:
             runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
             seccompProfile:
               type: RuntimeDefault
           restartPolicy: OnFailure
@@ -99,6 +102,20 @@ spec:
               - name: CAATCH_EMBEDDING_API_BASE
                 value: {{ .Values.ingestion.embeddings.apiBase | quote }}
               {{- end }}
+              - name: CAATCH_STORYLINE_LLM_PROVIDER
+                value: {{ .Values.ingestion.storylineLlm.provider | quote }}
+              - name: CAATCH_STORYLINE_LLM_MODEL
+                value: {{ .Values.ingestion.storylineLlm.model | quote }}
+              - name: CAATCH_STORYLINE_LLM_MAX_CALLS
+                value: {{ .Values.ingestion.storylineLlm.maxCallsPerRun | quote }}
+              - name: CAATCH_STORYLINE_LLM_MIN_SUBEVENTS
+                value: {{ .Values.ingestion.storylineLlm.minSubevents | quote }}
+              - name: CAATCH_STORYLINE_LLM_THREADS
+                value: {{ .Values.ingestion.storylineLlm.threads | quote }}
+              {{- if .Values.ingestion.storylineLlm.apiBase }}
+              - name: CAATCH_STORYLINE_LLM_API_BASE
+                value: {{ .Values.ingestion.storylineLlm.apiBase | quote }}
+              {{- end }}
             resources:
               {{- toYaml .Values.ingestion.resources | nindent 14 }}
             securityContext:
@@ -148,6 +165,9 @@ spec:
           automountServiceAccountToken: false
           securityContext:
             runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
             seccompProfile:
               type: RuntimeDefault
           restartPolicy: OnFailure
@@ -179,6 +199,20 @@ spec:
               {{- if .Values.ingestion.embeddings.apiBase }}
               - name: CAATCH_EMBEDDING_API_BASE
                 value: {{ .Values.ingestion.embeddings.apiBase | quote }}
+              {{- end }}
+              - name: CAATCH_STORYLINE_LLM_PROVIDER
+                value: {{ .Values.ingestion.storylineLlm.provider | quote }}
+              - name: CAATCH_STORYLINE_LLM_MODEL
+                value: {{ .Values.ingestion.storylineLlm.model | quote }}
+              - name: CAATCH_STORYLINE_LLM_MAX_CALLS
+                value: {{ .Values.ingestion.storylineLlm.maxCallsPerRun | quote }}
+              - name: CAATCH_STORYLINE_LLM_MIN_SUBEVENTS
+                value: {{ .Values.ingestion.storylineLlm.minSubevents | quote }}
+              - name: CAATCH_STORYLINE_LLM_THREADS
+                value: {{ .Values.ingestion.storylineLlm.threads | quote }}
+              {{- if .Values.ingestion.storylineLlm.apiBase }}
+              - name: CAATCH_STORYLINE_LLM_API_BASE
+                value: {{ .Values.ingestion.storylineLlm.apiBase | quote }}
               {{- end }}
             resources:
               {{- toYaml .Values.ingestion.resources | nindent 14 }}
@@ -229,6 +263,9 @@ spec:
           automountServiceAccountToken: false
           securityContext:
             runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
             seccompProfile:
               type: RuntimeDefault
           restartPolicy: OnFailure
@@ -258,6 +295,20 @@ spec:
               {{- if .Values.ingestion.embeddings.apiBase }}
               - name: CAATCH_EMBEDDING_API_BASE
                 value: {{ .Values.ingestion.embeddings.apiBase | quote }}
+              {{- end }}
+              - name: CAATCH_STORYLINE_LLM_PROVIDER
+                value: {{ .Values.ingestion.storylineLlm.provider | quote }}
+              - name: CAATCH_STORYLINE_LLM_MODEL
+                value: {{ .Values.ingestion.storylineLlm.model | quote }}
+              - name: CAATCH_STORYLINE_LLM_MAX_CALLS
+                value: {{ .Values.ingestion.storylineLlm.maxCallsPerRun | quote }}
+              - name: CAATCH_STORYLINE_LLM_MIN_SUBEVENTS
+                value: {{ .Values.ingestion.storylineLlm.minSubevents | quote }}
+              - name: CAATCH_STORYLINE_LLM_THREADS
+                value: {{ .Values.ingestion.storylineLlm.threads | quote }}
+              {{- if .Values.ingestion.storylineLlm.apiBase }}
+              - name: CAATCH_STORYLINE_LLM_API_BASE
+                value: {{ .Values.ingestion.storylineLlm.apiBase | quote }}
               {{- end }}
             resources:
               {{- toYaml .Values.ingestion.resources | nindent 14 }}
@@ -308,6 +359,9 @@ spec:
           automountServiceAccountToken: false
           securityContext:
             runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
             seccompProfile:
               type: RuntimeDefault
           restartPolicy: OnFailure
@@ -378,6 +432,9 @@ spec:
           automountServiceAccountToken: false
           securityContext:
             runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
             seccompProfile:
               type: RuntimeDefault
           restartPolicy: OnFailure
@@ -448,6 +505,9 @@ spec:
           automountServiceAccountToken: false
           securityContext:
             runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
             seccompProfile:
               type: RuntimeDefault
           restartPolicy: OnFailure
@@ -518,6 +578,9 @@ spec:
           automountServiceAccountToken: false
           securityContext:
             runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
             seccompProfile:
               type: RuntimeDefault
           restartPolicy: OnFailure
@@ -586,6 +649,9 @@ spec:
           automountServiceAccountToken: false
           securityContext:
             runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
             seccompProfile:
               type: RuntimeDefault
           restartPolicy: OnFailure
@@ -655,6 +721,9 @@ spec:
           automountServiceAccountToken: false
           securityContext:
             runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
             seccompProfile:
               type: RuntimeDefault
           restartPolicy: OnFailure
@@ -686,6 +755,20 @@ spec:
               {{- if .Values.ingestion.embeddings.apiBase }}
               - name: CAATCH_EMBEDDING_API_BASE
                 value: {{ .Values.ingestion.embeddings.apiBase | quote }}
+              {{- end }}
+              - name: CAATCH_STORYLINE_LLM_PROVIDER
+                value: {{ .Values.ingestion.storylineLlm.provider | quote }}
+              - name: CAATCH_STORYLINE_LLM_MODEL
+                value: {{ .Values.ingestion.storylineLlm.model | quote }}
+              - name: CAATCH_STORYLINE_LLM_MAX_CALLS
+                value: {{ .Values.ingestion.storylineLlm.maxCallsPerRun | quote }}
+              - name: CAATCH_STORYLINE_LLM_MIN_SUBEVENTS
+                value: {{ .Values.ingestion.storylineLlm.minSubevents | quote }}
+              - name: CAATCH_STORYLINE_LLM_THREADS
+                value: {{ .Values.ingestion.storylineLlm.threads | quote }}
+              {{- if .Values.ingestion.storylineLlm.apiBase }}
+              - name: CAATCH_STORYLINE_LLM_API_BASE
+                value: {{ .Values.ingestion.storylineLlm.apiBase | quote }}
               {{- end }}
             resources:
               requests:
@@ -728,6 +811,9 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
       containers:

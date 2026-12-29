@@ -42,6 +42,7 @@ from caatch_ingestion.embeddings import (
 )
 from caatch_ingestion.ids import connection_uuid
 from caatch_ingestion.parent_events import group_parent_events_sql
+from caatch_ingestion.storyline_llm import StorylineLLMConfig
 
 PUB_VECTOR_DIM = DEFAULT_EMBEDDING_DIM
 
@@ -1394,7 +1395,10 @@ async def run_ingestion_precompute(
     limit_event_projections: int = 2000,
     limit_person_projections: int = 3000,
     group_parent_events: bool = True,
-    min_parent_subevents: int = 10,
+    min_parent_subevents: int = 3,
+    max_people_storylines: int = 600,
+    rebuild_storylines: bool = False,
+    storyline_llm_config: StorylineLLMConfig | None = None,
     embedder: EmbeddingProvider | None = None,
 ) -> PrecomputeStats:
     """Execute one offline/nearline precomputation pass directly from `caatch-ingestion`."""
@@ -1490,13 +1494,17 @@ async def run_ingestion_precompute(
         events_classified = 0
         parent_events_upserted = 0
         subevents_grouped = 0
-        if group_parent_events and cluster_unembedded:
+        if group_parent_events and (cluster_unembedded or queued_person_ids or queued_event_ids):
             enc_for_parents = embedder or get_default_embedder()
             p_stats, p_touched_events, p_touched_people = await group_parent_events_sql(
                 conn,
                 event_vector_version=enc_for_parents.event_vector_version,
-                lookback_hours=max(lookback_hours, 120.0),
+                lookback_hours=max(lookback_hours, 168.0),
                 min_parent_subevents=min_parent_subevents,
+                max_people_storylines=max_people_storylines if cluster_unembedded else 0,
+                person_ids=list(queued_person_ids) if (not cluster_unembedded and queued_person_ids) else None,
+                rebuild_storylines=rebuild_storylines and cluster_unembedded,
+                llm_config=storyline_llm_config,
             )
             events_classified = p_stats.events_classified
             parent_events_upserted = p_stats.parent_events_upserted

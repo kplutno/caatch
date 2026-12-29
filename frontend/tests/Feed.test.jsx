@@ -36,6 +36,8 @@ const PAGE_1_RESPONSE = {
           counterpart_type: 'event',
           counterpart_occurred_at: '1945-02-04T00:00:00',
           counterpart_ended_at: '1945-02-11T00:00:00',
+          counterpart_is_parent_event: true,
+          counterpart_subevent_count: 42,
           freshness: 0.72,
           weight: 1.08,
           is_ongoing: false,
@@ -192,6 +194,10 @@ describe('catch PeopleFeedPage', () => {
       'Prime Minister of the United Kingdom.'
     );
     expect(personTileLink).toHaveTextContent('Yalta Conference');
+    // Main people page must NOT indicate whether an event is a Storyline or show subevent count
+    expect(screen.queryByText('Storyline')).not.toBeInTheDocument();
+    expect(screen.queryByText('Parent')).not.toBeInTheDocument();
+    expect(screen.queryByText('(42)')).not.toBeInTheDocument();
 
     // Vertical list shows up to 3 past events only (4th event & org hidden)
     const eventList = screen.getByRole('list', {

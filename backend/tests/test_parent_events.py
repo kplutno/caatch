@@ -255,7 +255,15 @@ async def test_parent_event_subevents_mention_rollup_and_person_collapse(
     assert str(minor_ev.id) not in major_ids
     assert str(sub1.id) not in major_ids
 
-    # 7. Dynamic unwrap /subevents?person_id=... returns that person's sub-events for the storyline
+    # 7. storylines_only=true returns ONLY Storyline entities (excluding standalone leaf events)
+    r_storylines = await client.get(
+        f"/api/persons/{person.id}/connections?entity_type=event&sort=smart&storylines_only=true"
+    )
+    assert r_storylines.status_code == 200
+    storyline_ids = [item["counterpart_id"] for item in r_storylines.json()["items"]]
+    assert storyline_ids == [str(parent.id)]
+
+    # 8. Dynamic unwrap /subevents?person_id=... returns that person's sub-events for the storyline
     r_subs_person = await client.get(
         f"/api/events/{parent.id}/subevents?person_id={person.id}"
     )

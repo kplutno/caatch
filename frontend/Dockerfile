@@ -28,7 +28,7 @@ RUN addgroup --system --gid 10001 caatch \
 COPY --from=builder --chown=caatch:caatch /app/.next/standalone ./
 COPY --from=builder --chown=caatch:caatch /app/.next/static ./.next/static
 
-USER caatch
+USER 10001
 
 EXPOSE 3000
 ENV PORT=3000

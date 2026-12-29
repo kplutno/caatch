@@ -17,8 +17,8 @@ COPY alembic.ini ./alembic.ini
 COPY ./migrations ./migrations
 COPY ./app ./app
 
-RUN useradd --create-home --uid 10001 caatch && chown -R caatch:caatch /app
-USER caatch
+RUN useradd --create-home --uid 10001 caatch && chown -R 10001:10001 /app
+USER 10001
 
 EXPOSE 8000
 

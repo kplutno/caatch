@@ -25,8 +25,8 @@ RUN poetry install --only main
 RUN mkdir -p /app/.fastembed_cache \
     && python -c "from caatch_ingestion.embeddings import PretrainedMultilingualEmbedder; dim = PretrainedMultilingualEmbedder().warm_up(); print(f'Warmed pretrained multilingual model (dim={dim})')"
 
-RUN useradd --create-home --uid 10001 caatch && mkdir -p /data && chown -R caatch:caatch /app /data
-USER caatch
+RUN useradd --create-home --uid 10001 caatch && mkdir -p /data && chown -R 10001:10001 /app /data
+USER 10001
 
 VOLUME ["/data"]
 ENTRYPOINT ["caatch-ingest", "--data-dir", "/data"]
