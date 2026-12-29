@@ -16,6 +16,7 @@ from caatch_ingestion.parent_events import (
     classify_event_size,
     cluster_active_events_to_parents,
     cluster_person_leaf_events_lexical,
+    cluster_person_leaf_events_multilingual,
     is_non_event_noise,
     synthesize_storyline_title,
 )
@@ -197,3 +198,94 @@ def test_multilingual_clusters_never_leak_foreign_stopwords_or_broken_unicode() 
     for bad in ("Der", "Und", "Auf", "Den"):
         assert bad not in de_title.split()
     assert len(de_title.split()) >= 2
+
+
+def test_cross_lingual_articles_in_european_languages_group_into_same_storyline() -> None:
+    """Polish, German, French, Spanish, Swedish, Serbian, and English Cuba strike articles unify into ONE Storyline."""
+    now = datetime(2026, 12, 29, 12, 0, 0)
+    multilingual_cuba = [
+        ("US strikes Cuba in major military escalation", "United States launched strikes on Cuba.", "US"),
+        ("World leaders condemn US military strikes on Cuba", "Global backlash over US strikes.", "GB"),
+        ('Kaczyński broni decyzji Trumpa. "Likwidacja reżimu jest uzasadniona"', "Jarosław Kaczyński skomentował atak USA na Kubę.", "PL"),
+        ("Atak na Kubę oczami Jarosława Kaczyńskiego", "Atak USA na Kubę budzi emocje w Polsce.", "PL"),
+        ("Trump ujawnia zdjęcia po ataku na Kubę. Eksperci mają wątpliwości", "Nowe informacje po amerykańskim ataku na Kubę.", "PL"),
+        ("Reisewarnung Kuba: Auswärtiges Amt reagiert nach US-Luftangriff", "Bundesregierung warnt nach Angriff auf Kuba.", "DE"),
+        ("El gobierno de Cuba condena los ataques militares de Estados Unidos", "Reacciones internacionales tras los ataques en Cuba.", "ES"),
+        ("Frappes américaines à Cuba : les dirigeants européens dénoncent l'escalade", "Vives réactions en Europe après les frappes à Cuba.", "FR"),
+        ("USA attackerade Kuba – det här vet vi nu", "Svenska reaktioner på USA:s attack mot Kuba.", "SE"),
+        ("Uživo Napad SAD na Kubu: sednica SB UN", "Međunarodne reakcije na američki napad na Kubu.", "RS"),
+    ]
+    unrelated = [
+        ("Sławomir Mentzen wyklucza rząd z Tuskiem i krytykuje Kaczyńskiego", "Polska polityka krajowa i koalicja.", "PL"),
+        ("Europäische Zentralbank belässt Leitzinsen unverändert in Frankfurt", "Geldpolitik der EZB.", "DE"),
+        ("El gobierno de España aprueba nueva ley de vivienda en el Congreso", "Debate parlamentario en Madrid.", "ES"),
+    ]
+
+    events = [
+        {
+            "id": f"ev-{idx}",
+            "name": title,
+            "description": desc,
+            "country_code": cc,
+            "occurred_at": now - timedelta(hours=idx),
+        }
+        for idx, (title, desc, cc) in enumerate([*multilingual_cuba, *unrelated])
+    ]
+
+    embedder = PretrainedMultilingualEmbedder(
+        EmbeddingConfig(model_name=DEFAULT_EMBEDDING_MODEL, backend="fastembed")
+    )
+    texts = [
+        format_embedding_text(title=e["name"], description=e["description"], country_code=e["country_code"])
+        for e in events
+    ]
+    vecs = np.asarray(embedder.embed_texts(texts), dtype=np.float32)
+
+    clusters = cluster_active_events_to_parents(events, vecs, min_subevents=3)
+    assert len(clusters) == 1, f"Expected 1 unified cross-lingual Storyline, got {clusters}"
+    cuba_cluster = set(clusters[0])
+    # All 10 multilingual Cuba articles (including Polish, German, French, Spanish, Swedish, Serbian, English) merge!
+    for i in range(len(multilingual_cuba)):
+        assert i in cuba_cluster, f"Missed cross-lingual article {i}: {events[i]['name']}"
+    # None of the unrelated Polish/German/Spanish articles leak into the Cuba Storyline!
+    for j in range(len(multilingual_cuba), len(events)):
+        assert j not in cuba_cluster, f"Unrelated article leaked: {events[j]['name']}"
+
+    # Tier B multilingual person grouping also unites Polish + English + German articles on the same story
+    person_evs = [
+        {
+            "id": "p-pl",
+            "name": "Tusk przedstawił dowody na rosyjskie pochodzenie drona w Polsce",
+            "country_code": "PL",
+            "occurred_at": now - timedelta(hours=2),
+        },
+        {
+            "id": "p-en",
+            "name": "Donald Tusk presents evidence that drone crashing in Poland was Russian",
+            "country_code": "GB",
+            "occurred_at": now - timedelta(hours=1),
+        },
+        {
+            "id": "p-de",
+            "name": "Polens Regierungschef Tusk legt Beweise zu russischer Drohne vor",
+            "country_code": "DE",
+            "occurred_at": now - timedelta(hours=3),
+        },
+        {
+            "id": "p-other",
+            "name": "Warsaw marathon attracts record number of runners",
+            "country_code": "PL",
+            "occurred_at": now - timedelta(hours=2),
+        },
+    ]
+    p_vecs_raw = embedder.embed_texts(
+        [format_embedding_text(title=e["name"]) for e in person_evs]
+    )
+    p_vecs = {
+        e["id"]: np.asarray(v, dtype=np.float32)
+        for e, v in zip(person_evs, p_vecs_raw, strict=True)
+    }
+    p_groups = cluster_person_leaf_events_multilingual(person_evs, p_vecs)
+    grouped_sets = [set(g) for g in p_groups]
+    assert {0, 1, 2} in grouped_sets
+    assert {3} in grouped_sets

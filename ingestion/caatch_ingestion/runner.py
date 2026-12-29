@@ -425,9 +425,11 @@ async def run_backfill(
                     drain_queue=True,
                     cluster_unembedded=True,
                     lookback_hours=72.0,
-                    max_publications=1000,
-                    limit_event_projections=500,
-                    limit_person_projections=500,
+                    max_publications=500,
+                    max_events_to_embed=400,
+                    max_people_storylines=100,
+                    limit_event_projections=250,
+                    limit_person_projections=250,
                 )
                 logger.info(
                     "In-ingestion precompute complete: pubs_emb=%d links=%d ev_proj=%d person_proj=%d (%.1fms)",
@@ -644,9 +646,11 @@ async def run_stream_cycle(
                     drain_queue=True,
                     cluster_unembedded=True,
                     lookback_hours=72.0,
-                    max_publications=1000,
-                    limit_event_projections=500,
-                    limit_person_projections=500,
+                    max_publications=500,
+                    max_events_to_embed=400,
+                    max_people_storylines=100,
+                    limit_event_projections=250,
+                    limit_person_projections=250,
                 )
                 logger.info(
                     "In-ingestion precompute complete: pubs_emb=%d links=%d ev_proj=%d person_proj=%d (%.1fms)",

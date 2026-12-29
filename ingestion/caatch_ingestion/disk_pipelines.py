@@ -36,7 +36,7 @@ from caatch_ingestion.parent_events import (
     classify_event_scope,
     classify_event_size,
     cluster_active_events_to_parents,
-    cluster_person_leaf_events_lexical,
+    cluster_person_leaf_events_multilingual,
     synthesize_storyline_title,
 )
 from caatch_ingestion.snapshot import (
@@ -1240,7 +1240,14 @@ async def run_precompute_on_disk(
                 if not evs:
                     continue
                 pname = person_names[pid]
-                for grp in cluster_person_leaf_events_lexical(evs)[:8]:
+                for grp in cluster_person_leaf_events_multilingual(
+                    evs,
+                    {
+                        str(e["id"]): np.asarray(existing_vecs[str(e["id"])], dtype=np.float32)
+                        for e in evs
+                        if str(e["id"]) in existing_vecs
+                    },
+                )[:8]:
                     members = [evs[i] for i in grp if str(evs[i]["id"]) not in child_to_parent]
                     if not members:
                         continue

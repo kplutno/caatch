@@ -80,7 +80,12 @@ def format_embedding_text(
     country_code: str | None = None,
     max_chars: int = 420,
 ) -> str:
-    """Format an entity headline + lead excerpt into compact text for embedding models."""
+    """Format an entity headline + lead excerpt into compact text for multilingual embeddings.
+
+    Intentionally avoids prepending `[CC]` country codes to non-empty headlines so articles
+    covering the same story across languages (Polish, German, Spanish, French, English, etc.)
+    align purely by semantic topic rather than clustering by publishing country.
+    """
     parts: list[str] = []
     clean_title = _WS_RE.sub(" ", (title or "").strip())
     if clean_title:
@@ -91,10 +96,8 @@ def format_embedding_text(
             clean_desc = clean_desc[:240].rsplit(" ", 1)[0]
         parts.append(clean_desc)
     text = ". ".join(parts)
-    if country_code and len(text) < max_chars - 8:
-        text = (
-            f"[{country_code.upper()}] {text}" if text else f"[{country_code.upper()}]"
-        )
+    if not text and country_code:
+        text = f"[{country_code.upper()}]"
     return text[:max_chars].strip()
 
 

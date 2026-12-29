@@ -35,6 +35,10 @@ from typing import Any
 import asyncpg
 import numpy as np
 
+from caatch_ingestion.embeddings import (
+    EmbeddingProvider,
+    format_embedding_text,
+)
 from caatch_ingestion.ids import connection_uuid
 from caatch_ingestion.storyline_llm import (
     StorylineLLMConfig,
@@ -224,6 +228,16 @@ _CANONICAL_ENTITY_ALIASES: dict[str, str] = {
     "united states": "US",
     "america": "US",
     "american": "US",
+    "amerykanski": "US",
+    "amerykanska": "US",
+    "amerykanskie": "US",
+    "americki": "US",
+    "americaines": "US",
+    "americain": "US",
+    "amerikanska": "US",
+    "eeuu": "US",
+    "eua": "US",
+    "asv": "US",
     "stany zjednoczone": "US",
     "estados unidos": "US",
     "stati uniti": "US",
@@ -231,32 +245,127 @@ _CANONICAL_ENTITY_ALIASES: dict[str, str] = {
     "sad": "US",
     "cuba": "Cuba",
     "kuba": "Cuba",
+    "kuby": "Cuba",
+    "kubie": "Cuba",
+    "kube": "Cuba",
     "kubu": "Cuba",
+    "kubai": "Cuba",
     "cuban": "Cuba",
+    "cubain": "Cuba",
+    "cubaine": "Cuba",
+    "cubano": "Cuba",
+    "cubana": "Cuba",
+    "kubanski": "Cuba",
     "havana": "Cuba",
+    "hawana": "Cuba",
+    "la habana": "Cuba",
     "russia": "Russia",
     "russian": "Russia",
     "rosja": "Russia",
     "rosji": "Russia",
+    "rosje": "Russia",
+    "rosyjski": "Russia",
+    "rosyjska": "Russia",
+    "rosyjskie": "Russia",
     "rusiya": "Russia",
+    "rusia": "Russia",
     "russland": "Russia",
+    "russie": "Russia",
+    "russisch": "Russia",
+    "kremlin": "Russia",
+    "kreml": "Russia",
+    "kremla": "Russia",
     "finland": "Finland",
     "finnish": "Finland",
     "finlandia": "Finland",
+    "finlandii": "Finland",
+    "finlandie": "Finland",
+    "finnland": "Finland",
+    "finlande": "Finland",
     "ukraine": "Ukraine",
     "ukrainian": "Ukraine",
     "ukraina": "Ukraine",
+    "ukrainy": "Ukraine",
+    "ukrainie": "Ukraine",
+    "ucraina": "Ukraine",
+    "ukrainski": "Ukraine",
+    "kijow": "Ukraine",
+    "kyiv": "Ukraine",
+    "kiev": "Ukraine",
     "poland": "Poland",
     "polish": "Poland",
     "polska": "Poland",
     "polski": "Poland",
+    "polsce": "Poland",
+    "polske": "Poland",
+    "polen": "Poland",
+    "pologne": "Poland",
+    "polonia": "Poland",
     "israel": "Israel",
     "israeli": "Israel",
     "izrael": "Israel",
+    "izraela": "Israel",
+    "izraelu": "Israel",
     "turkey": "Turkey",
     "turkish": "Turkey",
     "turcja": "Turkey",
+    "turcji": "Turkey",
     "turkiye": "Turkey",
+    "china": "China",
+    "chinese": "China",
+    "chiny": "China",
+    "chin": "China",
+    "chine": "China",
+    "chinski": "China",
+    "taiwan": "Taiwan",
+    "tajwan": "Taiwan",
+    "tajwanie": "Taiwan",
+    "tajwanu": "Taiwan",
+    "iran": "Iran",
+    "iranian": "Iran",
+    "iranu": "Iran",
+    "iranie": "Iran",
+    "iranski": "Iran",
+    "europe": "Europe",
+    "european": "Europe",
+    "europa": "Europe",
+    "europie": "Europe",
+    "europejski": "Europe",
+    "europejska": "Europe",
+    "europejskich": "Europe",
+    "eu": "EU",
+    "ue": "EU",
+    "nato": "NATO",
+    "otan": "NATO",
+    "uk": "UK",
+    "britain": "UK",
+    "british": "UK",
+    "germany": "Germany",
+    "german": "Germany",
+    "niemcy": "Germany",
+    "niemiec": "Germany",
+    "niemczech": "Germany",
+    "deutschland": "Germany",
+    "allemagne": "Germany",
+    "france": "France",
+    "french": "France",
+    "francja": "France",
+    "francji": "France",
+    "frankreich": "France",
+    "italy": "Italy",
+    "italian": "Italy",
+    "wlochy": "Italy",
+    "wloszech": "Italy",
+    "italia": "Italy",
+    "italien": "Italy",
+    "spain": "Spain",
+    "spanish": "Spain",
+    "hiszpania": "Spain",
+    "hiszpanii": "Spain",
+    "espana": "Spain",
+    "spanien": "Spain",
+    "ireland": "Ireland",
+    "irish": "Ireland",
     "romania": "Romania",
     "romanian": "Romania",
     "rumunia": "Romania",
@@ -277,34 +386,7 @@ _CANONICAL_ENTITY_ALIASES: dict[str, str] = {
     "portugal": "Portugal",
     "portuguese": "Portugal",
     "portugalia": "Portugal",
-    "ucraina": "Ukraine",
-    "ukrainski": "Ukraine",
-    "rusia": "Russia",
-    "rosyjski": "Russia",
     "pennsylvania": "Pennsylvania",
-    "china": "China",
-    "chinese": "China",
-    "chiny": "China",
-    "taiwan": "Taiwan",
-    "iran": "Iran",
-    "iranian": "Iran",
-    "europe": "Europe",
-    "european": "Europe",
-    "eu": "EU",
-    "nato": "NATO",
-    "uk": "UK",
-    "britain": "UK",
-    "british": "UK",
-    "germany": "Germany",
-    "german": "Germany",
-    "france": "France",
-    "french": "France",
-    "italy": "Italy",
-    "italian": "Italy",
-    "spain": "Spain",
-    "spanish": "Spain",
-    "ireland": "Ireland",
-    "irish": "Ireland",
     "california": "California",
     "oregon": "Oregon",
     "sikh temple": "Sikh Temple",
@@ -319,7 +401,6 @@ _CANONICAL_ENTITY_ALIASES: dict[str, str] = {
     "brussels": "Brussels",
     "washington": "Washington",
     "moscow": "Moscow",
-    "kyiv": "Kyiv",
     "slovakia": "Slovakia",
     "hungary": "Hungary",
     "denmark": "Denmark",
@@ -340,13 +421,25 @@ _EVENT_THEME_TAXONOMY: tuple[tuple[str, tuple[str, ...]], ...] = (
             "attack",
             "attacks",
             "attacking",
+            "attackerade",
             "attacco",
             "ataque",
+            "ataques",
             "atak",
+            "ataku",
+            "ataki",
+            "uderzenie",
+            "nalot",
             "angriff",
+            "luftangriff",
+            "militarschlag",
+            "frappe",
             "frappes",
             "napad",
+            "uzbrukumu",
+            "serangan",
             "bombing",
+            "bombardement",
             "offensive",
             "military action",
         ),
@@ -935,9 +1028,26 @@ def _is_truncated_title(title: str | None) -> bool:
     return is_non_event_noise(title)
 
 
+_LATIN_TRANSLIT = str.maketrans(
+    {
+        "ł": "l",
+        "Ł": "l",
+        "đ": "d",
+        "Đ": "d",
+        "ø": "o",
+        "Ø": "o",
+        "ß": "ss",
+        "æ": "ae",
+        "Æ": "ae",
+        "œ": "oe",
+        "Œ": "oe",
+    }
+)
+
+
 def _fold_ascii(text: str) -> str:
     return (
-        unicodedata.normalize("NFKD", text)
+        unicodedata.normalize("NFKD", text.translate(_LATIN_TRANSLIT))
         .encode("ascii", "ignore")
         .decode("ascii")
         .lower()
@@ -966,9 +1076,13 @@ def _format_topic_token(tok: str) -> str:
 
 
 def _extract_geo_entities(text: str) -> list[str]:
-    folded = _fold_ascii(text)
     found: list[str] = []
     seen: set[str] = set()
+    # Preserve case-sensitive uppercase "US" (avoids matching lowercase English pronoun "us")
+    if re.search(r"\b(?:US|U\.S\.A?\.?)\b", text):
+        found.append("US")
+        seen.add("US")
+    folded = _fold_ascii(text)
     # Multi-word aliases first
     for alias, canonical in (
         ("united states", "US"),
@@ -983,10 +1097,10 @@ def _extract_geo_entities(text: str) -> list[str]:
             found.append(canonical)
             seen.add(canonical)
     for tok in re.findall(r"[a-z]+", folded):
-        canonical = _CANONICAL_ENTITY_ALIASES.get(tok)
-        if canonical and canonical not in seen:
-            found.append(canonical)
-            seen.add(canonical)
+        mapped = _CANONICAL_ENTITY_ALIASES.get(tok)
+        if mapped and mapped not in seen:
+            found.append(mapped)
+            seen.add(mapped)
     return found
 
 
@@ -1256,16 +1370,30 @@ def build_parent_description(
     return desc
 
 
+def _event_geo_set(ev: dict[str, Any]) -> set[str]:
+    blob = f"{ev.get('name') or ''} {ev.get('description') or ''}"
+    return set(_extract_geo_entities(blob))
+
+
 def cluster_active_events_to_parents(
     events: Sequence[dict[str, Any]],
     vectors: np.ndarray,
     *,
     min_subevents: int = 3,
-    similarity_threshold: float = 0.70,
-    centroid_merge_threshold: float = 0.75,
+    similarity_threshold: float = 0.66,
+    cross_lingual_threshold: float = 0.58,
+    centroid_merge_threshold: float = 0.72,
+    cross_lingual_merge_threshold: float = 0.60,
+    cross_lingual_absorb_threshold: float = 0.52,
     max_time_gap_hours: float = 96.0,
 ) -> list[list[int]]:
-    """Cluster active leaf events into cohesive Storylines (non-chaining centroid merge)."""
+    """Cluster active leaf events across ALL languages into unified Storylines.
+
+    Combines pretrained 384-dim multilingual cosine similarity with canonical cross-lingual
+    entity grounding (e.g. Polish 'Kuba'/'USA', German 'Kuba'/'US-Luftangriff', Spanish
+    'Cuba'/'EE.UU.', French 'Cuba'/'américaines', English 'Cuba'/'US') so international
+    coverage in different languages merges into the same Storyline without chaining.
+    """
     n = len(events)
     if n < min_subevents or vectors.shape[0] != n:
         return []
@@ -1278,32 +1406,49 @@ def cluster_active_events_to_parents(
         e.get("occurred_at") or e.get("published_at") or e.get("ingested_at")
         for e in events
     ]
+    event_geos: list[set[str]] = [_event_geo_set(e) for e in events]
+    event_ccs: list[str] = [
+        str(e.get("country_code") or "").strip().upper() for e in events
+    ]
 
     sim_matrix = vectors @ vectors.T
     visited = np.zeros(n, dtype=bool)
     raw_clusters: list[list[int]] = []
     seed_min = max(2, min(3, min_subevents))
+    min_cand_floor = min(similarity_threshold, cross_lingual_threshold)
 
     for i in range(n):
         if visited[i] or not eligible[i]:
             continue
         ts_i = timestamps[i]
+        geos_i = event_geos[i]
+        cc_i = event_ccs[i]
         cands = np.flatnonzero(
-            (sim_matrix[i] >= similarity_threshold) & (~visited) & eligible
+            (sim_matrix[i] >= min_cand_floor) & (~visited) & eligible
         )
         if cands.size < seed_min:
             continue
 
-        if ts_i is not None:
-            in_window = [
-                int(j)
-                for j in cands.tolist()
-                if timestamps[j] is None
-                or abs((timestamps[j] - ts_i).total_seconds()) / 3600.0
-                <= max_time_gap_hours
-            ]
-        else:
-            in_window = cands.tolist()
+        in_window: list[int] = []
+        for j in cands.tolist():
+            s_ij = float(sim_matrix[i, j])
+            is_cross_lingual_grounded = bool(
+                geos_i
+                and event_geos[j]
+                and (geos_i & event_geos[j])
+                and (cc_i != event_ccs[j] or len(geos_i & event_geos[j]) >= 2)
+            )
+            if s_ij < similarity_threshold and not is_cross_lingual_grounded:
+                continue
+            ts_j = timestamps[j]
+            if (
+                ts_i is not None
+                and ts_j is not None
+                and abs((ts_j - ts_i).total_seconds()) / 3600.0
+                > max_time_gap_hours
+            ):
+                continue
+            in_window.append(int(j))
         if len(in_window) < seed_min:
             continue
 
@@ -1313,10 +1458,21 @@ def cluster_active_events_to_parents(
             continue
         cent = cent / norm
         cent_sims = vectors[in_window] @ cent
+        cl_geo_counts: Counter[str] = Counter()
+        for idx_m in in_window:
+            for g in event_geos[idx_m]:
+                cl_geo_counts[g] += 1
+        cl_top_geos = {
+            g for g, cnt in cl_geo_counts.most_common(3) if cnt >= max(2, len(in_window) // 4)
+        }
         members = [
             in_window[k]
             for k in range(len(in_window))
             if float(cent_sims[k]) >= similarity_threshold - 0.04
+            or (
+                float(cent_sims[k]) >= cross_lingual_absorb_threshold
+                and bool(cl_top_geos & event_geos[in_window[k]])
+            )
         ]
         if len(members) >= seed_min:
             for m in members:
@@ -1326,8 +1482,17 @@ def cluster_active_events_to_parents(
     if not raw_clusters:
         return []
 
+    def _cluster_primary_geos(indices: Sequence[int]) -> set[str]:
+        cnt: Counter[str] = Counter()
+        for idx_m in indices:
+            for g in event_geos[idx_m]:
+                cnt[g] += 1
+        min_sup = max(2, math.ceil(len(indices) * 0.25))
+        return {g for g, c in cnt.most_common(3) if c >= min_sup}
+
     centroids: list[np.ndarray] = []
     cluster_times: list[datetime | None] = []
+    cluster_geos: list[set[str]] = []
     for cl in raw_clusters:
         c = vectors[cl].mean(axis=0)
         norm = float(np.linalg.norm(c))
@@ -1338,23 +1503,32 @@ def cluster_active_events_to_parents(
             cluster_times.append(valid_ts[len(valid_ts) // 2])
         else:
             cluster_times.append(None)
+        cluster_geos.append(_cluster_primary_geos(cl))
 
-    # Pass 2: Greedy centroid-anchored merge (no transitive chaining)
+    # Pass 2: Greedy centroid-anchored cross-lingual merge (unifies language-split clusters!)
     order_desc = sorted(
         range(len(raw_clusters)), key=lambda idx: len(raw_clusters[idx]), reverse=True
     )
     merged_list: list[list[int]] = []
     merged_centroids: list[np.ndarray] = []
     merged_times: list[datetime | None] = []
+    merged_geos: list[set[str]] = []
     for idx in order_desc:
         cl = raw_clusters[idx]
         c_vec = centroids[idx]
         t_cl = cluster_times[idx]
+        g_cl = cluster_geos[idx]
         best_group = -1
-        best_sim = centroid_merge_threshold
+        best_sim = -1.0
         for g_idx, g_cent in enumerate(merged_centroids):
             sim = float(np.dot(c_vec, g_cent))
-            if sim < best_sim:
+            shared_geos = g_cl & merged_geos[g_idx]
+            req_sim = (
+                cross_lingual_merge_threshold
+                if shared_geos
+                else centroid_merge_threshold
+            )
+            if sim < req_sim or sim <= best_sim:
                 continue
             tg = merged_times[g_idx]
             if (
@@ -1372,12 +1546,14 @@ def cluster_active_events_to_parents(
             new_c = vectors[uniq].mean(axis=0)
             norm = float(np.linalg.norm(new_c))
             merged_centroids[best_group] = new_c / norm if norm > 0.0 else new_c
+            merged_geos[best_group] = _cluster_primary_geos(uniq)
         else:
             merged_list.append(sorted(set(cl)))
             merged_centroids.append(c_vec)
             merged_times.append(t_cl)
+            merged_geos.append(set(g_cl))
 
-    # Pass 3: Absorb remaining unclustered eligible events aligned with a merged centroid
+    # Pass 3: Cross-lingual absorption of remaining eligible events into Storyline centroids
     absorb_threshold = min(similarity_threshold, centroid_merge_threshold)
     clustered_indices: set[int] = {m for members in merged_list for m in members}
     if merged_centroids:
@@ -1387,7 +1563,12 @@ def cluster_active_events_to_parents(
                 continue
             sims_to_cl = m_cent_mat @ vectors[idx]
             best_cl = int(np.argmax(sims_to_cl))
-            if float(sims_to_cl[best_cl]) < absorb_threshold:
+            best_s = float(sims_to_cl[best_cl])
+            shared_g = bool(event_geos[idx] & merged_geos[best_cl])
+            req_abs = (
+                cross_lingual_absorb_threshold if shared_g else absorb_threshold
+            )
+            if best_s < req_abs:
                 continue
             t_ev = timestamps[idx]
             t_cl = merged_times[best_cl]
@@ -1400,20 +1581,28 @@ def cluster_active_events_to_parents(
             merged_list[best_cl].append(idx)
             clustered_indices.add(idx)
 
-    # Final cohesion prune
+    # Final cohesion prune (retaining entity-grounded cross-lingual members cleanly)
     cohesion_floor = absorb_threshold - 0.04
+    cross_cohesion_floor = cross_lingual_absorb_threshold - 0.02
     final_clusters: list[list[int]] = []
     for members in merged_list:
         uniq = sorted(set(members))
         if len(uniq) < min_subevents:
             continue
+        cl_geos = _cluster_primary_geos(uniq)
         cent = vectors[uniq].mean(axis=0)
         norm = float(np.linalg.norm(cent))
         if norm > 0.0:
             cent = cent / norm
             sims = vectors[uniq] @ cent
             pruned = [
-                uniq[k] for k in range(len(uniq)) if float(sims[k]) >= cohesion_floor
+                uniq[k]
+                for k in range(len(uniq))
+                if float(sims[k]) >= cohesion_floor
+                or (
+                    float(sims[k]) >= cross_cohesion_floor
+                    and bool(cl_geos & event_geos[uniq[k]])
+                )
             ]
         else:
             pruned = uniq
@@ -1432,15 +1621,22 @@ def _lexical_tokens(title: str) -> set[str]:
     }
 
 
-def cluster_person_leaf_events_lexical(
+def cluster_person_leaf_events_multilingual(
     events: Sequence[dict[str, Any]],
+    vectors_by_id: dict[Any, np.ndarray] | None = None,
     *,
+    min_cosine: float = 0.62,
+    cross_lingual_cosine: float = 0.54,
     min_jaccard: float = 0.34,
     max_gap_days: float = 21.0,
 ) -> list[list[int]]:
-    """Group a single person's ungrouped leaf events into cohesive Storyline clusters."""
+    """Group a person's remaining leaf events across ALL languages using 384-dim embeddings + lexical fallback."""
+    vecs_map = vectors_by_id or {}
     groups: list[list[int]] = []
     group_tokens: list[set[str]] = []
+    group_geos: list[set[str]] = []
+    group_vecs: list[list[np.ndarray]] = []
+    group_centroids: list[np.ndarray | None] = []
     group_times: list[datetime | None] = []
 
     for idx, ev in enumerate(events):
@@ -1448,36 +1644,80 @@ def cluster_person_leaf_events_lexical(
         if is_non_event_noise(title):
             continue
         toks = _lexical_tokens(title)
+        geos = _event_geo_set(ev)
+        ev_vec = vecs_map.get(ev.get("id"))
+        if ev_vec is None:
+            ev_vec = vecs_map.get(str(ev.get("id")))
         ts = ev.get("occurred_at") or ev.get("published_at") or ev.get("ingested_at")
+
         best_g = -1
-        best_sim = min_jaccard
-        if toks:
-            for g_idx, g_toks in enumerate(group_tokens):
-                if not g_toks:
-                    continue
-                gt = group_times[g_idx]
-                if (
-                    ts is not None
-                    and gt is not None
-                    and abs((ts - gt).total_seconds()) / 86400.0 > max_gap_days
-                ):
-                    continue
-                inter = len(toks & g_toks)
-                if inter < 2:
-                    continue
-                union = len(toks | g_toks)
-                jac = inter / union if union else 0.0
-                if jac >= best_sim:
-                    best_sim = jac
-                    best_g = g_idx
+        best_score = -1.0
+        for g_idx in range(len(groups)):
+            gt = group_times[g_idx]
+            if (
+                ts is not None
+                and gt is not None
+                and abs((ts - gt).total_seconds()) / 86400.0 > max_gap_days
+            ):
+                continue
+
+            matched_score = -1.0
+            g_cent = group_centroids[g_idx]
+            if ev_vec is not None and g_cent is not None and ev_vec.shape == g_cent.shape:
+                cos_val = float(np.dot(ev_vec, g_cent))
+                shared_g = bool(geos & group_geos[g_idx])
+                req_cos = cross_lingual_cosine if shared_g else min_cosine
+                if cos_val >= req_cos:
+                    matched_score = cos_val
+
+            if matched_score < 0.0 and toks and group_tokens[g_idx]:
+                inter = len(toks & group_tokens[g_idx])
+                if inter >= 2:
+                    union = len(toks | group_tokens[g_idx])
+                    jac = inter / union if union else 0.0
+                    if jac >= min_jaccard:
+                        matched_score = jac
+
+            if matched_score > best_score:
+                best_score = matched_score
+                best_g = g_idx
+
         if best_g >= 0:
             groups[best_g].append(idx)
             group_tokens[best_g].update(toks)
+            group_geos[best_g].update(geos)
+            if ev_vec is not None:
+                group_vecs[best_g].append(ev_vec)
+                c = np.mean(group_vecs[best_g], axis=0)
+                nrm = float(np.linalg.norm(c))
+                group_centroids[best_g] = (c / nrm) if nrm > 0.0 else c
         else:
             groups.append([idx])
             group_tokens.append(set(toks))
+            group_geos.append(set(geos))
+            if ev_vec is not None:
+                group_vecs.append([ev_vec])
+                group_centroids.append(ev_vec)
+            else:
+                group_vecs.append([])
+                group_centroids.append(None)
             group_times.append(ts)
     return groups
+
+
+def cluster_person_leaf_events_lexical(
+    events: Sequence[dict[str, Any]],
+    *,
+    min_jaccard: float = 0.34,
+    max_gap_days: float = 21.0,
+) -> list[list[int]]:
+    """Backward-compatible wrapper for lexical per-person Storyline grouping."""
+    return cluster_person_leaf_events_multilingual(
+        events,
+        vectors_by_id=None,
+        min_jaccard=min_jaccard,
+        max_gap_days=max_gap_days,
+    )
 
 
 def _deterministic_storyline_id(title: str, ref_time: datetime, salt: str = "") -> uuid.UUID:
@@ -1690,20 +1930,82 @@ async def _upsert_storyline_cluster(
     return len(rollup_people), touched_people
 
 
+async def _embed_missing_events_sql(
+    conn: asyncpg.Connection,
+    events: Sequence[dict[str, Any]],
+    *,
+    embedder: EmbeddingProvider,
+    event_vector_version: str,
+    now: datetime,
+) -> dict[uuid.UUID, np.ndarray]:
+    """Batch-embed leaf events missing vectors and persist them to `entity_vector`."""
+    if not events:
+        return {}
+    texts = [
+        format_embedding_text(
+            title=str(ev.get("name") or ""),
+            description=ev.get("description"),
+            country_code=None,
+        )
+        for ev in events
+    ]
+    raw_vecs = embedder.embed_texts(texts)
+    out: dict[uuid.UUID, np.ndarray] = {}
+    v_ids: list[uuid.UUID] = []
+    v_dims: list[int] = []
+    v_jsons: list[str] = []
+    v_fcnts: list[int] = []
+    for ev, txt, vec in zip(events, texts, raw_vecs, strict=True):
+        eid = ev["id"]
+        arr = np.asarray(vec, dtype=np.float32)
+        out[eid] = arr
+        v_ids.append(eid)
+        v_dims.append(len(vec))
+        v_jsons.append(json.dumps(vec))
+        v_fcnts.append(max(1, len(txt.split())))
+
+    for off in range(0, len(v_ids), 500):
+        sl = slice(off, off + 500)
+        await conn.execute(
+            """
+            INSERT INTO entity_vector
+                (entity_id, vector_dim, vector_json, norm, feature_count, vector_version, updated_at)
+            SELECT u.id, u.dim, u.vjson, 1.0, u.fcnt, $5::text, $6::timestamp
+            FROM unnest($1::uuid[], $2::int4[], $3::text[], $4::int4[]) AS u(id, dim, vjson, fcnt)
+            ON CONFLICT (entity_id) DO UPDATE SET
+                vector_dim = EXCLUDED.vector_dim,
+                vector_json = EXCLUDED.vector_json,
+                norm = 1.0,
+                feature_count = EXCLUDED.feature_count,
+                vector_version = EXCLUDED.vector_version,
+                updated_at = EXCLUDED.updated_at
+            """,
+            v_ids[sl],
+            v_dims[sl],
+            v_jsons[sl],
+            v_fcnts[sl],
+            event_vector_version,
+            now,
+        )
+    return out
+
+
 async def group_parent_events_sql(
     conn: asyncpg.Connection,
     *,
     event_vector_version: str,
     lookback_hours: float = 168.0,
     min_parent_subevents: int = 3,
-    max_active_events: int = 6500,
+    max_active_events: int = 10000,
+    max_events_to_embed: int = 5000,
     max_people_storylines: int = 600,
     person_ids: Sequence[uuid.UUID] | None = None,
     rebuild_storylines: bool = False,
     title_provider: StorylineTitleProvider | None = None,
     llm_config: StorylineLLMConfig | None = None,
+    embedder: EmbeddingProvider | None = None,
 ) -> tuple[ParentEventGroupingStats, set[uuid.UUID], set[uuid.UUID]]:
-    """Classify active event size/scope and materialize artificial Storylines in CockroachDB."""
+    """Classify active event size/scope and materialize cross-lingual artificial Storylines."""
     has_parent_cols = bool(
         await conn.fetchval(
             "SELECT COUNT(*) = 5 FROM information_schema.columns "
@@ -1725,12 +2027,14 @@ async def group_parent_events_sql(
             lookback_hours=lookback_hours,
             min_parent_subevents=min_parent_subevents,
             max_active_events=max_active_events,
+            max_events_to_embed=max_events_to_embed,
             max_people_storylines=max_people_storylines,
             person_ids=person_ids,
             rebuild_storylines=rebuild_storylines,
             provider=provider,
             llm_config=effective_llm_cfg,
             llm_calls_used=llm_calls_used,
+            embedder=embedder,
         )
     finally:
         if owns_provider:
@@ -1744,41 +2048,89 @@ async def _group_parent_events_sql_impl(
     lookback_hours: float,
     min_parent_subevents: int,
     max_active_events: int,
+    max_events_to_embed: int,
     max_people_storylines: int,
     person_ids: Sequence[uuid.UUID] | None,
     rebuild_storylines: bool,
     provider: StorylineTitleProvider,
     llm_config: StorylineLLMConfig,
     llm_calls_used: int,
+    embedder: EmbeddingProvider | None,
 ) -> tuple[ParentEventGroupingStats, set[uuid.UUID], set[uuid.UUID]]:
 
     if rebuild_storylines and person_ids is None:
-        # Cleanly rebuild all synthetic (non-manual) artificial Storylines from scratch
-        await conn.execute(
-            """
-            UPDATE entity
-            SET parent_event_id = NULL
-            WHERE parent_event_id IN (
-                SELECT id FROM entity WHERE is_parent_event = true AND origin != 'manual'
+        # Zero-downtime rebuild: unlink leaf events and clear old synthetic Storyline edges
+        # without deleting `entity` rows up front (avoids O(K^2) GIN trigram inverted-index
+        # write amplification on CockroachDB). Active Storylines are upserted in place below,
+        # and only truly orphaned 0-subevent Storylines are pruned 1 row at a time at the end.
+        old_story_ids = [
+            r["id"]
+            for r in await conn.fetch(
+                "SELECT id FROM entity "
+                "WHERE type = 'event' AND is_parent_event = true AND origin != 'manual'"
             )
-            """
-        )
-        await conn.execute(
-            """
-            DELETE FROM event_mention_projection
-            WHERE event_id IN (
-                SELECT id FROM entity WHERE is_parent_event = true AND origin != 'manual'
+        ]
+        for off in range(0, len(old_story_ids), 500):
+            batch_ids = old_story_ids[off : off + 500]
+            await conn.execute(
+                "UPDATE entity SET parent_event_id = NULL WHERE parent_event_id = ANY($1::uuid[])",
+                batch_ids,
             )
-            """
-        )
-        await conn.execute(
-            "DELETE FROM entity WHERE is_parent_event = true AND origin != 'manual'"
-        )
+            await conn.execute(
+                "UPDATE entity SET subevent_count = 0 WHERE id = ANY($1::uuid[])",
+                batch_ids,
+            )
+            await conn.execute(
+                "DELETE FROM event_mention_projection WHERE event_id = ANY($1::uuid[])",
+                batch_ids,
+            )
+            await conn.execute(
+                "DELETE FROM entity_vector WHERE entity_id = ANY($1::uuid[])",
+                batch_ids,
+            )
+            await conn.execute(
+                "DELETE FROM connection WHERE target_id = ANY($1::uuid[])",
+                batch_ids,
+            )
+            await conn.execute(
+                "DELETE FROM connection WHERE source_id = ANY($1::uuid[])",
+                batch_ids,
+            )
 
     now = datetime.now(UTC).replace(tzinfo=None)
     cutoff = now - timedelta(hours=lookback_hours)
 
-    # ── TIER A: Macro Cross-Event Semantic Storylines ──────────────────────────
+    # ── STEP 0: Embed unembedded active leaf events across ALL languages/countries ──
+    if embedder is not None and person_ids is None and max_events_to_embed > 0:
+        missing_rows = await conn.fetch(
+            """
+            SELECT e.id, e.name, e.description, e.country_code
+            FROM entity e
+            LEFT JOIN entity_vector ev
+              ON ev.entity_id = e.id AND ev.vector_version = $1
+            WHERE e.type = 'event'
+              AND e.is_parent_event = false
+              AND ev.entity_id IS NULL
+              AND COALESCE(e.occurred_at, e.published_at, e.ingested_at) >= $2
+            ORDER BY e.relevance_score DESC, e.occurred_at DESC NULLS LAST
+            LIMIT $3
+            """,
+            event_vector_version,
+            cutoff,
+            max_events_to_embed,
+        )
+        if missing_rows:
+            await _embed_missing_events_sql(
+                conn,
+                [dict(r) for r in missing_rows],
+                embedder=embedder,
+                event_vector_version=event_vector_version,
+                now=now,
+            )
+
+    # ── TIER A: Macro Cross-Lingual Semantic Storylines ────────────────────────
+    # Track macro Storyline centroids + canonical geos + median time for Tier B absorption
+    macro_storylines: dict[uuid.UUID, tuple[np.ndarray, set[str], datetime | None]] = {}
     leaf_rows = await conn.fetch(
         """
         SELECT
@@ -2080,8 +2432,50 @@ async def _group_parent_events_sql_impl(
             total_person_rollups += rollups
             touched_parents.add(parent_id)
             touched_people.update(p_touched)
+            cl_geo_cnt: Counter[str] = Counter()
+            for m in members:
+                for g in _event_geo_set(m):
+                    cl_geo_cnt[g] += 1
+            cl_geos = {
+                g
+                for g, cnt in cl_geo_cnt.most_common(4)
+                if cnt >= max(2, math.ceil(len(members) * 0.20))
+            }
+            if not cl_geos and cl_geo_cnt:
+                cl_geos = {cl_geo_cnt.most_common(1)[0][0]}
+            macro_storylines[parent_id] = (centroid, cl_geos, latest)
 
-    # ── TIER B: Per-Person Storyline Materialization (ensures every top/dirty person has Storylines) ──
+    # Also load active macro Storyline centroids from DB when running incremental (person_ids) mode
+    if not macro_storylines:
+        existing_macro_rows = await conn.fetch(
+            """
+            SELECT e.id, e.name, e.description, e.ended_at, e.occurred_at, ev.vector_json
+            FROM entity e
+            JOIN entity_vector ev
+              ON ev.entity_id = e.id AND ev.vector_version = $1
+            WHERE e.type = 'event'
+              AND e.is_parent_event = true
+              AND e.subevent_count >= 3
+              AND COALESCE(e.ended_at, e.occurred_at, e.ingested_at) >= $2
+            ORDER BY e.subevent_count DESC
+            LIMIT 400
+            """,
+            event_vector_version,
+            cutoff - timedelta(hours=24),
+        )
+        for mr in existing_macro_rows:
+            try:
+                arr = np.asarray(json.loads(mr["vector_json"]), dtype=np.float32)
+                if arr.size > 0:
+                    macro_storylines[mr["id"]] = (
+                        arr,
+                        _event_geo_set(dict(mr)),
+                        mr["ended_at"] or mr["occurred_at"],
+                    )
+            except (TypeError, ValueError):
+                continue
+
+    # ── TIER B: Cross-Lingual Absorption into Macro Storylines + Multilingual Per-Person Storylines ──
     if person_ids is not None:
         target_person_rows = await conn.fetch(
             """
@@ -2142,8 +2536,65 @@ async def _group_parent_events_sql_impl(
             for r in rows:
                 per_person_events[r["person_id"]].append(dict(r))
 
+        # Load or compute 384-dim multilingual vectors for all Tier B leaf events
+        tier_b_unique_events: dict[uuid.UUID, dict[str, Any]] = {}
+        for ev_list in per_person_events.values():
+            for ev in ev_list:
+                tier_b_unique_events.setdefault(ev["id"], ev)
+
+        tier_b_vecs: dict[uuid.UUID, np.ndarray] = {}
+        all_tb_ids = list(tier_b_unique_events.keys())
+        for off in range(0, len(all_tb_ids), 1000):
+            for vr in await conn.fetch(
+                """
+                SELECT entity_id, vector_json
+                FROM entity_vector
+                WHERE entity_id = ANY($1::uuid[]) AND vector_version = $2
+                """,
+                all_tb_ids[off : off + 1000],
+                event_vector_version,
+            ):
+                try:
+                    arr = np.asarray(json.loads(vr["vector_json"]), dtype=np.float32)
+                    if arr.size > 0:
+                        tier_b_vecs[vr["entity_id"]] = arr
+                except (TypeError, ValueError):
+                    continue
+
+        if embedder is not None:
+            unembedded_tb = [
+                ev for eid, ev in tier_b_unique_events.items() if eid not in tier_b_vecs
+            ]
+            if unembedded_tb:
+                newly_embedded = await _embed_missing_events_sql(
+                    conn,
+                    unembedded_tb[:4000],
+                    embedder=embedder,
+                    event_vector_version=event_vector_version,
+                    now=now,
+                )
+                tier_b_vecs.update(newly_embedded)
+
+        # Prepare vectorized macro Storyline matrix for Pass 4 cross-lingual absorption
+        macro_ids: list[uuid.UUID] = []
+        macro_geo_list: list[set[str]] = []
+        macro_time_list: list[datetime | None] = []
+        macro_vec_list: list[np.ndarray] = []
+        if macro_storylines:
+            first_dim = next(iter(macro_storylines.values()))[0].shape[0]
+            for m_sid, (m_vec, m_geos, m_ts) in macro_storylines.items():
+                if m_vec.shape[0] == first_dim:
+                    macro_ids.append(m_sid)
+                    macro_geo_list.append(m_geos)
+                    macro_time_list.append(m_ts)
+                    macro_vec_list.append(m_vec)
+        macro_mat: np.ndarray | None = (
+            np.asarray(macro_vec_list, dtype=np.float32) if macro_vec_list else None
+        )
+
         # Track leaf events claimed across Tier B and batch-write all Storylines in 500-row chunks
         claimed_leaf_ids: set[uuid.UUID] = set()
+        absorbed_leaf_to_macro: dict[uuid.UUID, uuid.UUID] = {}
         b_ent_ids: list[uuid.UUID] = []
         b_ent_names: list[str] = []
         b_ent_descs: list[str] = []
@@ -2172,6 +2623,87 @@ async def _group_parent_events_sql_impl(
         b_att_effs: list[datetime] = []
         b_att_descrs: list[str] = []
 
+        # Pass 4: Absorb non-English & remaining ungrouped leaf events directly into
+        # matching multilingual macro Storylines BEFORE forming per-person Storylines!
+        if macro_mat is not None:
+            for pid in target_pids:
+                for ev in per_person_events.get(pid, ()):
+                    eid = ev["id"]
+                    if is_non_event_noise(str(ev.get("name") or "")):
+                        continue
+                    matched_macro = absorbed_leaf_to_macro.get(eid)
+                    if matched_macro is None and eid not in claimed_leaf_ids:
+                        ev_vec = tier_b_vecs.get(eid)
+                        if ev_vec is not None and ev_vec.shape[0] == macro_mat.shape[1]:
+                            sims = macro_mat @ ev_vec
+                            best_idx = int(np.argmax(sims))
+                            best_sim = float(sims[best_idx])
+                            ev_geos = _event_geo_set(ev)
+                            shared_g = bool(ev_geos & macro_geo_list[best_idx])
+                            req = 0.52 if shared_g else 0.66
+                            if best_sim >= req:
+                                ev_ts = (
+                                    ev.get("occurred_at")
+                                    or ev.get("published_at")
+                                    or ev.get("ingested_at")
+                                )
+                                m_ts = macro_time_list[best_idx]
+                                if (
+                                    ev_ts is None
+                                    or m_ts is None
+                                    or abs((ev_ts - m_ts).total_seconds()) / 3600.0
+                                    <= 144.0
+                                ):
+                                    matched_macro = macro_ids[best_idx]
+                                    absorbed_leaf_to_macro[eid] = matched_macro
+                                    claimed_leaf_ids.add(eid)
+                                    b_child_ids.append(eid)
+                                    b_child_pids.append(matched_macro)
+                                    b_part_cids.append(
+                                        uuid.UUID(
+                                            connection_uuid(
+                                                str(eid),
+                                                str(matched_macro),
+                                                "PART_OF",
+                                                None,
+                                                None,
+                                            )
+                                        )
+                                    )
+                                    b_part_effs.append(ev_ts or now)
+                    if matched_macro is not None:
+                        ev_ts = (
+                            ev.get("occurred_at")
+                            or ev.get("published_at")
+                            or ev.get("ingested_at")
+                            or now
+                        )
+                        ew = float(ev.get("edge_weight") or 0.8)
+                        ef = float(ev.get("edge_freshness") or 0.5)
+                        wt = round(min(25.0, max(0.8, ew * 1.1 + 1.2)), 4)
+                        fr = round(max(0.25, min(1.0, ef)), 4)
+                        sr = round(wt * (0.65 + 0.35 * fr) + 1.2, 4)
+                        b_att_cids.append(
+                            uuid.UUID(
+                                connection_uuid(
+                                    str(pid),
+                                    str(matched_macro),
+                                    "ATTENDED",
+                                    None,
+                                    None,
+                                )
+                            )
+                        )
+                        b_att_pids.append(pid)
+                        b_att_sids.append(matched_macro)
+                        b_att_wts.append(wt)
+                        b_att_frs.append(fr)
+                        b_att_srs.append(sr)
+                        b_att_effs.append(ev_ts)
+                        b_att_descrs.append("Involved in storyline")
+                        touched_parents.add(matched_macro)
+                        touched_people.add(pid)
+
         for pid in target_pids:
             raw_evs = [
                 e
@@ -2180,7 +2712,7 @@ async def _group_parent_events_sql_impl(
             ]
             if not raw_evs:
                 continue
-            groups = cluster_person_leaf_events_lexical(raw_evs)
+            groups = cluster_person_leaf_events_multilingual(raw_evs, tier_b_vecs)
             groups.sort(
                 key=lambda g: (
                     len(g) >= 2,
@@ -2191,11 +2723,11 @@ async def _group_parent_events_sql_impl(
             )
             pname = pname_by_id[pid]
             created_for_person = 0
-            for g in groups:
+            for grp in groups:
                 if created_for_person >= 10:
                     break
                 members = [
-                    raw_evs[i] for i in g if raw_evs[i]["id"] not in claimed_leaf_ids
+                    raw_evs[i] for i in grp if raw_evs[i]["id"] not in claimed_leaf_ids
                 ]
                 if not members:
                     continue
@@ -2503,20 +3035,46 @@ async def _group_parent_events_sql_impl(
                 SELECT p2.id, count(ch.id) AS cnt
                 FROM entity p2
                 LEFT JOIN entity ch ON ch.parent_event_id = p2.id
-                WHERE p2.is_parent_event = true
+                WHERE p2.type = 'event' AND p2.is_parent_event = true
                 GROUP BY p2.id
             ) AS c
             WHERE p.id = c.id
             """
         )
-        await conn.execute(
-            """
-            DELETE FROM entity
-            WHERE is_parent_event = true
-              AND origin = 'storyline'
-              AND subevent_count = 0
-            """
-        )
+        orphan_ids = [
+            r["id"]
+            for r in await conn.fetch(
+                """
+                SELECT id FROM entity
+                WHERE type = 'event'
+                  AND is_parent_event = true
+                  AND origin != 'manual'
+                  AND subevent_count = 0
+                """
+            )
+        ]
+        for off in range(0, len(orphan_ids), 500):
+            batch_ids = orphan_ids[off : off + 500]
+            await conn.execute(
+                "DELETE FROM event_mention_projection WHERE event_id = ANY($1::uuid[])",
+                batch_ids,
+            )
+            await conn.execute(
+                "DELETE FROM entity_vector WHERE entity_id = ANY($1::uuid[])",
+                batch_ids,
+            )
+            await conn.execute(
+                "DELETE FROM connection WHERE target_id = ANY($1::uuid[])",
+                batch_ids,
+            )
+            await conn.execute(
+                "DELETE FROM connection WHERE source_id = ANY($1::uuid[])",
+                batch_ids,
+            )
+        # Delete 1 entity row per autocommit statement (~30ms/row) to avoid CockroachDB's
+        # O(K^2) multi-row lock-table contention on the GIN trigram inverted index.
+        for orphan_id in orphan_ids:
+            await conn.execute("DELETE FROM entity WHERE id = $1", orphan_id)
 
     stats = ParentEventGroupingStats(
         events_classified=total_classified,

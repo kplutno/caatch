@@ -915,7 +915,7 @@ async def _cluster_active_publications(
             eff_threshold = (
                 min_similarity
                 if (p_ents and e_ents and (p_ents & e_ents))
-                else max(min_similarity, 0.74)
+                else max(min_similarity, 0.66)
             )
             if sim >= eff_threshold:
                 matches.append((sim, eid))
@@ -1396,6 +1396,7 @@ async def run_ingestion_precompute(
     limit_person_projections: int = 3000,
     group_parent_events: bool = True,
     min_parent_subevents: int = 3,
+    max_events_to_embed: int = 5000,
     max_people_storylines: int = 600,
     rebuild_storylines: bool = False,
     storyline_llm_config: StorylineLLMConfig | None = None,
@@ -1501,10 +1502,12 @@ async def run_ingestion_precompute(
                 event_vector_version=enc_for_parents.event_vector_version,
                 lookback_hours=max(lookback_hours, 168.0),
                 min_parent_subevents=min_parent_subevents,
+                max_events_to_embed=max_events_to_embed if cluster_unembedded else 0,
                 max_people_storylines=max_people_storylines if cluster_unembedded else 0,
                 person_ids=list(queued_person_ids) if (not cluster_unembedded and queued_person_ids) else None,
                 rebuild_storylines=rebuild_storylines and cluster_unembedded,
                 llm_config=storyline_llm_config,
+                embedder=enc_for_parents,
             )
             events_classified = p_stats.events_classified
             parent_events_upserted = p_stats.parent_events_upserted
