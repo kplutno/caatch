@@ -373,4 +373,63 @@ describe('catch PeopleFeedPage', () => {
     expect(screen.getByText('Oct 20, 2025')).toBeInTheDocument();
     expect(screen.queryByText(/14:30/)).not.toBeInTheDocument();
   });
+
+  it('shows the unified loading spinner while searching or switching filters', async () => {
+    const user = userEvent.setup();
+    let resolveDelayed;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url) => {
+        const s = String(url);
+        if (s.includes('/api/auth/me')) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ user: null, csrf_token: null }),
+          });
+        }
+        if (s.includes('scope=EUROPE')) {
+          return new Promise((resolve) => {
+            resolveDelayed = () =>
+              resolve({
+                ok: true,
+                json: () =>
+                  Promise.resolve({
+                    items: [],
+                    total: 0,
+                    page: 1,
+                    page_size: 30,
+                    total_pages: 1,
+                  }),
+              });
+          });
+        }
+        return makeFetchMock()(url);
+      })
+    );
+
+    render(<PeopleFeedPage />);
+    await screen.findByText('Winston Churchill');
+
+    // Switching scope shows the unified spinner beside the filter bar (not inside the search bar)
+    await user.click(screen.getByRole('button', { name: 'Europe' }));
+    expect(
+      await screen.findByRole('status', { name: 'Updating results' })
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('status', { name: 'Filtering people' })
+    ).not.toBeInTheDocument();
+
+    resolveDelayed();
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('status', { name: 'Updating results' })
+      ).not.toBeInTheDocument();
+    });
+
+    // Typing in the search bar shows the spinner beside the filter bar during debounce/fetch
+    await user.type(screen.getByLabelText('Search people'), 'tusk');
+    expect(
+      screen.getByRole('status', { name: 'Updating results' })
+    ).toBeInTheDocument();
+  });
 });

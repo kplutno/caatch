@@ -8,6 +8,7 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
 } from '@heroicons/react/24/outline';
+import { LoadingSpinner } from '../components/LoadingSpinner';
 import {
   EventDetail,
   PaginatedConnectionsResponse,
@@ -272,9 +273,14 @@ function EventDetailContent() {
             {/* Mentions Section */}
             <section className="space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-[#6B6965]">
-                  Mentions
-                </h2>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-[#6B6965]">
+                    Mentions
+                  </h2>
+                  {isLoadingMentions && (
+                    <LoadingSpinner label="Loading mentions" />
+                  )}
+                </div>
                 {!isLoadingMentions && effectiveMentionCount > 0 && (
                   <span className="text-[11px] tabular-nums text-[#8A8780]">
                     {effectiveMentionCount}{' '}

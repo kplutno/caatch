@@ -9,6 +9,7 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
 } from '@heroicons/react/24/outline';
+import { LoadingSpinner } from '../components/LoadingSpinner';
 import {
   FeedPerson,
   PaginatedConnectionsResponse,
@@ -296,6 +297,9 @@ function PersonDetailContent() {
                     </button>
                   );
                 })}
+                {isLoadingConnections && (
+                  <LoadingSpinner label="Loading category" className="ml-1" />
+                )}
               </div>
 
               {connectionsError && (

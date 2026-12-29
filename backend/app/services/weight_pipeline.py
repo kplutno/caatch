@@ -122,108 +122,134 @@ async def _aggregate_entity_scores_from_links(
     cutoff_24h = ref_now - timedelta(hours=24)
     cutoff_14d = ref_now - timedelta(days=14)
 
-    out_edges: Any = select(
-        col(Connection.source_id).label("eid"),
-        col(Connection.label).label("lbl"),
-        col(Connection.weight).label("w"),
-        col(Connection.effective_at).label("eff_at"),
-    )
-    in_edges: Any = select(
-        col(Connection.target_id).label("eid"),
-        col(Connection.label).label("lbl"),
-        col(Connection.weight).label("w"),
-        col(Connection.effective_at).label("eff_at"),
-    )
+    def _build_agg_stmt(subset: list[uuid.UUID] | None) -> Any:
+        out_edges: Any = select(
+            col(Connection.source_id).label("eid"),
+            col(Connection.label).label("lbl"),
+            col(Connection.weight).label("w"),
+            col(Connection.effective_at).label("eff_at"),
+        )
+        in_edges: Any = select(
+            col(Connection.target_id).label("eid"),
+            col(Connection.label).label("lbl"),
+            col(Connection.weight).label("w"),
+            col(Connection.effective_at).label("eff_at"),
+        )
+        if subset is not None:
+            out_edges = out_edges.where(col(Connection.source_id).in_(subset))
+            in_edges = in_edges.where(col(Connection.target_id).in_(subset))
+
+        all_edges = union_all(out_edges, in_edges).subquery()
+        is_news_lbl = all_edges.c.lbl.in_(
+            [ConnectionLabel.ATTENDED.value, ConnectionLabel.MENTIONS.value]
+        )
+        return sa_select(
+            all_edges.c.eid,
+            func.count().label("cc"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            all_edges.c.lbl == ConnectionLabel.ATTENDED.value,
+                            all_edges.c.w,
+                        ),
+                        else_=0.0,
+                    )
+                ),
+                0.0,
+            ).label("ev_w"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            all_edges.c.lbl == ConnectionLabel.MENTIONS.value,
+                            all_edges.c.w,
+                        ),
+                        else_=0.0,
+                    )
+                ),
+                0.0,
+            ).label("men_w"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            all_edges.c.lbl.in_(
+                                [
+                                    ConnectionLabel.MEMBER_OF.value,
+                                    ConnectionLabel.LOCATED_IN.value,
+                                ]
+                            ),
+                            all_edges.c.w,
+                        ),
+                        else_=0.0,
+                    )
+                ),
+                0.0,
+            ).label("struct_w"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            and_(
+                                is_news_lbl,
+                                all_edges.c.eff_at.is_not(None),
+                                all_edges.c.eff_at >= cutoff_24h,
+                            ),
+                            all_edges.c.w,
+                        ),
+                        else_=0.0,
+                    )
+                ),
+                0.0,
+            ).label("w_24h"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            and_(
+                                is_news_lbl,
+                                all_edges.c.eff_at.is_not(None),
+                                all_edges.c.eff_at >= cutoff_14d,
+                            ),
+                            all_edges.c.w,
+                        ),
+                        else_=0.0,
+                    )
+                ),
+                0.0,
+            ).label("w_14d"),
+        ).group_by(all_edges.c.eid)
+
+    agg_rows: list[Any] = []
+    fictional_ids: set[uuid.UUID] = set()
     if entity_ids is not None:
         id_list = list(dict.fromkeys(entity_ids))
         if not id_list:
             return 0
-        out_edges = out_edges.where(col(Connection.source_id).in_(id_list))
-        in_edges = in_edges.where(col(Connection.target_id).in_(id_list))
-
-    all_edges = union_all(out_edges, in_edges).subquery()
-    is_news_lbl = all_edges.c.lbl.in_(
-        [ConnectionLabel.ATTENDED.value, ConnectionLabel.MENTIONS.value]
-    )
-    agg_stmt = sa_select(
-        all_edges.c.eid,
-        func.count().label("cc"),
-        func.coalesce(
-            func.sum(
-                case(
-                    (all_edges.c.lbl == ConnectionLabel.ATTENDED.value, all_edges.c.w),
-                    else_=0.0,
+        # Chunk IN-lists cleanly below asyncpg's 32,767 bind-parameter limit
+        in_chunk = 2000
+        for off in range(0, len(id_list), in_chunk):
+            sub_ids = id_list[off : off + in_chunk]
+            agg_rows.extend((await session.execute(_build_agg_stmt(sub_ids))).all())
+            fic_chunk = (
+                await session.exec(
+                    select(col(Entity.id)).where(
+                        col(Entity.is_fictional).is_(True),
+                        col(Entity.id).in_(sub_ids),
+                    )
                 )
-            ),
-            0.0,
-        ).label("ev_w"),
-        func.coalesce(
-            func.sum(
-                case(
-                    (all_edges.c.lbl == ConnectionLabel.MENTIONS.value, all_edges.c.w),
-                    else_=0.0,
+            ).all()
+            fictional_ids.update(fic_chunk)
+    else:
+        agg_rows = list((await session.execute(_build_agg_stmt(None))).all())
+        fictional_ids = set(
+            (
+                await session.exec(
+                    select(col(Entity.id)).where(col(Entity.is_fictional).is_(True))
                 )
-            ),
-            0.0,
-        ).label("men_w"),
-        func.coalesce(
-            func.sum(
-                case(
-                    (
-                        all_edges.c.lbl.in_(
-                            [
-                                ConnectionLabel.MEMBER_OF.value,
-                                ConnectionLabel.LOCATED_IN.value,
-                            ]
-                        ),
-                        all_edges.c.w,
-                    ),
-                    else_=0.0,
-                )
-            ),
-            0.0,
-        ).label("struct_w"),
-        func.coalesce(
-            func.sum(
-                case(
-                    (
-                        and_(
-                            is_news_lbl,
-                            all_edges.c.eff_at.is_not(None),
-                            all_edges.c.eff_at >= cutoff_24h,
-                        ),
-                        all_edges.c.w,
-                    ),
-                    else_=0.0,
-                )
-            ),
-            0.0,
-        ).label("w_24h"),
-        func.coalesce(
-            func.sum(
-                case(
-                    (
-                        and_(
-                            is_news_lbl,
-                            all_edges.c.eff_at.is_not(None),
-                            all_edges.c.eff_at >= cutoff_14d,
-                        ),
-                        all_edges.c.w,
-                    ),
-                    else_=0.0,
-                )
-            ),
-            0.0,
-        ).label("w_14d"),
-    ).group_by(all_edges.c.eid)
-
-    agg_rows = (await session.execute(agg_stmt)).all()
-
-    # Load fictional entity IDs once so default public-affairs ranking applies the fictional prior
-    fic_stmt = select(col(Entity.id)).where(col(Entity.is_fictional).is_(True))
-    if entity_ids is not None:
-        fic_stmt = fic_stmt.where(col(Entity.id).in_(list(dict.fromkeys(entity_ids))))
-    fictional_ids: set[uuid.UUID] = set((await session.exec(fic_stmt)).all())
+            ).all()
+        )
 
     score_map: dict[uuid.UUID, tuple[int, float]] = {}
     for eid, cc, ev_w, men_w, struct_w, w_24h, w_14d in agg_rows:

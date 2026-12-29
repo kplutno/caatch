@@ -140,8 +140,12 @@ async def _load_postgres_or_cockroach(
             longitudes = chunk["longitude"].to_list()
             place_kinds = chunk["place_kind"].to_list()
             occurred = [_to_naive_utc(v) for v in chunk["occurred_at"].to_list()]
-            ended = [_to_naive_utc(v) for v in chunk["ended_at"].to_list()]
-            published = (
+            raw_ended = [_to_naive_utc(v) for v in chunk["ended_at"].to_list()]
+            ended = [
+                None if (o is not None and e is not None and e < o) else e
+                for o, e in zip(occurred, raw_ended, strict=True)
+            ]
+            raw_published = (
                 [_to_naive_utc(v) for v in chunk["published_at"].to_list()]
                 if "published_at" in chunk.columns
                 else [None] * chunk.height
@@ -152,6 +156,16 @@ async def _load_postgres_or_cockroach(
                 else [None] * chunk.height
             )
             ingested = [_to_naive_utc(v) for v in chunk["ingested_at"].to_list()]
+            published = [
+                (p or o or ing) if t == "publication" else p
+                for t, p, o, ing in zip(
+                    types, raw_published, occurred, ingested, strict=True
+                )
+            ]
+            occurred = [
+                None if t == "publication" else o
+                for t, o in zip(types, occurred, strict=True)
+            ]
             is_journalists = (
                 [bool(v) for v in chunk["is_journalist"].to_list()]
                 if "is_journalist" in chunk.columns

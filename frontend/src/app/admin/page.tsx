@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback } from 'react';
 import Link from 'next/link';
+import { LoadingSpinner } from '../components/LoadingSpinner';
 import {
   AuthUser,
   apiFetch,
@@ -158,6 +159,7 @@ export default function AdminDashboardPage() {
   const [hitl, setHitl] = useState<HitlResponse | null>(null);
 
   const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -195,6 +197,7 @@ export default function AdminDashboardPage() {
   }, []);
 
   const refreshData = useCallback(async () => {
+    setIsRefreshing(true);
     try {
       const data = await fetchDashboardData();
       setOverview(data.overview);
@@ -205,6 +208,7 @@ export default function AdminDashboardPage() {
       setError('Unable to load data quality information right now.');
     } finally {
       setIsLoading(false);
+      setIsRefreshing(false);
     }
   }, [fetchDashboardData]);
 
@@ -352,10 +356,15 @@ export default function AdminDashboardPage() {
               <button
                 type="button"
                 onClick={() => refreshData()}
-                disabled={busyAction !== null}
-                className="text-[#6B6965] hover:text-[#181817] disabled:opacity-40 cursor-pointer"
+                disabled={busyAction !== null || isRefreshing}
+                className="inline-flex items-center gap-1.5 text-[#6B6965] hover:text-[#181817] disabled:opacity-40 cursor-pointer"
               >
-                {busyAction ? 'Working…' : 'Refresh'}
+                {(busyAction || isRefreshing) && (
+                  <LoadingSpinner label="Working" />
+                )}
+                <span>
+                  {busyAction || isRefreshing ? 'Working…' : 'Refresh'}
+                </span>
               </button>
             )}
           </div>
@@ -364,7 +373,9 @@ export default function AdminDashboardPage() {
 
       <main className="flex-1 w-full max-w-3xl mx-auto px-4 sm:px-6 py-7 space-y-9">
         {!authChecked || isLoading ? (
-          <p className="py-10 text-center text-xs text-[#7A7872]">Loading…</p>
+          <div className="py-10 flex justify-center">
+            <LoadingSpinner label="Loading…" showLabel />
+          </div>
         ) : !isAdminOrModerator(currentUser) ? (
           <section className="py-12 max-w-sm mx-auto text-center space-y-3">
             <h2 className="text-sm font-semibold text-[#181817]">

@@ -8,6 +8,7 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
 } from '@heroicons/react/24/outline';
+import { LoadingSpinner } from './LoadingSpinner';
 import {
   EntityDetail,
   PaginatedConnectionsResponse,
@@ -420,6 +421,9 @@ function EntityDetailInner({ kind }: { kind: SupportedDetailKind }) {
                     </button>
                   );
                 })}
+                {isLoadingConnections && (
+                  <LoadingSpinner label="Loading category" className="ml-1" />
+                )}
               </div>
 
               {connectionsError && (

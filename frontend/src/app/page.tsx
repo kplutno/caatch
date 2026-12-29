@@ -4,6 +4,7 @@ import { Suspense, useState, useEffect, useCallback } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { MagnifyingGlassIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { LoadingSpinner } from './components/LoadingSpinner';
 import { FeedPerson, PaginatedPeopleResponse } from './types';
 import {
   API_URL,
@@ -47,9 +48,13 @@ function PeopleFeedContent() {
   const [totalPages, setTotalPages] = useState(1);
 
   const [isLoading, setIsLoading] = useState(true);
+  const [isUpdating, setIsUpdating] = useState(false);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
+
+  const isSearchPending = searchInput.trim() !== debouncedSearch;
+  const showFilterSpinner = !isLoading && (isUpdating || isSearchPending);
 
   useEffect(() => {
     let active = true;
@@ -107,6 +112,7 @@ function PeopleFeedContent() {
     let cancelled = false;
 
     const loadInitial = async () => {
+      setIsUpdating(true);
       try {
         const res = await fetch(buildUrl(1, debouncedSearch, activeScope), {
           signal: controller.signal,
@@ -132,6 +138,7 @@ function PeopleFeedContent() {
       } finally {
         if (!cancelled) {
           setIsLoading(false);
+          setIsUpdating(false);
         }
       }
     };
@@ -259,6 +266,9 @@ function PeopleFeedContent() {
                 </button>
               );
             })}
+            {showFilterSpinner && (
+              <LoadingSpinner label="Updating results" className="ml-1" />
+            )}
           </div>
         </section>
 
@@ -308,7 +318,11 @@ function PeopleFeedContent() {
             </p>
           </div>
         ) : (
-          <ol className="rounded-lg border border-[#E5E3DD] bg-white divide-y divide-[#EFECE6] overflow-hidden shadow-[0_1px_2px_rgba(20,20,19,0.03)]">
+          <ol
+            className={`rounded-lg border border-[#E5E3DD] bg-white divide-y divide-[#EFECE6] overflow-hidden shadow-[0_1px_2px_rgba(20,20,19,0.03)] transition-opacity ${
+              isUpdating ? 'opacity-60' : 'opacity-100'
+            }`}
+          >
             {people.map((person) => {
               const birthday = formatFullDate(person.occurred_at);
               const deathDate = formatFullDate(person.ended_at);
@@ -412,9 +426,13 @@ function PeopleFeedContent() {
               type="button"
               onClick={handleLoadMore}
               disabled={isLoadingMore}
-              className="inline-flex items-center h-8 px-4 rounded-md bg-white hover:bg-[#F3F2EE] disabled:opacity-50 border border-[#D8D5CD] text-[#141413] text-xs font-semibold shadow-2xs cursor-pointer transition-colors"
+              className="inline-flex items-center gap-2 h-8 px-4 rounded-md bg-white hover:bg-[#F3F2EE] disabled:opacity-50 border border-[#D8D5CD] text-[#141413] text-xs font-semibold shadow-2xs cursor-pointer transition-colors"
             >
-              {isLoadingMore ? 'Loading...' : 'Load more'}
+              {isLoadingMore ? (
+                <LoadingSpinner label="Loading more..." showLabel />
+              ) : (
+                'Load more'
+              )}
             </button>
           </div>
         )}
