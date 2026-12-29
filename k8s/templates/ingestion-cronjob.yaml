@@ -781,6 +781,100 @@ spec:
               allowPrivilegeEscalation: false
               capabilities:
                 drop: ["ALL"]
+            volumeMounts:
+              - name: ingestion-data
+                mountPath: /data
+          volumes:
+            - name: ingestion-data
+              {{- if .Values.ingestion.storage.enabled }}
+              persistentVolumeClaim:
+                claimName: {{ $fullName }}-ingestion-data
+              {{- else }}
+              emptyDir: {}
+              {{- end }}
+---
+# 10. Nightly Versioned Database Disk Snapshot CronJob (Parquet / JSONL on persistent PVC)
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullName }}-db-snapshot
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: ingestion
+    job: db-snapshot
+spec:
+  schedule: {{ .Values.ingestion.schedules.snapshot | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 1200
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            {{- include "caatch.selectorLabels" . | nindent 12 }}
+            app: ingestion
+            job: db-snapshot
+        spec:
+          serviceAccountName: {{ $saName }}
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          restartPolicy: OnFailure
+          containers:
+          - name: db-snapshot
+            image: "{{ .Values.ingestion.image.repository }}:{{ .Values.ingestion.image.tag }}"
+            imagePullPolicy: {{ .Values.ingestion.image.pullPolicy }}
+            args:
+              - snapshot
+              - export
+              - --format
+              - {{ .Values.ingestion.snapshotFormat | quote }}
+              - --prune-keep
+              - {{ .Values.ingestion.snapshotKeepLatest | quote }}
+            env:
+              - name: DATABASE_URL
+                valueFrom:
+                  secretKeyRef:
+                    name: {{ $secretName }}
+                    key: database-url
+              - name: POLARS_MAX_THREADS
+                value: {{ .Values.ingestion.polarsMaxThreads | quote }}
+              - name: ENVIRONMENT
+                value: {{ .Values.environment | quote }}
+              - name: IMAGE_TAG
+                value: {{ .Values.ingestion.image.tag | quote }}
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                cpu: 1500m
+                memory: 1536Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+            volumeMounts:
+              - name: ingestion-data
+                mountPath: /data
+          volumes:
+            - name: ingestion-data
+              {{- if .Values.ingestion.storage.enabled }}
+              persistentVolumeClaim:
+                claimName: {{ $fullName }}-ingestion-data
+              {{- else }}
+              emptyDir: {}
+              {{- end }}
 {{- else if eq .Values.ingestion.mode "watch" }}
 # Alternative single-pod continuous streaming watch daemon
 apiVersion: apps/v1

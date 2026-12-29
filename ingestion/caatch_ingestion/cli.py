@@ -9,6 +9,18 @@ from pathlib import Path
 import polars as pl
 
 from caatch_ingestion.config import FetchConfig, SeedConfig
+from caatch_ingestion.disk_pipelines import (
+    VALID_TARGETS,
+    materialize_processed_to_snapshot,
+    resolve_storage_target,
+    run_compute_similarities_on_disk,
+    run_deduplicate_on_disk,
+    run_enrich_descriptions_on_disk,
+    run_precompute_on_disk,
+    run_promote_publications_on_disk,
+    run_quality_check_on_disk,
+    run_refresh_weights_on_disk,
+)
 from caatch_ingestion.extraction import (
     ArticleLinkExtractor,
     ExtractionConfig,
@@ -31,6 +43,15 @@ from caatch_ingestion.runner import (
     trigger_weight_refresh,
 )
 from caatch_ingestion.schemas import ENTITY_TYPES
+from caatch_ingestion.snapshot import (
+    SUPPORTED_DISK_FORMATS,
+    diff_snapshots,
+    export_db_snapshot,
+    list_snapshots,
+    prune_snapshots,
+    restore_db_snapshot,
+    verify_snapshot,
+)
 from caatch_ingestion.sources.wiki_current_events import WikiCurrentEventsClient
 from caatch_ingestion.storage import ParquetStore
 from caatch_ingestion.storyline_llm import (
@@ -42,6 +63,54 @@ DEFAULT_CONFIG_PATH = (
     Path(__file__).resolve().parent.parent / "config" / "eu_nato_us_europe.yaml"
 )
 DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
+
+
+def _add_storage_target_args(
+    subparser: argparse.ArgumentParser,
+    *,
+    default_target: str = "cockroach",
+    include_database_url: bool = True,
+) -> None:
+    """Add unified dual-target (`cockroach` | `parquet` | `jsonl` | `disk` | `both`) flags."""
+    subparser.add_argument(
+        "--target",
+        type=str,
+        choices=list(VALID_TARGETS),
+        default=default_target,
+        help=(
+            "Storage target: 'cockroach' (DB only), 'parquet'/'jsonl'/'disk' (offline disk snapshot only), "
+            f"or 'both' (run on CockroachDB + save versioned disk snapshot). Default: {default_target}."
+        ),
+    )
+    subparser.add_argument(
+        "--format",
+        dest="disk_format",
+        type=str,
+        choices=list(SUPPORTED_DISK_FORMATS),
+        default="parquet",
+        help="Disk snapshot format when saving to disk ('parquet' or 'jsonl', default: parquet).",
+    )
+    subparser.add_argument(
+        "--snapshot-version",
+        type=str,
+        default="latest",
+        help="Input disk snapshot version when --target is disk/parquet/jsonl (default: latest).",
+    )
+    subparser.add_argument(
+        "--output-version",
+        type=str,
+        default=None,
+        help="Explicit output snapshot version tag when saving to disk (default: UTC timestamp).",
+    )
+    if include_database_url:
+        subparser.add_argument(
+            "--database-url",
+            type=str,
+            default=os.getenv(
+                "DATABASE_URL", "cockroachdb+asyncpg://root@localhost:26257/caatch"
+            ),
+            help="Target CockroachDB/PostgreSQL/SQLite URL (defaults to $DATABASE_URL).",
+        )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -181,13 +250,13 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="With --stream, also stream micro-batches directly into --database-url.",
     )
+    _add_storage_target_args(
+        p_ingest, default_target="parquet", include_database_url=True
+    )
     p_ingest.add_argument(
-        "--database-url",
-        type=str,
-        default=os.getenv(
-            "DATABASE_URL", "cockroachdb+asyncpg://root@localhost:26257/caatch"
-        ),
-        help="Target database URL when --auto-load is enabled.",
+        "--save-snapshot",
+        action="store_true",
+        help="After ingest finishes, also materialize a checksummed versioned disk snapshot under <data-dir>/snapshots/.",
     )
     p_ingest.add_argument(
         "--recompute-url",
@@ -242,12 +311,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Destination sink URI (repeatable): parquet, jsonl://-, https://..., or DB URL.",
     )
     p_watch.add_argument("--auto-load", action="store_true")
-    p_watch.add_argument(
-        "--database-url",
-        type=str,
-        default=os.getenv(
-            "DATABASE_URL", "cockroachdb+asyncpg://root@localhost:26257/caatch"
-        ),
+    _add_storage_target_args(
+        p_watch, default_target="parquet", include_database_url=True
     )
     p_watch.add_argument(
         "--recompute-url",
@@ -326,12 +391,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_backfill.add_argument("--sink", action="append", dest="sinks", default=None)
     p_backfill.add_argument("--auto-load", action="store_true")
-    p_backfill.add_argument(
-        "--database-url",
-        type=str,
-        default=os.getenv(
-            "DATABASE_URL", "cockroachdb+asyncpg://root@localhost:26257/caatch"
-        ),
+    _add_storage_target_args(
+        p_backfill, default_target="parquet", include_database_url=True
     )
     p_backfill.add_argument(
         "--recompute-url",
@@ -465,6 +526,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_weights.add_argument("--max-retries", type=int, default=5)
     p_weights.add_argument("--backoff-base", type=float, default=2.0)
     p_weights.add_argument("--backoff-max", type=float, default=60.0)
+    _add_storage_target_args(p_weights, default_target="cockroach")
 
     # deduplicate (smart context-aware entity deduplication pipeline trigger)
     p_dedup = subparsers.add_parser(
@@ -483,6 +545,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dedup.add_argument("--max-retries", type=int, default=5)
     p_dedup.add_argument("--backoff-base", type=float, default=2.0)
     p_dedup.add_argument("--backoff-max", type=float, default=60.0)
+    _add_storage_target_args(p_dedup, default_target="cockroach")
 
     # compute-similarities (hybrid 128-dim people vector & Top-K similarity pipeline)
     p_sim = subparsers.add_parser(
@@ -501,6 +564,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sim.add_argument("--max-retries", type=int, default=5)
     p_sim.add_argument("--backoff-base", type=float, default=2.0)
     p_sim.add_argument("--backoff-max", type=float, default=60.0)
+    _add_storage_target_args(p_sim, default_target="cockroach")
 
     # enrich-descriptions (Wikipedia bio enrichment pipeline for missing/placeholder bios)
     p_enrich = subparsers.add_parser(
@@ -520,6 +584,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_enrich.add_argument("--max-retries", type=int, default=5)
     p_enrich.add_argument("--backoff-base", type=float, default=2.0)
     p_enrich.add_argument("--backoff-max", type=float, default=60.0)
+    _add_storage_target_args(p_enrich, default_target="cockroach")
 
     # promote-publications (promote news sources into Publication entities + MENTIONS links)
     p_pub = subparsers.add_parser(
@@ -537,6 +602,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pub.add_argument("--max-retries", type=int, default=5)
     p_pub.add_argument("--backoff-base", type=float, default=2.0)
     p_pub.add_argument("--backoff-max", type=float, default=60.0)
+    _add_storage_target_args(p_pub, default_target="cockroach")
 
     # compact
     p_compact = subparsers.add_parser(
@@ -608,19 +674,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_qc.add_argument("--max-retries", type=int, default=5)
     p_qc.add_argument("--backoff-base", type=float, default=1.0)
     p_qc.add_argument("--backoff-max", type=float, default=60.0)
+    _add_storage_target_args(p_qc, default_target="cockroach")
 
     # precompute (offline/nearline embeddings, event clustering, article grouping & feed projections)
     p_pc = subparsers.add_parser(
         "precompute",
-        help="Run offline/nearline embeddings, event clustering, article grouping, and feed projections directly against CockroachDB.",
+        help="Run offline/nearline embeddings, event clustering, article grouping, and feed projections (CockroachDB, disk Parquet/JSONL, or both).",
     )
-    p_pc.add_argument(
-        "--database-url",
-        type=str,
-        default=os.getenv(
-            "DATABASE_URL", "cockroachdb+asyncpg://root@localhost:26257/caatch"
-        ),
-    )
+    _add_storage_target_args(p_pc, default_target="cockroach")
     p_pc.add_argument("--lookback-hours", type=float, default=72.0)
     p_pc.add_argument("--max-publications", type=int, default=1000)
     p_pc.add_argument("--limit-event-projections", type=int, default=2000)
@@ -661,6 +722,80 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Only drain dirty_work_queue (fast 2-min worker mode; skips unembedded/backfill scans).",
     )
+
+    # snapshot (versioned full-database disk export/restore/verify/diff/prune)
+    p_snap = subparsers.add_parser(
+        "snapshot",
+        help="Export, restore, list, verify, diff, or prune checksummed versioned database snapshots on disk.",
+    )
+    snap_sub = p_snap.add_subparsers(dest="snapshot_action", required=True)
+
+    p_snap_exp = snap_sub.add_parser(
+        "export",
+        help="Export full database tables into a versioned checksummed Parquet/JSONL snapshot on disk.",
+    )
+    p_snap_exp.add_argument(
+        "--database-url",
+        type=str,
+        default=os.getenv(
+            "DATABASE_URL", "cockroachdb+asyncpg://root@localhost:26257/caatch"
+        ),
+    )
+    p_snap_exp.add_argument("--version", type=str, default=None)
+    p_snap_exp.add_argument(
+        "--format",
+        dest="disk_format",
+        type=str,
+        choices=list(SUPPORTED_DISK_FORMATS),
+        default="parquet",
+    )
+    p_snap_exp.add_argument("--include-users", action="store_true")
+    p_snap_exp.add_argument("--notes", type=str, default=None)
+    p_snap_exp.add_argument(
+        "--prune-keep",
+        type=int,
+        default=None,
+        help="Optionally prune older snapshots after export, keeping the newest N versions.",
+    )
+
+    p_snap_res = snap_sub.add_parser(
+        "restore",
+        help="Reproduce the full database cleanly from any versioned disk snapshot.",
+    )
+    p_snap_res.add_argument(
+        "--database-url",
+        type=str,
+        default=os.getenv(
+            "DATABASE_URL", "cockroachdb+asyncpg://root@localhost:26257/caatch"
+        ),
+    )
+    p_snap_res.add_argument("--version", type=str, default="latest")
+    p_snap_res.add_argument(
+        "--clear",
+        action="store_true",
+        help="Delete existing rows in reverse FK order before restoring.",
+    )
+    p_snap_res.add_argument("--batch-size", type=int, default=1000)
+    p_snap_res.add_argument("--concurrency", type=int, default=4)
+    p_snap_res.add_argument("--skip-verify", action="store_true")
+
+    snap_sub.add_parser("list", help="List all versioned database snapshots on disk.")
+
+    p_snap_ver = snap_sub.add_parser(
+        "verify", help="Verify SHA-256 checksums and row counts of a disk snapshot."
+    )
+    p_snap_ver.add_argument("--version", type=str, default="latest")
+
+    p_snap_diff = snap_sub.add_parser(
+        "diff", help="Compare table counts and checksums between two snapshot versions."
+    )
+    p_snap_diff.add_argument("version_a", type=str)
+    p_snap_diff.add_argument("version_b", type=str)
+
+    p_snap_prune = snap_sub.add_parser(
+        "prune", help="Delete older snapshot versions keeping the newest N."
+    )
+    p_snap_prune.add_argument("--keep", type=int, default=10)
 
     # inspect
     p_inspect = subparsers.add_parser(
@@ -746,6 +881,38 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     store = ParquetStore(args.data_dir)
+    snapshots_dir = args.data_dir / "snapshots"
+
+    def _sinks_for_target(
+        explicit_sinks: list[str] | None,
+        *,
+        target: str,
+        disk_format: str,
+        auto_load: bool,
+        database_url: str,
+    ) -> tuple[list[str], bool]:
+        mode, fmt = resolve_storage_target(target, disk_format)
+        sinks = list(explicit_sinks or [])
+        if not sinks:
+            if mode == "cockroach":
+                sinks = [database_url]
+            elif mode == "disk":
+                sinks = (
+                    ["parquet"]
+                    if fmt == "parquet"
+                    else [f"jsonl://{args.data_dir / 'stream' / 'events.jsonl'}"]
+                )
+            else:
+                disk_sink = (
+                    "parquet"
+                    if fmt == "parquet"
+                    else f"jsonl://{args.data_dir / 'stream' / 'events.jsonl'}"
+                )
+                sinks = [disk_sink, database_url]
+        eff_auto_load = bool(auto_load or mode in ("cockroach", "both"))
+        if eff_auto_load and database_url and database_url not in sinks:
+            sinks.append(database_url)
+        return sinks, eff_auto_load
 
     if args.command == "scopes":
         print(f"World registry: {len(COUNTRIES)} countries\n")
@@ -790,6 +957,13 @@ def main(argv: list[str] | None = None) -> int:
             cfg.gdelt.max_events = args.gdelt_max_events
 
         if args.stream:
+            eff_sinks, eff_auto_load = _sinks_for_target(
+                args.sinks,
+                target=args.target,
+                disk_format=args.disk_format,
+                auto_load=args.auto_load,
+                database_url=args.database_url,
+            )
             policy = RetryPolicy(
                 max_attempts=args.max_retries,
                 base_delay_seconds=args.backoff_base,
@@ -799,11 +973,11 @@ def main(argv: list[str] | None = None) -> int:
                 run_stream_cycle(
                     cfg,
                     store,
-                    sink_specs=args.sinks,
+                    sink_specs=eff_sinks,
                     include_wikidata=args.include_wikidata,
                     auto_backfill=True,
                     database_url=args.database_url,
-                    auto_load=args.auto_load,
+                    auto_load=eff_auto_load,
                     recompute_url=args.recompute_url,
                     cluster_events_url=args.cluster_events_url,
                     retry_policy=policy,
@@ -821,6 +995,29 @@ def main(argv: list[str] | None = None) -> int:
                 f"connections={stream_res.connections_emitted}, sources={stream_res.sources_emitted}"
             )
             print(f"Latest watermark   : {stream_res.latest_watermark}")
+            if args.save_snapshot:
+                mode, fmt = resolve_storage_target(args.target, args.disk_format)
+                if mode in ("cockroach", "both"):
+                    snap = asyncio.run(
+                        export_db_snapshot(
+                            args.database_url,
+                            snapshots_dir,
+                            version=args.output_version,
+                            fmt=fmt,
+                            source_pipeline="ingest_stream",
+                        )
+                    )
+                else:
+                    snap = materialize_processed_to_snapshot(
+                        store,
+                        snapshots_dir=snapshots_dir,
+                        version=args.output_version,
+                        fmt=fmt,
+                        source_pipeline="ingest_stream",
+                    )
+                print(
+                    f"Disk snapshot      : {snap.version} ({snap.format}, {snap.total_rows} rows)"
+                )
             return 0 if stream_res.slices_failed == 0 else 2
 
         result = asyncio.run(
@@ -831,6 +1028,24 @@ def main(argv: list[str] | None = None) -> int:
                 check_updates=args.check_updates,
             )
         )
+        mode, fmt = resolve_storage_target(args.target, args.disk_format)
+        if mode in ("cockroach", "both"):
+            asyncio.run(
+                load_parquet_to_database(
+                    store, args.database_url, incremental=True
+                )
+            )
+        if args.save_snapshot or mode in ("disk", "both"):
+            snap = materialize_processed_to_snapshot(
+                store,
+                snapshots_dir=snapshots_dir,
+                version=args.output_version,
+                fmt=fmt,
+                source_pipeline="ingest",
+            )
+            print(
+                f"Disk snapshot      : {snap.version} ({snap.format}, {snap.total_rows} rows)"
+            )
         print(f"Active filter      : {result.filter_summary}")
         if result.raw_snapshot_dir:
             print(f"Saved raw snapshot : {result.raw_snapshot_dir}")
@@ -854,6 +1069,13 @@ def main(argv: list[str] | None = None) -> int:
             cfg.filter.scopes = args.scopes
         if args.countries is not None:
             cfg.filter.countries = args.countries
+        eff_sinks, eff_auto_load = _sinks_for_target(
+            args.sinks,
+            target=args.target,
+            disk_format=args.disk_format,
+            auto_load=args.auto_load,
+            database_url=args.database_url,
+        )
         policy = RetryPolicy(
             max_attempts=args.max_retries,
             base_delay_seconds=args.backoff_base,
@@ -864,12 +1086,12 @@ def main(argv: list[str] | None = None) -> int:
                 cfg,
                 store,
                 interval_minutes=args.interval_minutes,
-                sink_specs=args.sinks,
+                sink_specs=eff_sinks,
                 include_wikidata_every=args.wikidata_every,
                 compact_every=args.compact_every,
                 prune_raw_days=args.prune_raw_days,
                 database_url=args.database_url,
-                auto_load=args.auto_load,
+                auto_load=eff_auto_load,
                 recompute_url=args.recompute_url,
                 cluster_events_url=args.cluster_events_url,
                 retry_policy=policy,
@@ -967,9 +1189,13 @@ def main(argv: list[str] | None = None) -> int:
             cfg.gdelt.max_events = args.gdelt_max_events
         if args.gdelt_min_mentions is not None:
             cfg.gdelt.min_mentions = args.gdelt_min_mentions
-        sinks = list(args.sinks or ["parquet"])
-        if args.auto_load and args.database_url and args.database_url not in sinks:
-            sinks.append(args.database_url)
+        sinks, _ = _sinks_for_target(
+            args.sinks,
+            target=args.target,
+            disk_format=args.disk_format,
+            auto_load=args.auto_load,
+            database_url=args.database_url,
+        )
         policy = RetryPolicy(
             max_attempts=args.max_retries,
             base_delay_seconds=args.backoff_base,
@@ -1038,6 +1264,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "refresh-weights":
+        mode, fmt = resolve_storage_target(args.target, args.disk_format)
+        if mode == "disk":
+            stats_dict, out_snap = run_refresh_weights_on_disk(
+                snapshots_dir,
+                input_version=args.snapshot_version,
+                output_version=args.output_version,
+                fmt=fmt,
+            )
+            print(f"Weight pipeline mode : {stats_dict.get('mode')}")
+            print(f"Links processed      : {stats_dict.get('links_processed')}")
+            print(f"Links updated        : {stats_dict.get('links_updated')}")
+            print(f"Entities updated     : {stats_dict.get('entities_updated')}")
+            print(f"Disk snapshot        : {out_snap.version} ({out_snap.format})")
+            print(f"Duration (ms)        : {stats_dict.get('duration_ms')}")
+            return 0
         policy = RetryPolicy(
             max_attempts=args.max_retries,
             base_delay_seconds=args.backoff_base,
@@ -1057,9 +1298,43 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Entities updated     : {stats_dict.get('entities_updated')}")
         print(f"Batches              : {stats_dict.get('batches')}")
         print(f"Duration (ms)        : {stats_dict.get('duration_ms')}")
+        if mode == "both":
+            snap = asyncio.run(
+                export_db_snapshot(
+                    args.database_url,
+                    snapshots_dir,
+                    version=args.output_version,
+                    fmt=fmt,
+                    source_pipeline="refresh_weights",
+                )
+            )
+            print(f"Disk snapshot        : {snap.version} ({snap.format}, {snap.total_rows} rows)")
         return 0
 
     if args.command == "deduplicate":
+        mode, fmt = resolve_storage_target(args.target, args.disk_format)
+        if mode == "disk":
+            dstats, dedup_snap = run_deduplicate_on_disk(
+                snapshots_dir,
+                input_version=args.snapshot_version,
+                output_version=args.output_version,
+                fmt=fmt,
+                entity_type=args.entity_type,
+                dry_run=args.dry_run,
+                max_merges=args.max_merges,
+            )
+            print(f"Dedup dry_run        : {dstats.get('dry_run')}")
+            print(f"Candidates evaluated : {dstats.get('candidates_evaluated')}")
+            print(f"Clusters found       : {dstats.get('clusters_found')}")
+            print(f"Entities merged      : {dstats.get('entities_merged')}")
+            print(f"Connections relinked : {dstats.get('connections_relinked')}")
+            print(f"Sources relinked     : {dstats.get('sources_relinked')}")
+            if dedup_snap is not None:
+                print(
+                    f"Disk snapshot        : {dedup_snap.version} ({dedup_snap.format})"
+                )
+            print(f"Duration (ms)        : {dstats.get('duration_ms')}")
+            return 0
         policy = RetryPolicy(
             max_attempts=args.max_retries,
             base_delay_seconds=args.backoff_base,
@@ -1082,9 +1357,36 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Connections relinked : {dstats.get('connections_relinked')}")
         print(f"Sources relinked     : {dstats.get('sources_relinked')}")
         print(f"Duration (ms)        : {dstats.get('duration_ms')}")
+        if mode == "both" and not args.dry_run:
+            snap = asyncio.run(
+                export_db_snapshot(
+                    args.database_url,
+                    snapshots_dir,
+                    version=args.output_version,
+                    fmt=fmt,
+                    source_pipeline="deduplicate",
+                )
+            )
+            print(f"Disk snapshot        : {snap.version} ({snap.format}, {snap.total_rows} rows)")
         return 0
 
     if args.command == "compute-similarities":
+        mode, fmt = resolve_storage_target(args.target, args.disk_format)
+        if mode == "disk":
+            sstats, out_snap = run_compute_similarities_on_disk(
+                snapshots_dir,
+                input_version=args.snapshot_version,
+                output_version=args.output_version,
+                fmt=fmt,
+                top_k=args.top_k,
+                min_score=args.min_score,
+            )
+            print(f"People processed     : {sstats.get('people_processed')}")
+            print(f"Vectors stored       : {sstats.get('vectors_stored')}")
+            print(f"Similarity pairs     : {sstats.get('similarity_pairs_stored')}")
+            print(f"Disk snapshot        : {out_snap.version} ({out_snap.format})")
+            print(f"Duration (ms)        : {sstats.get('duration_ms')}")
+            return 0
         policy = RetryPolicy(
             max_attempts=args.max_retries,
             base_delay_seconds=args.backoff_base,
@@ -1104,9 +1406,37 @@ def main(argv: list[str] | None = None) -> int:
             f"Vector version/dim   : {sstats.get('vector_version')} ({sstats.get('vector_dim')}d)"
         )
         print(f"Duration (ms)        : {sstats.get('duration_ms')}")
+        if mode == "both":
+            snap = asyncio.run(
+                export_db_snapshot(
+                    args.database_url,
+                    snapshots_dir,
+                    version=args.output_version,
+                    fmt=fmt,
+                    source_pipeline="compute_similarities",
+                )
+            )
+            print(f"Disk snapshot        : {snap.version} ({snap.format}, {snap.total_rows} rows)")
         return 0
 
     if args.command == "enrich-descriptions":
+        mode, fmt = resolve_storage_target(args.target, args.disk_format)
+        if mode == "disk":
+            estats, out_snap = run_enrich_descriptions_on_disk(
+                snapshots_dir,
+                input_version=args.snapshot_version,
+                output_version=args.output_version,
+                fmt=fmt,
+                entity_type=args.entity_type,
+                limit=args.limit,
+                clear_placeholders=not args.keep_placeholders,
+            )
+            print(f"Candidates scanned   : {estats.get('candidates_scanned')}")
+            print(f"Enriched with bios   : {estats.get('enriched_count')}")
+            print(f"Placeholders cleared : {estats.get('placeholders_cleared')}")
+            print(f"Disk snapshot        : {out_snap.version} ({out_snap.format})")
+            print(f"Duration (ms)        : {estats.get('duration_ms')}")
+            return 0
         policy = RetryPolicy(
             max_attempts=args.max_retries,
             base_delay_seconds=args.backoff_base,
@@ -1126,9 +1456,36 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Placeholders cleared : {estats.get('placeholders_cleared')}")
         print(f"Wikipedia sources    : {estats.get('sources_added')}")
         print(f"Duration (ms)        : {estats.get('duration_ms')}")
+        if mode == "both":
+            snap = asyncio.run(
+                export_db_snapshot(
+                    args.database_url,
+                    snapshots_dir,
+                    version=args.output_version,
+                    fmt=fmt,
+                    source_pipeline="enrich_descriptions",
+                )
+            )
+            print(f"Disk snapshot        : {snap.version} ({snap.format}, {snap.total_rows} rows)")
         return 0
 
     if args.command == "promote-publications":
+        mode, fmt = resolve_storage_target(args.target, args.disk_format)
+        if mode == "disk":
+            pstats, out_snap = run_promote_publications_on_disk(
+                snapshots_dir,
+                input_version=args.snapshot_version,
+                output_version=args.output_version,
+                fmt=fmt,
+                limit=args.limit,
+            )
+            print(f"Sources scanned      : {pstats.get('sources_scanned')}")
+            print(f"Publications created : {pstats.get('publications_created')}")
+            print(f"Publications reused  : {pstats.get('publications_reused')}")
+            print(f"MENTIONS created     : {pstats.get('mentions_created')}")
+            print(f"Disk snapshot        : {out_snap.version} ({out_snap.format})")
+            print(f"Duration (ms)        : {pstats.get('duration_ms')}")
+            return 0
         policy = RetryPolicy(
             max_attempts=args.max_retries,
             base_delay_seconds=args.backoff_base,
@@ -1146,17 +1503,34 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Publications reused  : {pstats.get('publications_reused')}")
         print(f"MENTIONS created     : {pstats.get('mentions_created')}")
         print(f"Duration (ms)        : {pstats.get('duration_ms')}")
+        if mode == "both":
+            snap = asyncio.run(
+                export_db_snapshot(
+                    args.database_url,
+                    snapshots_dir,
+                    version=args.output_version,
+                    fmt=fmt,
+                    source_pipeline="promote_publications",
+                )
+            )
+            print(f"Disk snapshot        : {snap.version} ({snap.format}, {snap.total_rows} rows)")
         return 0
 
     if args.command == "quality-check":
-        policy = RetryPolicy(
-            max_attempts=args.max_retries,
-            base_delay_seconds=args.backoff_base,
-            max_delay_seconds=args.backoff_max,
-        )
-        qreport = asyncio.run(
-            trigger_backend_pipeline(args.url, params={}, retry_policy=policy)
-        )
+        mode, _fmt = resolve_storage_target(args.target, args.disk_format)
+        if mode == "disk":
+            qreport = run_quality_check_on_disk(
+                snapshots_dir, input_version=args.snapshot_version
+            )
+        else:
+            policy = RetryPolicy(
+                max_attempts=args.max_retries,
+                base_delay_seconds=args.backoff_base,
+                max_delay_seconds=args.backoff_max,
+            )
+            qreport = asyncio.run(
+                trigger_backend_pipeline(args.url, params={}, retry_policy=policy)
+            )
         status = str(qreport.get("overall_status", "fail"))
         raw_score = qreport.get("overall_score", 0.0)
         score = float(raw_score) if isinstance(raw_score, (int, float, str)) else 0.0
@@ -1208,14 +1582,15 @@ def main(argv: list[str] | None = None) -> int:
                 clear=args.clear,
             )
         )
-        mode = "incremental" if load_stats.incremental else "full"
-        print(f"Load mode          : {mode}")
+        load_mode = "incremental" if load_stats.incremental else "full"
+        print(f"Load mode          : {load_mode}")
         print(f"Loaded entities    : {load_stats.entities_loaded}")
         print(f"Loaded connections : {load_stats.connections_loaded}")
         print(f"Loaded sources     : {load_stats.sources_loaded}")
         return 0
 
     if args.command == "precompute":
+        mode, fmt = resolve_storage_target(args.target, args.disk_format)
         base_llm_cfg = StorylineLLMConfig.from_env()
         llm_cfg = StorylineLLMConfig(
             provider=(args.storyline_llm_provider or base_llm_cfg.provider),
@@ -1234,6 +1609,30 @@ def main(argv: list[str] | None = None) -> int:
             min_subevents_for_llm=base_llm_cfg.min_subevents_for_llm,
             cpu_threads=base_llm_cfg.cpu_threads,
         )
+        if mode == "disk":
+            pc_dict, out_snap = asyncio.run(
+                run_precompute_on_disk(
+                    snapshots_dir,
+                    input_version=args.snapshot_version,
+                    output_version=args.output_version,
+                    fmt=fmt,
+                    lookback_hours=args.lookback_hours,
+                    min_parent_subevents=args.min_parent_subevents,
+                    max_people_storylines=(
+                        0 if args.dirty_only else args.max_people_storylines
+                    ),
+                    storyline_llm_config=llm_cfg,
+                )
+            )
+            print(f"Precompute mode      : disk:{fmt}")
+            print(f"Events embedded      : {pc_dict.get('events_embedded')}")
+            print(
+                f"Parents / Subevents  : {pc_dict.get('parent_events_upserted')} / "
+                f"{pc_dict.get('subevents_grouped')} (classified={pc_dict.get('events_classified')})"
+            )
+            print(f"Disk snapshot        : {out_snap.version} ({out_snap.format}, {out_snap.total_rows} rows)")
+            print(f"Duration (ms)        : {pc_dict.get('duration_ms')}")
+            return 0
         pc_stats = asyncio.run(
             run_ingestion_precompute(
                 args.database_url,
@@ -1270,7 +1669,111 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Person projections   : {pc_stats.person_projections_written}")
         print(f"Smart ranks updated  : {pc_stats.smart_ranks_updated}")
         print(f"Duration (ms)        : {pc_stats.duration_ms}")
+        if mode == "both":
+            snap = asyncio.run(
+                export_db_snapshot(
+                    args.database_url,
+                    snapshots_dir,
+                    version=args.output_version,
+                    fmt=fmt,
+                    source_pipeline="precompute",
+                )
+            )
+            print(f"Disk snapshot        : {snap.version} ({snap.format}, {snap.total_rows} rows)")
         return 0
+
+    if args.command == "snapshot":
+        if args.snapshot_action == "export":
+            snap_manifest = asyncio.run(
+                export_db_snapshot(
+                    args.database_url,
+                    snapshots_dir,
+                    version=args.version,
+                    fmt=args.disk_format,
+                    include_users=args.include_users,
+                    notes=args.notes,
+                )
+            )
+            print(f"Snapshot version   : {snap_manifest.version}")
+            print(f"Format             : {snap_manifest.format}")
+            print(f"Alembic revision   : {snap_manifest.alembic_revision}")
+            print(
+                f"Total rows / bytes : {snap_manifest.total_rows:,} / {snap_manifest.total_bytes:,}"
+            )
+            for tname, tmeta in snap_manifest.tables.items():
+                print(
+                    f"  {tname:26s} {tmeta.row_count:>9,d} rows  {tmeta.byte_size:>10,d} B  sha256={tmeta.sha256[:12]}"
+                )
+            if args.prune_keep is not None:
+                removed = prune_snapshots(snapshots_dir, keep_latest=args.prune_keep)
+                print(f"Pruned snapshots   : {removed}")
+            return 0
+
+        if args.snapshot_action == "restore":
+            rstats = asyncio.run(
+                restore_db_snapshot(
+                    args.database_url,
+                    snapshots_dir,
+                    version=args.version,
+                    clear=args.clear,
+                    batch_size=args.batch_size,
+                    concurrency=args.concurrency,
+                    verify_checksums=not args.skip_verify,
+                )
+            )
+            print(f"Restored version   : {rstats.version} ({rstats.format})")
+            print(f"Total rows         : {rstats.total_rows_restored:,}")
+            print(f"Duration (ms)      : {rstats.duration_ms}")
+            for tname, cnt in rstats.tables_restored.items():
+                print(f"  {tname:26s} {cnt:>9,d} rows")
+            return 0
+
+        if args.snapshot_action == "list":
+            snaps = list_snapshots(snapshots_dir)
+            if not snaps:
+                print(f"No snapshots stored under {snapshots_dir}")
+                return 0
+            print(f"{'VERSION':22s} {'FORMAT':8s} {'PIPELINE':20s} {'ROWS':>10s} {'BYTES':>11s}  CREATED_AT")
+            print("-" * 96)
+            for item in snaps:
+                print(
+                    f"{item.get('version', '')!s:22s} "
+                    f"{item.get('format', '')!s:8s} "
+                    f"{item.get('source_pipeline', '')!s:20s} "
+                    f"{int(item.get('total_rows', 0)):>10,d} "
+                    f"{int(item.get('total_bytes', 0)):>11,d}  "
+                    f"{item.get('created_at', '')}"
+                )
+            return 0
+
+        if args.snapshot_action == "verify":
+            ver_res = verify_snapshot(snapshots_dir, version=args.version)
+            print(
+                f"Snapshot {ver_res.version}: {'VALID' if ver_res.valid else 'INVALID'} "
+                f"({ver_res.checked_tables} tables, {ver_res.total_rows:,} rows)"
+            )
+            for err in ver_res.errors:
+                print(f"  ERROR: {err}")
+            return 0 if ver_res.valid else 2
+
+        if args.snapshot_action == "diff":
+            dres = diff_snapshots(snapshots_dir, args.version_a, args.version_b)
+            print(
+                f"Diff {dres['version_a']} -> {dres['version_b']} "
+                f"(total rows: {dres['total_rows_a']:,} -> {dres['total_rows_b']:,}, "
+                f"delta={dres['total_row_delta']:+,d})"
+            )
+            for tname, tdelta in dres["tables"].items():
+                marker = "*" if tdelta["changed"] else " "
+                print(
+                    f"  {marker} {tname:26s} {tdelta['rows_a']:>9,d} -> {tdelta['rows_b']:>9,d} ({tdelta['row_delta']:+,d})"
+                )
+            return 0
+
+        if args.snapshot_action == "prune":
+            removed = prune_snapshots(snapshots_dir, keep_latest=args.keep)
+            print(f"Pruned {removed} older snapshot(s), kept latest {args.keep}.")
+            return 0
 
     if args.command == "inspect":
         _print_inspect(store, args.limit)

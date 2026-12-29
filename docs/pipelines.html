@@ -122,6 +122,12 @@
                   <td>Read-only aggregated assertions; alerts on regression.</td>
                 </tr>
                 <tr>
+                  <td><a href="#quality-storage"><strong>db-snapshot</strong></a></td>
+                  <td>Nightly + on-demand</td>
+                  <td>Exports immutable, SHA-256 checksummed database versions to disk (Parquet or JSONL.gz) for full database reproduction and offline pipelines.</td>
+                  <td>Keyset batched reads, automatic retention pruning, and user-table PII exclusion by default.</td>
+                </tr>
+                <tr>
                   <td><a href="#quality-storage"><strong>ingest-compact</strong></a></td>
                   <td>Nightly</td>
                   <td>Compacts archival Parquet shards and prunes expired raw snapshots.</td>
@@ -337,9 +343,11 @@
 
         <!-- 9. QUALITY & STORAGE -->
         <section id="quality-storage" class="section">
-          <h2>9. Data Quality &amp; Storage Maintenance</h2>
+          <h2>9. Data Quality, Versioned Snapshots &amp; Dual-Target Storage</h2>
           <ul>
             <li><strong>Automated quality audit (<code>quality-check</code>):</strong> nightly runs read-only health checks covering duplicate rates, missing biographies, broken links, ideological source balance across Left/Center/Right outlets, and curated golden truth assertions.</li>
+            <li><strong>Versioned disk snapshots (<code>snapshot export</code> / <code>restore</code>):</strong> every night (and on demand) the entire knowledge graph—entities, artificial Storylines, weighted connections, provenance sources, media ratings, embeddings, similarities, projections, and alias tombstones—is exported to immutable, SHA-256 checksummed directories under <code>data/snapshots/&lt;version&gt;/</code> in Zstd Parquet or gzipped JSONL. A brand-new cluster reproduces the exact database state via <code>caatch-ingest snapshot restore</code> (automatically invoked by <code>./deploy.sh --clean dev</code>).</li>
+            <li><strong>Dual-target pipelines (<code>--target cockroach | parquet | jsonl | both</code>):</strong> every pipeline (<code>ingest</code>, <code>precompute</code>, <code>refresh-weights</code>, <code>deduplicate</code>, <code>compute-similarities</code>, <code>promote-publications</code>, <code>enrich-descriptions</code>, <code>quality-check</code>) can write directly to CockroachDB, run 100% offline against versioned Parquet/JSONL disk snapshots (creating a new child version with <code>parent_version</code> lineage), or update both simultaneously.</li>
             <li><strong>Archive compaction (<code>ingest-compact</code>):</strong> nightly compacts small incremental Parquet files into larger analytical partitions and prunes expired raw snapshots past the retention window.</li>
           </ul>
         </section>

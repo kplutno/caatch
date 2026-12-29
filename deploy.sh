@@ -155,7 +155,27 @@ if [ "$ENV" = "dev" ] && [ -z "$CI" ]; then
     sleep 1
   done
 
-  if [ -d "data/processed" ] && command -v poetry >/dev/null 2>&1; then
+  if [ -f "data/snapshots/LATEST" ] && command -v poetry >/dev/null 2>&1; then
+    SNAP_VER=$(tr -d '[:space:]' < data/snapshots/LATEST)
+    echo "Restoring versioned disk snapshot ($SNAP_VER) into dev CockroachDB (dev-only)..."
+    pgrep -f "port-forward svc/caatch-cockroach" | xargs kill -9 2>/dev/null || true
+    kubectl port-forward svc/caatch-cockroach 26257:26257 >/dev/null 2>&1 &
+    CRDB_PF_PID=$!
+
+    for _ in $(seq 1 15); do
+      if (echo >/dev/tcp/127.0.0.1/26257) 2>/dev/null; then
+        break
+      fi
+      sleep 1
+    done
+
+    RESTORE_FLAGS=""
+    if [ "$CLEAN" = true ]; then
+      RESTORE_FLAGS="--clear"
+    fi
+    (cd ingestion && poetry run caatch-ingest snapshot restore --version "$SNAP_VER" --database-url "cockroachdb+asyncpg://root@localhost:26257/caatch" $RESTORE_FLAGS)
+    kill "$CRDB_PF_PID" 2>/dev/null || true
+  elif [ -d "data/processed" ] && command -v poetry >/dev/null 2>&1; then
     echo "Loading local Parquet dataset into dev CockroachDB (dev-only)..."
     pgrep -f "port-forward svc/caatch-cockroach" | xargs kill -9 2>/dev/null || true
     kubectl port-forward svc/caatch-cockroach 26257:26257 >/dev/null 2>&1 &

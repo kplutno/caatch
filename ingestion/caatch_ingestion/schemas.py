@@ -12,7 +12,7 @@ ENTITY_TYPES: tuple[str, ...] = (
 
 ENTITY_TYPE_ENUM = pl.Enum(list(ENTITY_TYPES))
 CONNECTION_LABEL_ENUM = pl.Enum(
-    ["MEMBER_OF", "LOCATED_IN", "ATTENDED", "MENTIONS", "AUTHORED"]
+    ["MEMBER_OF", "LOCATED_IN", "ATTENDED", "MENTIONS", "AUTHORED", "PART_OF"]
 )
 TARGET_TYPE_ENUM = pl.Enum(
     ["person", "event", "place", "organization", "publication", "connection"]
@@ -32,6 +32,7 @@ ALLOWED_CONNECTIONS: dict[str, dict[str, set[str]]] = {
     },
     "event": {
         "LOCATED_IN": {"place"},
+        "PART_OF": {"event"},
     },
     "place": {
         "LOCATED_IN": {"place"},

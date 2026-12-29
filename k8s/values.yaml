@@ -96,12 +96,15 @@ ingestion:
   schedules:
     stream: "*/15 * * * *"
     refresh: "15 3 * * *"
+    snapshot: "30 3 * * *"
     compact: "45 3 * * *"
     weights: "0 */6 * * *"
     dedup: "15 4 * * *"
     similarity: "30 4 * * *"
     enrich: "0 5 * * *"
     quality: "45 5 * * *"
+  snapshotFormat: "parquet"
+  snapshotKeepLatest: 10
   watchIntervalMinutes: 15
   refreshStaleAfterDays: 7
   pruneRawDays: 14
