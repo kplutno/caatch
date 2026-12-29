@@ -1,11 +1,7 @@
-import uuid
-from datetime import datetime
+"""Tests for Publication CRUD, MENTIONS connections, and event publication pagination."""
 
 import pytest
 from httpx import AsyncClient
-from sqlmodel.ext.asyncio.session import AsyncSession
-
-from app.models.source import SourceReference
 
 
 @pytest.mark.asyncio
@@ -30,7 +26,7 @@ async def test_publication_crud_mentions_and_event_publications_pagination(
                 "name": "Reuters: NATO ministers agree on eastern defense",
                 "url": "https://reuters.com/world/nato-ministerial-2026",
                 "publisher": "Reuters",
-                "occurred_at": "2026-12-28T17:00:00",
+                "published_at": "2026-12-28T17:00:00",
             },
         )
     ).json()
@@ -41,7 +37,7 @@ async def test_publication_crud_mentions_and_event_publications_pagination(
                 "name": "PAP: Allied talks conclude in Warsaw",
                 "url": "https://pap.pl/nato-warsaw-2026",
                 "publisher": "PAP",
-                "occurred_at": "2026-12-28T18:00:00",
+                "published_at": "2026-12-28T18:00:00",
             },
         )
     ).json()
@@ -74,44 +70,3 @@ async def test_publication_crud_mentions_and_event_publications_pagination(
     assert data["items"][0]["counterpart_type"] == "publication"
     assert data["items"][0]["counterpart_publisher"] in {"Reuters", "PAP"}
     assert data["items"][0]["counterpart_url"].startswith("https://")
-
-
-@pytest.mark.asyncio
-async def test_promote_sources_to_publications_backfill(
-    client: AsyncClient,
-    db_session: AsyncSession,
-):
-    """Batch promote_publications job turns gdelt_news sources into Publication entities."""
-    ev = (
-        await client.post(
-            "/api/events",
-            json={
-                "name": "Brussels Council 2026",
-                "occurred_at": "2026-12-28T12:00:00",
-            },
-        )
-    ).json()
-    db_session.add(
-        SourceReference(
-            target_type="event",
-            target_id=uuid.UUID(ev["id"]),
-            source_name="gdelt_news",
-            external_id="evt-1",
-            url="https://www.politico.eu/article/brussels-council/?utm_source=test",
-            title="politico.eu: EU leaders meet in Brussels",
-            fetched_at=datetime(2026, 12, 28, 12, 30),
-        )
-    )
-    await db_session.commit()
-
-    from app.batch_jobs import run_batch_job
-
-    stats = await run_batch_job(db_session, "promote_publications")
-    assert stats["publications_created"] == 1
-    assert stats["mentions_created"] == 1
-
-    ev_pubs = (await client.get(f"/api/events/{ev['id']}/publications")).json()
-    assert ev_pubs["total"] == 1
-    item = ev_pubs["items"][0]
-    assert item["counterpart_publisher"] == "Politico Europe"
-    assert item["counterpart_url"] == "https://politico.eu/article/brussels-council"

@@ -23,6 +23,7 @@ from app.services.security import (
     hash_password,
     normalize_email,
     require_admin,
+    user_role_name,
     validate_password_strength,
 )
 
@@ -33,7 +34,7 @@ router = APIRouter(prefix="/api/users", tags=["users"])
 async def create_user(
     user_in: UserCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _admin: Annotated[User | None, Depends(require_admin)],
+    _admin: Annotated[User, Depends(require_admin)],
 ):
     """Admin-only user creation with explicit role assignment."""
     clean_name = user_in.name.strip()
@@ -64,7 +65,7 @@ async def create_user(
 @router.get("", response_model=PaginatedResponse[UserRead])
 async def read_users(
     session: Annotated[AsyncSession, Depends(get_session)],
-    _admin: Annotated[User | None, Depends(require_admin)],
+    _admin: Annotated[User, Depends(require_admin)],
     search: Annotated[
         str | None,
         Query(max_length=120, description="Optional search filter by name or email"),
@@ -114,7 +115,7 @@ async def update_user_role_or_status(
     payload: AdminUserUpdateRequest,
     request: Request,
     session: Annotated[AsyncSession, Depends(get_session)],
-    actor: Annotated[User | None, Depends(require_admin)],
+    actor: Annotated[User, Depends(require_admin)],
 ):
     """Admin-only role/status update with last-admin safeguard and instant token revocation."""
     target = await session.get(User, user_id)
@@ -160,12 +161,12 @@ async def update_user_role_or_status(
     log_security_event(
         "user_role_or_status_changed",
         outcome="success",
-        user_email=str(actor.email) if actor else "internal",
-        user_role="admin",
+        user_email=actor.email,
+        user_role=user_role_name(actor),
         client_ip=request.client.host if request.client else "unknown",
         details={
-            "target_email": str(target.email),
-            "new_role": str(getattr(target.role, "value", target.role)),
+            "target_email": target.email,
+            "new_role": user_role_name(target),
             "is_active": target.is_active,
         },
     )

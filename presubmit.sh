@@ -14,6 +14,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKEND_DIR="$REPO_ROOT/backend"
+PIPELINES_DIR="$REPO_ROOT/pipelines"
 FRONTEND_DIR="$REPO_ROOT/frontend"
 
 # ── Colour helpers ────────────────────────────────────────────────────────────
@@ -33,17 +34,19 @@ fail() { echo -e "${RED}${BOLD}  ✘ $*${RESET}"; failed+=("$*"); }
 
 # ── Argument parsing ──────────────────────────────────────────────────────────
 RUN_BACKEND=true
+RUN_PIPELINES=true
 RUN_FRONTEND=true
 RUN_INTEGRATION=false
 
 for arg in "$@"; do
   case "$arg" in
-    --backend)     RUN_FRONTEND=false ;;
-    --frontend)    RUN_BACKEND=false ;;
+    --backend)     RUN_FRONTEND=false; RUN_PIPELINES=false ;;
+    --pipelines)   RUN_BACKEND=false; RUN_FRONTEND=false ;;
+    --frontend)    RUN_BACKEND=false; RUN_PIPELINES=false ;;
     --integration) RUN_INTEGRATION=true ;;
     *)
       echo "Unknown flag: $arg"
-      echo "Usage: $0 [--backend] [--frontend] [--integration]"
+      echo "Usage: $0 [--backend] [--pipelines] [--frontend] [--integration]"
       exit 1
       ;;
   esac
@@ -84,6 +87,44 @@ if $RUN_BACKEND; then
     ok "pytest unit tests"
   else
     fail "pytest unit tests"
+  fi
+fi
+
+# ── Pipelines checks ──────────────────────────────────────────────────────────
+if $RUN_PIPELINES; then
+  echo -e "\n${BOLD}━━━ Pipelines ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}"
+
+  step "Installing Pipelines dependencies (poetry install)"
+  (cd "$PIPELINES_DIR" && poetry install --quiet) \
+    && ok "pipelines poetry install" \
+    || { fail "pipelines poetry install"; }
+
+  step "Ruff — pipelines lint (ruff check)"
+  if (cd "$PIPELINES_DIR" && poetry run ruff check .); then
+    ok "pipelines ruff check"
+  else
+    fail "pipelines ruff check"
+  fi
+
+  step "Ruff — pipelines format (ruff format --check)"
+  if (cd "$PIPELINES_DIR" && poetry run ruff format --check .); then
+    ok "pipelines ruff format"
+  else
+    fail "pipelines ruff format  →  run: cd pipelines && poetry run ruff format ."
+  fi
+
+  step "Mypy — pipelines type check"
+  if (cd "$PIPELINES_DIR" && poetry run mypy caatch_pipelines/); then
+    ok "pipelines mypy"
+  else
+    fail "pipelines mypy"
+  fi
+
+  step "Pytest — pipelines unit tests"
+  if (cd "$PIPELINES_DIR" && poetry run pytest tests/ -v); then
+    ok "pipelines pytest"
+  else
+    fail "pipelines pytest"
   fi
 fi
 
@@ -195,7 +236,11 @@ if $RUN_INTEGRATION; then
   fi
 
   step "Running integration tests (pytest tests/integration/)"
-  if (cd "$REPO_ROOT" && pip install --quiet requests pytest && pytest tests/integration/ -v); then
+  ADMIN_PW="$(kubectl get secret caatch-secrets -o jsonpath='{.data.bootstrap-admin-password}' 2>/dev/null | base64 -d || true)"
+  if (cd "$REPO_ROOT" && pip install --quiet requests pytest && \
+      INTEGRATION_ADMIN_EMAIL="admin@caatch.app" \
+      INTEGRATION_ADMIN_PASSWORD="$ADMIN_PW" \
+      pytest tests/integration/ -v); then
     ok "pytest integration tests"
   else
     fail "pytest integration tests"

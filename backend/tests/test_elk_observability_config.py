@@ -114,6 +114,12 @@ def test_elk_index_template_and_kibana_objects_validate_cleanly() -> None:
         dash_ids = {d["id"] for d in bundle["dashboards"]}
         assert f"caatch-observability-{env}" in dash_ids
         assert f"caatch-pipelines-{env}" in dash_ids
+        assert f"caatch-pipeline-run-logs-{env}" in dash_ids
+        assert f"caatch-vis-pipeline-outcomes-{env}" in vis_by_id
+        assert f"caatch-vis-failed-pipelines-{env}" in vis_by_id
+        assert f"caatch-vis-latest-pipeline-runs-{env}" in vis_by_id
+        assert f"caatch-search-latest-pipeline-runs-{env}" in search_by_id
+        assert f"caatch-search-pipeline-errors-{env}" in search_by_id
 
         for dash in bundle["dashboards"]:
             panels = json.loads(dash["attributes"]["panelsJSON"])

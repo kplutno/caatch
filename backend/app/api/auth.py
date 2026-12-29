@@ -23,7 +23,6 @@ from app.services.security import (
     check_rate_limit,
     clear_auth_cookies,
     create_access_token,
-    dummy_password_check,
     get_optional_current_user,
     hash_password,
     is_account_locked,
@@ -32,8 +31,10 @@ from app.services.security import (
     record_successful_login,
     require_current_user,
     set_auth_cookies,
+    user_role_name,
     validate_password_strength,
     verify_password,
+    verify_timing_consistent_fallback,
 )
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -107,7 +108,7 @@ async def login_user(
 
     user = (await session.exec(select(User).where(col(User.email) == email))).first()
     if user is None:
-        dummy_password_check(payload.password)
+        verify_timing_consistent_fallback(payload.password)
         log_security_event(
             "login_failed",
             outcome="failure",
@@ -121,7 +122,7 @@ async def login_user(
         )
 
     if not user.is_active:
-        dummy_password_check(payload.password)
+        verify_timing_consistent_fallback(payload.password)
         log_security_event(
             "login_failed",
             outcome="failure",
@@ -173,7 +174,7 @@ async def login_user(
 
     token = create_access_token(user)
     csrf_token = set_auth_cookies(response, token)
-    role_val = str(getattr(user.role, "value", user.role))
+    role_val = user_role_name(user)
     log_security_event(
         "login_succeeded",
         outcome="success",
@@ -205,7 +206,7 @@ async def logout_user(
             "logout",
             outcome="success",
             user_email=str(user.email),
-            user_role=str(getattr(user.role, "value", user.role)),
+            user_role=user_role_name(user),
             client_ip=request.client.host if request.client else "unknown",
         )
     clear_auth_cookies(response)

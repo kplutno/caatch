@@ -28,7 +28,7 @@ router = APIRouter(prefix="/api/places", tags=["places"])
 async def create_place(
     place: PlaceCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
 ):
     return await create_typed_entity(session, EntityType.place, place)
 
@@ -112,7 +112,7 @@ async def update_place(
     place_id: uuid.UUID,
     place_data: PlaceCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
 ):
     return await update_typed_entity(
         session, EntityType.place, place_id, place_data, "Place"
@@ -123,6 +123,6 @@ async def update_place(
 async def delete_place(
     place_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
 ):
     return await delete_typed_entity(session, EntityType.place, place_id, "Place")

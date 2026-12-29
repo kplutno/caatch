@@ -1,14 +1,14 @@
 """User account, role-based access control (RBAC), and authentication schemas."""
 
 from datetime import UTC, datetime
-from enum import Enum
+from enum import StrEnum
 
 from pydantic import BaseModel, EmailStr, NaiveDatetime
 from pydantic import Field as PydanticField
 from sqlmodel import AutoString, Field, SQLModel
 
 
-class UserRole(str, Enum):
+class UserRole(StrEnum):
     USER = "user"
     MODERATOR = "moderator"
     ADMIN = "admin"

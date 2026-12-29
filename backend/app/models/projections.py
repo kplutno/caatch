@@ -2,7 +2,7 @@
 
 All heavy computation (embeddings, event clustering, cross-page article grouping,
 link weights, smart MMR event ranking, and feed card materialization) runs offline/nearline
-inside `caatch-ingestion` workers and writes into these read-optimized tables.
+inside `caatch-pipelines` workers and writes into these read-optimized tables.
 
 Interactive HTTP requests on `caatch-backend` then execute single primary-key / indexed
 lookups (<5ms) with zero application caching and zero heavy inline compute.
@@ -108,4 +108,17 @@ class PersonFeedScopeRank(SQLModel, table=True):
         sa_column=Column(UUID(as_uuid=True), nullable=False),
     )
     payload_json: str = Field(sa_column=Column(Text, nullable=False))
+    updated_at: NaiveDatetime = Field(default_factory=_utc_now_naive)
+
+
+class AdminOverviewProjection(SQLModel, table=True):
+    """1-row batch-precomputed graph & media distribution summary for instant `/api/admin/overview`."""
+
+    __tablename__ = "admin_overview_projection"
+
+    id: int = Field(default=1, primary_key=True)
+    graph_json: str = Field(default="{}", sa_column=Column(Text, nullable=False))
+    media_distribution_json: str = Field(
+        default="{}", sa_column=Column(Text, nullable=False)
+    )
     updated_at: NaiveDatetime = Field(default_factory=_utc_now_naive)

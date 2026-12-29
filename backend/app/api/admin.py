@@ -1,9 +1,8 @@
-"""Admin & Moderator API: Data Quality, Media Filtering/Rating, Missing Bios & Duplicate Review.
+"""Admin & Moderator API: Data Health, Media Filtering/Rating, Missing Bios, Duplicate Review & Config.
 
-Application/infrastructure observability lives in the ELK/Kibana stack; this API serves
-non-technical data quality checks, media filtering & reliability ratings, fast missing-bio
-moderation, and embedding-based duplicate people review & merge — strictly gated to `admin`
-and `moderator` roles.
+All expensive graph aggregations are precomputed offline into `admin_overview_projection`
+by `caatch-pipelines` so `/api/admin/overview` serves in <15ms (instead of full-table
+COUNT(*) scans across 234k entities & 500k connections).
 """
 
 import json
@@ -12,7 +11,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import and_, case, delete, func, or_
 from sqlmodel import col, select
@@ -22,34 +21,31 @@ from app.database import get_session
 from app.models.connection import Connection
 from app.models.duplicate_candidate import PersonDuplicateCandidate
 from app.models.entity import Entity, EntityType
-from app.models.feedback import (
-    EditorialFeedback,
-    EditorialFeedbackCreate,
-    EditorialFeedbackRead,
-    EditorialFeedbackUpdate,
-    FeedbackStatus,
-)
 from app.models.media import (
     MediaOutlet,
     MediaOutletUpsert,
     PoliticalLeaning,
     ReliabilityTier,
 )
-from app.models.pagination import PaginatedResponse
+from app.models.projections import AdminOverviewProjection
+from app.models.reference import GeoScopeUpsert, WeightPolicyUpsert
 from app.models.source import SourceReference
 from app.models.user import User
+from app.observability import log_admin_event
 from app.services.db_resilience import list_pipeline_runs
-from app.services.dedup_pipeline import _NON_PERSON_EXACT, is_junk_person_name
 from app.services.dirty_queue import enqueue_dirty_work
 from app.services.duplicate_people import (
     dismiss_duplicate_candidate,
     merge_duplicate_people,
 )
-from app.services.media_registry import (
+from app.services.reference_store import (
     extract_domain,
-    propagate_single_outlet_to_publications,
+    list_geo_scopes_from_db,
+    list_weight_policies_from_db,
+    upsert_geo_scope_in_db,
+    upsert_weight_policy_in_db,
 )
-from app.services.security import require_moderator_or_admin
+from app.services.security import require_moderator_or_admin, user_role_name
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -87,20 +83,43 @@ class MediaOutletQuickPatch(BaseModel):
     leaning_score: float | None = None
     reliability_tier: ReliabilityTier | None = None
     reliability_score: float | None = None
+    is_visible: bool | None = None
     is_filtered_out: bool | None = None
     notes: str | None = None
+
+
+def _media_visibility_reason(outlet: MediaOutlet) -> str:
+    """Return a concise, human-readable explanation of why this outlet is visible or filtered out."""
+    tier = str(getattr(outlet.reliability_tier, "value", outlet.reliability_tier))
+    if outlet.is_visible:
+        if outlet.human_verified:
+            if tier == ReliabilityTier.UNRATED.value:
+                return "Visible: manually enabled by a moderator (reliability not yet rated)."
+            return f"Visible: rated {tier} reliability and approved by a moderator."
+        return f"Visible: curated {tier}-reliability source shown in the public UI."
+    if tier == ReliabilityTier.UNRATED.value and not outlet.human_verified:
+        return "Filtered out: unrated source (hidden by default until enabled or rated). Articles are still ingested and weighted."
+    if outlet.human_verified:
+        return "Filtered out: manually hidden by a moderator. Articles are still ingested, weighted, and stored."
+    return "Filtered out: excluded from public UI display (articles remain stored and weighted)."
+
+
+def _serialize_media_outlet(outlet: MediaOutlet) -> dict[str, Any]:
+    data = outlet.model_dump()
+    data["is_visible"] = bool(outlet.is_visible)
+    data["is_filtered_out"] = not bool(outlet.is_visible)
+    data["visibility_reason"] = _media_visibility_reason(outlet)
+    return data
 
 
 class DuplicateMergeRequest(BaseModel):
     keep_id: uuid.UUID
 
 
-@router.get("/overview")
-async def get_admin_overview(
-    session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
-) -> dict[str, Any]:
-    """Return data-quality summary, content counts, media spectrum, and recent runs."""
+async def _compute_live_overview_fallback(
+    session: AsyncSession,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Fallback aggregate read used only when `admin_overview_projection` has not been seeded yet."""
     entity_rows = (
         await session.exec(
             select(col(Entity.type), func.count()).group_by(col(Entity.type))
@@ -153,37 +172,76 @@ async def get_admin_overview(
             if avg_rel is not None:
                 rel_sum += float(avg_rel) * cnt
 
+    graph = {
+        "total_entities": sum(entities_by_type.values()),
+        "entities_by_type": entities_by_type,
+        "total_connections": total_connections,
+        "total_media_outlets": total_outlets,
+    }
+    media_distribution = {
+        "total_publications": entities_by_type.get("publication", 0),
+        "rated_publications": rated_pubs,
+        "visible_publications": visible_pubs,
+        "hidden_publications": hidden_pubs,
+        "avg_reliability": round(rel_sum / rated_pubs, 3) if rated_pubs else 0.0,
+        "by_leaning": media_by_leaning,
+    }
+    return graph, media_distribution
+
+
+@router.get("/overview")
+async def get_admin_overview(
+    session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
+) -> dict[str, Any]:
+    """Return data-quality summary, content counts, media spectrum, and recent runs.
+
+    Reads the 1-row batch-precomputed `admin_overview_projection` PK (<3ms) so this route
+    never contends on full-table `COUNT(*)` scans across live CockroachDB writes.
+    """
+    proj = await session.get(AdminOverviewProjection, 1)
+    graph: dict[str, Any] | None = None
+    media_distribution: dict[str, Any] | None = None
+    projection_updated_at: str | None = None
+
+    if proj is not None:
+        try:
+            parsed_graph = json.loads(proj.graph_json or "{}")
+            parsed_media = json.loads(proj.media_distribution_json or "{}")
+            if (
+                isinstance(parsed_graph, dict)
+                and parsed_graph
+                and isinstance(parsed_media, dict)
+            ):
+                graph = parsed_graph
+                media_distribution = parsed_media
+                projection_updated_at = proj.updated_at.isoformat()
+        except ValueError:
+            graph = None
+            media_distribution = None
+
+    if graph is None or media_distribution is None:
+        graph, media_distribution = await _compute_live_overview_fallback(session)
+
     recent_runs = await list_pipeline_runs(session, limit=12)
     quality_runs = await list_pipeline_runs(
-        session, pipeline_name="quality_check", limit=5
+        session, pipeline_name="quality_check", limit=1
     )
     latest_quality = quality_runs[0] if quality_runs else None
 
-    result = {
-        "graph": {
-            "total_entities": sum(entities_by_type.values()),
-            "entities_by_type": entities_by_type,
-            "total_connections": total_connections,
-            "total_media_outlets": total_outlets,
-        },
-        "media_distribution": {
-            "total_publications": entities_by_type.get("publication", 0),
-            "rated_publications": rated_pubs,
-            "visible_publications": visible_pubs,
-            "hidden_publications": hidden_pubs,
-            "avg_reliability": round(rel_sum / rated_pubs, 3) if rated_pubs else 0.0,
-            "by_leaning": media_by_leaning,
-        },
+    return {
+        "graph": graph,
+        "media_distribution": media_distribution,
         "latest_quality": latest_quality,
         "recent_runs": recent_runs,
+        "projection_updated_at": projection_updated_at,
     }
-    return result
 
 
 @router.get("/missing-bios")
 async def list_people_missing_bios(
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=10, ge=1, le=50),
     include_total: bool = Query(
@@ -191,12 +249,7 @@ async def list_people_missing_bios(
         description="Optional exact COUNT(*) (off by default so index-ordered paging stays <20ms)",
     ),
 ) -> dict[str, Any]:
-    """Fast reverse-index paginated listing of non-journalist people needing biographies.
-
-    Strictly sorted by `connection_count DESC, relevance_score DESC, id DESC` using
-    `ix_entity_person_missing_bio_conn` so the most linked/cited people appear first
-    without full-table scans.
-    """
+    """Fast reverse-index paginated listing of non-journalist people needing biographies."""
     missing_cond = and_(
         col(Entity.type) == EntityType.person,
         col(Entity.is_journalist) == False,
@@ -260,7 +313,7 @@ async def list_people_missing_bios(
 @router.get("/duplicate-people")
 async def list_duplicate_people_candidates(
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
     candidate_status: Annotated[
         Literal["pending", "merged", "dismissed", "all"],
         Query(alias="status"),
@@ -268,7 +321,7 @@ async def list_duplicate_people_candidates(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=8, ge=1, le=50),
 ) -> dict[str, Any]:
-    """List embedding-discovered duplicate Person candidate pairs for human review."""
+    """List SQL-paginated embedding-discovered duplicate Person candidate pairs for review."""
     conds = []
     if candidate_status != "all":
         conds.append(col(PersonDuplicateCandidate.status) == candidate_status)
@@ -367,7 +420,7 @@ async def approve_duplicate_person_merge(
     candidate_id: uuid.UUID,
     payload: DuplicateMergeRequest,
     session: Annotated[AsyncSession, Depends(get_session)],
-    actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    actor: Annotated[User, Depends(require_moderator_or_admin)],
 ) -> dict[str, Any]:
     """Merge a reviewed duplicate Person pair into the chosen surviving `keep_id`."""
     cand = await session.get(PersonDuplicateCandidate, candidate_id)
@@ -389,222 +442,71 @@ async def approve_duplicate_person_merge(
         )
 
     try:
-        return await merge_duplicate_people(
+        res = await merge_duplicate_people(
             session,
             keep_id=payload.keep_id,
             remove_id=remove_id,
             candidate_id=cand.id,
-            reviewer_email=str(actor.email) if actor else "internal@caatch.local",
+            reviewer_email=actor.email,
         )
     except LookupError as err:
         raise HTTPException(status_code=404, detail=str(err)) from err
     except ValueError as err:
         raise HTTPException(status_code=400, detail=str(err)) from err
 
+    log_admin_event(
+        "duplicate_people_merged",
+        actor_email=actor.email,
+        actor_role=user_role_name(actor),
+        target=str(payload.keep_id),
+        details={"candidate_id": str(candidate_id), "removed_id": str(remove_id)},
+    )
+    return res
+
 
 @router.post("/duplicate-people/{candidate_id}/dismiss")
 async def dismiss_duplicate_person_candidate(
     candidate_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
-    actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    actor: Annotated[User, Depends(require_moderator_or_admin)],
 ) -> dict[str, Any]:
     """Mark a duplicate Person candidate pair as not duplicates."""
     try:
-        return await dismiss_duplicate_candidate(
+        res = await dismiss_duplicate_candidate(
             session,
             candidate_id=candidate_id,
-            reviewer_email=str(actor.email) if actor else "internal@caatch.local",
+            reviewer_email=actor.email,
         )
     except LookupError as err:
         raise HTTPException(status_code=404, detail=str(err)) from err
 
-
-@router.get("/hitl-queue")
-async def get_hitl_moderation_queue(
-    session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
-    limit: int = Query(default=10, ge=1, le=50),
-    unclassified_page: int = Query(default=1, ge=1),
-    missing_bios_page: int = Query(default=1, ge=1),
-    junk_page: int = Query(default=1, ge=1),
-) -> dict[str, Any]:
-    """Return SQL-paginated concrete items needing human review."""
-    unclassified_cond = and_(
-        col(Entity.type) == EntityType.publication,
-        col(Entity.media_leaning).is_(None),
-        col(Entity.publisher).is_not(None),
+    log_admin_event(
+        "duplicate_people_dismissed",
+        actor_email=actor.email,
+        actor_role=user_role_name(actor),
+        target=str(candidate_id),
     )
-    unclassified_total = int(
-        (
-            await session.exec(
-                select(func.count(func.distinct(col(Entity.publisher)))).where(
-                    unclassified_cond
-                )
-            )
-        ).one()
-    )
-    unclassified_rows = (
-        await session.exec(
-            select(
-                col(Entity.publisher),
-                func.count().label("cnt"),
-                func.max(col(Entity.url)),
-            )
-            .where(unclassified_cond)
-            .group_by(col(Entity.publisher))
-            .order_by(func.count().desc(), col(Entity.publisher).asc())
-            .offset((unclassified_page - 1) * limit)
-            .limit(limit)
-        )
-    ).all()
-    unclassified_media = [
-        {
-            "publisher": str(pub),
-            "suggested_domain": extract_domain(str(sample_url))
-            or str(pub).lower().strip(),
-            "publication_count": int(cnt),
-            "sample_url": str(sample_url) if sample_url else None,
-        }
-        for pub, cnt, sample_url in unclassified_rows
-    ]
-
-    placeholder_or_missing = and_(
-        col(Entity.type) == EntityType.person,
-        col(Entity.is_journalist) == False,
-        or_(
-            col(Entity.description).is_(None),
-            func.length(func.trim(col(Entity.description))) < 20,
-            col(Entity.description).like("Public figure mentioned in %"),
-        ),
-    )
-    missing_bio_total = int(
-        (
-            await session.exec(
-                select(func.count()).select_from(Entity).where(placeholder_or_missing)
-            )
-        ).one()
-    )
-    missing_bio_rows = (
-        await session.exec(
-            select(Entity)
-            .where(placeholder_or_missing)
-            .order_by(
-                col(Entity.connection_count).desc(),
-                col(Entity.relevance_score).desc(),
-                col(Entity.id).desc(),
-            )
-            .offset((missing_bios_page - 1) * limit)
-            .limit(limit)
-        )
-    ).all()
-    missing_top_bios = [
-        {
-            "id": str(p.id),
-            "name": p.name,
-            "country_code": p.country_code,
-            "description": p.description,
-            "connection_count": p.connection_count,
-        }
-        for p in missing_bio_rows
-    ]
-
-    junk_cond = and_(
-        col(Entity.type) == EntityType.person,
-        or_(
-            func.lower(col(Entity.name)).like("a %"),
-            func.lower(col(Entity.name)).like("an %"),
-            func.lower(col(Entity.name)).like("the %"),
-            func.lower(func.trim(col(Entity.name))).in_(list(_NON_PERSON_EXACT)),
-        ),
-    )
-    junk_total = int(
-        (
-            await session.exec(
-                select(func.count()).select_from(Entity).where(junk_cond)
-            )
-        ).one()
-    )
-    junk_rows = (
-        await session.exec(
-            select(Entity)
-            .where(junk_cond)
-            .order_by(col(Entity.relevance_score).desc(), col(Entity.id).asc())
-            .offset((junk_page - 1) * limit)
-            .limit(limit)
-        )
-    ).all()
-    ner_junk_candidates = [
-        {
-            "id": str(p.id),
-            "name": p.name,
-            "connection_count": p.connection_count,
-            "reason": (
-                "Place or organization listed as a person"
-                if p.name.strip().lower() in _NON_PERSON_EXACT
-                else (
-                    "Likely article headline fragment"
-                    if is_junk_person_name(p.name, p.external_id)
-                    else "Needs manual check"
-                )
-            ),
-        }
-        for p in junk_rows
-    ]
-
-    q_runs = await list_pipeline_runs(session, pipeline_name="quality_check", limit=1)
-    golden_gaps: list[str] = []
-    if q_runs and isinstance(q_runs[0].get("summary"), dict):
-        for chk in q_runs[0]["summary"].get("checks", []):
-            if isinstance(chk, dict) and chk.get("name") == "golden_links":
-                golden_gaps = list(chk.get("sample_failures", []))
-
-    payload = {
-        "queues": {
-            "unclassified_media": unclassified_media,
-            "missing_top_bios": missing_top_bios,
-            "ner_junk_candidates": ner_junk_candidates,
-            "golden_link_gaps": golden_gaps,
-        },
-        "pagination": {
-            "unclassified_media": {
-                "total": unclassified_total,
-                "page": unclassified_page,
-                "page_size": limit,
-                "total_pages": max(1, math.ceil(unclassified_total / limit)),
-            },
-            "missing_top_bios": {
-                "total": missing_bio_total,
-                "page": missing_bios_page,
-                "page_size": limit,
-                "total_pages": max(1, math.ceil(missing_bio_total / limit)),
-            },
-            "ner_junk_candidates": {
-                "total": junk_total,
-                "page": junk_page,
-                "page_size": limit,
-                "total_pages": max(1, math.ceil(junk_total / limit)),
-            },
-        },
-    }
-    return payload
+    return res
 
 
 @router.get("/media-outlets")
 async def list_media_outlets(
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
-    visibility: Literal["all", "unrated", "visible", "filtered"] = "all",
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
+    visibility: Literal["all", "visible", "filtered", "unrated"] = "all",
     leaning: PoliticalLeaning | None = None,
     tier: ReliabilityTier | None = None,
     search: Annotated[str | None, Query(max_length=120)] = None,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=15, ge=1, le=200),
 ) -> dict[str, Any]:
-    """List SQL-paginated media outlets (rated, unrated, and filtered-out) with visibility counts."""
+    """List SQL-paginated media outlets using indexed `is_visible` filtering and clear visibility reasons."""
     counts_row = (
         await session.exec(
             select(
                 func.count(),
+                func.count(case((col(MediaOutlet.is_visible) == True, 1))),
+                func.count(case((col(MediaOutlet.is_visible) == False, 1))),
                 func.count(
                     case(
                         (
@@ -614,52 +516,18 @@ async def list_media_outlets(
                         )
                     )
                 ),
-                func.count(
-                    case(
-                        (
-                            and_(
-                                col(MediaOutlet.is_filtered_out) == False,
-                                col(MediaOutlet.reliability_tier)
-                                != ReliabilityTier.UNRATED.value,
-                            ),
-                            1,
-                        )
-                    )
-                ),
-                func.count(
-                    case(
-                        (
-                            or_(
-                                col(MediaOutlet.is_filtered_out) == True,
-                                col(MediaOutlet.reliability_tier)
-                                == ReliabilityTier.UNRATED.value,
-                            ),
-                            1,
-                        )
-                    )
-                ),
             ).select_from(MediaOutlet)
         )
     ).one()
 
     conditions = []
-    if visibility == "unrated":
+    if visibility == "visible":
+        conditions.append(col(MediaOutlet.is_visible) == True)
+    elif visibility == "filtered":
+        conditions.append(col(MediaOutlet.is_visible) == False)
+    elif visibility == "unrated":
         conditions.append(
             col(MediaOutlet.reliability_tier) == ReliabilityTier.UNRATED.value
-        )
-    elif visibility == "visible":
-        conditions.append(
-            and_(
-                col(MediaOutlet.is_filtered_out) == False,
-                col(MediaOutlet.reliability_tier) != ReliabilityTier.UNRATED.value,
-            )
-        )
-    elif visibility == "filtered":
-        conditions.append(
-            or_(
-                col(MediaOutlet.is_filtered_out) == True,
-                col(MediaOutlet.reliability_tier) == ReliabilityTier.UNRATED.value,
-            )
         )
 
     if leaning is not None:
@@ -696,12 +564,12 @@ async def list_media_outlets(
         )
     ).all()
     return {
-        "items": [r.model_dump() for r in rows],
+        "items": [_serialize_media_outlet(r) for r in rows],
         "counts": {
             "all": int(counts_row[0] or 0),
-            "unrated": int(counts_row[1] or 0),
-            "visible": int(counts_row[2] or 0),
-            "filtered": int(counts_row[3] or 0),
+            "visible": int(counts_row[1] or 0),
+            "filtered": int(counts_row[2] or 0),
+            "unrated": int(counts_row[3] or 0),
         },
         "total": total,
         "page": page,
@@ -714,18 +582,22 @@ async def list_media_outlets(
 async def upsert_media_outlet(
     payload: MediaOutletUpsert,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    actor: Annotated[User, Depends(require_moderator_or_admin)],
 ) -> dict[str, Any]:
-    """Moderator/admin create/update of a media outlet's leaning, reliability & UI filter status."""
+    """Moderator/admin create/update of a media outlet's leaning, reliability & explicit visibility."""
     domain = extract_domain(payload.domain) or payload.domain.strip().lower()
     if not domain:
         raise HTTPException(status_code=400, detail="Valid media domain is required")
 
     now = datetime.now(UTC).replace(tzinfo=None)
     tier_val = str(getattr(payload.reliability_tier, "value", payload.reliability_tier))
-    eff_filtered = (
-        True if tier_val == ReliabilityTier.UNRATED.value else payload.is_filtered_out
-    )
+    if payload.is_visible is not None:
+        eff_visible = bool(payload.is_visible)
+    elif payload.is_filtered_out:
+        eff_visible = False
+    else:
+        eff_visible = tier_val != ReliabilityTier.UNRATED.value
+    eff_filtered = not eff_visible
 
     existing = await session.get(MediaOutlet, domain)
     if existing is None:
@@ -739,6 +611,7 @@ async def upsert_media_outlet(
             reliability_tier=payload.reliability_tier,
             reliability_score=payload.reliability_score,
             is_state_media=payload.is_state_media,
+            is_visible=eff_visible,
             is_filtered_out=eff_filtered,
             publication_count=payload.publication_count,
             human_verified=True,
@@ -757,6 +630,7 @@ async def upsert_media_outlet(
         outlet.reliability_tier = payload.reliability_tier
         outlet.reliability_score = payload.reliability_score
         outlet.is_state_media = payload.is_state_media
+        outlet.is_visible = eff_visible
         outlet.is_filtered_out = eff_filtered
         outlet.human_verified = True
         outlet.notes = payload.notes
@@ -766,11 +640,16 @@ async def upsert_media_outlet(
     await session.commit()
     await session.refresh(outlet)
 
-    updated_pubs = await propagate_single_outlet_to_publications(session, outlet)
     await enqueue_dirty_work(session, reason="media_outlet_updated")
+    log_admin_event(
+        "media_outlet_upserted",
+        actor_email=actor.email,
+        actor_role=user_role_name(actor),
+        target=domain,
+        details={"tier": tier_val, "is_visible": eff_visible},
+    )
     return {
-        "outlet": outlet.model_dump(),
-        "publications_updated": updated_pubs,
+        "outlet": _serialize_media_outlet(outlet),
         "queued_for_precompute": True,
     }
 
@@ -780,9 +659,9 @@ async def patch_media_outlet(
     domain: str,
     patch: MediaOutletQuickPatch,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    actor: Annotated[User, Depends(require_moderator_or_admin)],
 ) -> dict[str, Any]:
-    """Quick 1-click inline rating & visibility toggle for a media outlet."""
+    """Quick 1-click inline rating & bidirectional visibility toggle (`is_visible` is authoritative)."""
     clean_domain = extract_domain(domain) or domain.strip().lower()
     if not clean_domain:
         raise HTTPException(status_code=400, detail="Valid media domain is required")
@@ -810,6 +689,12 @@ async def patch_media_outlet(
     elif patch.leaning_score is not None:
         outlet.leaning_score = patch.leaning_score
 
+    explicit_visibility: bool | None = None
+    if patch.is_visible is not None:
+        explicit_visibility = bool(patch.is_visible)
+    elif patch.is_filtered_out is not None:
+        explicit_visibility = not bool(patch.is_filtered_out)
+
     if patch.reliability_tier is not None:
         next_tier = str(
             getattr(patch.reliability_tier, "value", patch.reliability_tier)
@@ -820,27 +705,20 @@ async def patch_media_outlet(
             if patch.reliability_score is not None
             else _RELIABILITY_SCORE_DEFAULTS.get(next_tier, 0.5)
         )
-        if next_tier == ReliabilityTier.UNRATED.value:
-            outlet.is_filtered_out = True
-        elif (
-            prev_tier == ReliabilityTier.UNRATED.value and patch.is_filtered_out is None
-        ):
-            # Rating an unrated source automatically shows it in UI unless explicitly filtered out
-            outlet.is_filtered_out = False
+        if explicit_visibility is None:
+            if next_tier == ReliabilityTier.UNRATED.value:
+                outlet.is_visible = False
+                outlet.is_filtered_out = True
+            elif prev_tier == ReliabilityTier.UNRATED.value:
+                outlet.is_visible = True
+                outlet.is_filtered_out = False
     elif patch.reliability_score is not None:
         outlet.reliability_score = max(0.0, min(1.0, float(patch.reliability_score)))
 
-    if patch.is_filtered_out is not None:
-        cur_tier = str(
-            getattr(outlet.reliability_tier, "value", outlet.reliability_tier)
-        )
-        if not patch.is_filtered_out and cur_tier == ReliabilityTier.UNRATED.value:
-            # Un-filtering an unrated outlet promotes it to Medium reliability by default
-            outlet.reliability_tier = ReliabilityTier.MEDIUM
-            outlet.reliability_score = _RELIABILITY_SCORE_DEFAULTS[
-                ReliabilityTier.MEDIUM.value
-            ]
-        outlet.is_filtered_out = patch.is_filtered_out
+    # Explicit visibility toggle ALWAYS wins cleanly in both directions (true=visible, false=hidden)
+    if explicit_visibility is not None:
+        outlet.is_visible = explicit_visibility
+        outlet.is_filtered_out = not explicit_visibility
 
     if patch.notes is not None:
         outlet.notes = patch.notes.strip() or None
@@ -851,13 +729,78 @@ async def patch_media_outlet(
     await session.commit()
     await session.refresh(outlet)
 
-    updated_pubs = await propagate_single_outlet_to_publications(session, outlet)
     await enqueue_dirty_work(session, reason="media_outlet_updated")
+    log_admin_event(
+        "media_outlet_patched",
+        actor_email=actor.email,
+        actor_role=user_role_name(actor),
+        target=clean_domain,
+        details={
+            "tier": str(
+                getattr(outlet.reliability_tier, "value", outlet.reliability_tier)
+            ),
+            "is_visible": outlet.is_visible,
+        },
+    )
     return {
-        "outlet": outlet.model_dump(),
-        "publications_updated": updated_pubs,
+        "outlet": _serialize_media_outlet(outlet),
         "queued_for_precompute": True,
     }
+
+
+@router.get("/geo-scopes")
+async def list_geo_scopes(
+    session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
+) -> dict[str, Any]:
+    """List DB-backed geopolitical scopes (seeded from `pipelines/data/geo_scopes.yaml`)."""
+    return {"items": await list_geo_scopes_from_db(session)}
+
+
+@router.put("/geo-scopes")
+async def save_geo_scope(
+    payload: GeoScopeUpsert,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    actor: Annotated[User, Depends(require_moderator_or_admin)],
+) -> dict[str, Any]:
+    """Update or create a geopolitical scope directly in CockroachDB (`human_verified=True`)."""
+    saved = await upsert_geo_scope_in_db(session, payload)
+    await enqueue_dirty_work(session, reason="geo_scope_updated")
+    log_admin_event(
+        "geo_scope_updated",
+        actor_email=actor.email,
+        actor_role=user_role_name(actor),
+        target=saved["scope_key"],
+        details={"country_count": len(saved["countries"])},
+    )
+    return {"scope": saved, "queued_for_precompute": True}
+
+
+@router.get("/weight-policies")
+async def list_admin_weight_policies(
+    session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
+) -> dict[str, Any]:
+    """List DB-backed link weighting policies (seeded from `pipelines/data/weight_policies.yaml`)."""
+    return {"items": await list_weight_policies_from_db(session)}
+
+
+@router.put("/weight-policies")
+async def save_weight_policy(
+    payload: WeightPolicyUpsert,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    actor: Annotated[User, Depends(require_moderator_or_admin)],
+) -> dict[str, Any]:
+    """Override a link weighting policy directly in CockroachDB (`human_verified=True`)."""
+    saved = await upsert_weight_policy_in_db(session, payload)
+    log_admin_event(
+        "weight_policy_updated",
+        actor_email=actor.email,
+        actor_role=user_role_name(actor),
+        target=saved["policy_key"],
+        details={"base_weight": saved["base_weight"]},
+    )
+    return {"policy": saved}
 
 
 @router.patch("/entities/{entity_id}")
@@ -865,7 +808,7 @@ async def moderate_entity(
     entity_id: uuid.UUID,
     patch: ModeratorEntityPatch,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    actor: Annotated[User, Depends(require_moderator_or_admin)],
 ) -> dict[str, Any]:
     """Moderator/admin edit of an entity; locks `origin='manual'` so ingestion preserves it."""
     ent = await session.get(Entity, entity_id)
@@ -895,6 +838,13 @@ async def moderate_entity(
         entity_ids=[ent.id],
         entity_type=str(getattr(ent.type, "value", ent.type)),
     )
+    log_admin_event(
+        "entity_moderated",
+        actor_email=actor.email,
+        actor_role=user_role_name(actor),
+        target=str(ent.id),
+        details={"name": ent.name},
+    )
     return {
         "id": str(ent.id),
         "name": ent.name,
@@ -911,12 +861,13 @@ async def moderate_entity(
 async def moderator_purge_entity(
     entity_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    actor: Annotated[User, Depends(require_moderator_or_admin)],
 ) -> dict[str, str]:
     """Moderator/admin removal of an invalid entity with indexed edge/source cleanup."""
     ent = await session.get(Entity, entity_id)
     if ent is None:
         raise HTTPException(status_code=404, detail="Entity not found")
+    ent_name = ent.name
     # Two separate indexed deletes (never OR across source_id/target_id on CockroachDB)
     await session.exec(delete(Connection).where(col(Connection.source_id) == entity_id))
     await session.exec(delete(Connection).where(col(Connection.target_id) == entity_id))
@@ -925,103 +876,11 @@ async def moderator_purge_entity(
     )
     await session.delete(ent)
     await session.commit()
+    log_admin_event(
+        "entity_purged",
+        actor_email=actor.email,
+        actor_role=user_role_name(actor),
+        target=str(entity_id),
+        details={"name": ent_name},
+    )
     return {"status": "deleted", "id": str(entity_id)}
-
-
-@router.get("/feedback", response_model=PaginatedResponse[EditorialFeedbackRead])
-async def list_editorial_feedback(
-    session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
-    feedback_status: Annotated[
-        FeedbackStatus | None, Query(alias="status", description="open or resolved")
-    ] = None,
-    page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=15, ge=1, le=100),
-) -> PaginatedResponse[EditorialFeedbackRead]:
-    """List human editorial feedback entries submitted by admins and moderators."""
-    stmt_count = select(func.count()).select_from(EditorialFeedback)
-    stmt_rows = select(EditorialFeedback)
-    if feedback_status is not None:
-        cond = col(EditorialFeedback.status) == feedback_status.value
-        stmt_count = stmt_count.where(cond)
-        stmt_rows = stmt_rows.where(cond)
-
-    total = int((await session.exec(stmt_count)).one())
-    total_pages = max(1, math.ceil(total / page_size))
-    rows = (
-        await session.exec(
-            stmt_rows.order_by(
-                col(EditorialFeedback.created_at).desc(),
-                col(EditorialFeedback.id).desc(),
-            )
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        )
-    ).all()
-    return PaginatedResponse(
-        items=[EditorialFeedbackRead.model_validate(r) for r in rows],
-        total=total,
-        page=page,
-        page_size=page_size,
-        total_pages=total_pages,
-    )
-
-
-@router.post(
-    "/feedback",
-    response_model=EditorialFeedbackRead,
-    status_code=status.HTTP_201_CREATED,
-)
-async def create_editorial_feedback(
-    payload: EditorialFeedbackCreate,
-    session: Annotated[AsyncSession, Depends(get_session)],
-    actor: Annotated[User | None, Depends(require_moderator_or_admin)],
-) -> EditorialFeedbackRead:
-    """Submit a human editorial feedback note (available to admins and moderators)."""
-    clean_msg = payload.message.strip()
-    if len(clean_msg) < 3:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Feedback message must be at least 3 characters.",
-        )
-    clean_target = (payload.target_name or "").strip() or None
-    entry = EditorialFeedback(
-        category=payload.category,
-        target_name=clean_target,
-        target_entity_id=payload.target_entity_id,
-        message=clean_msg,
-        status=FeedbackStatus.OPEN,
-        author_id=actor.id if actor else None,
-        author_email=str(actor.email) if actor else "internal@caatch.local",
-        author_role=(
-            str(getattr(actor.role, "value", actor.role)) if actor else "admin"
-        ),
-    )
-    session.add(entry)
-    await session.commit()
-    await session.refresh(entry)
-    return EditorialFeedbackRead.model_validate(entry)
-
-
-@router.patch("/feedback/{feedback_id}", response_model=EditorialFeedbackRead)
-async def update_editorial_feedback_status(
-    feedback_id: uuid.UUID,
-    payload: EditorialFeedbackUpdate,
-    session: Annotated[AsyncSession, Depends(get_session)],
-    actor: Annotated[User | None, Depends(require_moderator_or_admin)],
-) -> EditorialFeedbackRead:
-    """Mark an editorial feedback item as resolved or reopen it (admins & moderators)."""
-    entry = await session.get(EditorialFeedback, feedback_id)
-    if entry is None:
-        raise HTTPException(status_code=404, detail="Feedback item not found")
-    entry.status = payload.status
-    if payload.status == FeedbackStatus.RESOLVED:
-        entry.resolved_at = datetime.now(UTC).replace(tzinfo=None)
-        entry.resolved_by_email = str(actor.email) if actor else "internal@caatch.local"
-    else:
-        entry.resolved_at = None
-        entry.resolved_by_email = None
-    session.add(entry)
-    await session.commit()
-    await session.refresh(entry)
-    return EditorialFeedbackRead.model_validate(entry)

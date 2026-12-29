@@ -104,11 +104,6 @@ spec:
             secretKeyRef:
               name: {{ $secretName }}
               key: jwt-secret
-        - name: INTERNAL_SERVICE_TOKEN
-          valueFrom:
-            secretKeyRef:
-              name: {{ $secretName }}
-              key: internal-service-token
         {{- if .Values.backend.auth.allowedOrigins }}
         - name: ALLOWED_ORIGINS
           value: {{ .Values.backend.auth.allowedOrigins | quote }}

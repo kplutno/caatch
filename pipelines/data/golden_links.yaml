@@ -1,0 +1,125 @@
+# Curated golden political links verified by the daily quality evaluation pipeline.
+golden_links:
+- person_name: Donald Tusk
+  expected_country_code: PL
+  label: MEMBER_OF
+  counterpart_type: organization
+  acceptable_counterparts:
+  - Civic Platform
+  - Civic Coalition
+  - Civic Coalition (Koalicja Obywatelska)
+  - Sejm of the Republic of Poland
+  rationale: Prime Minister of Poland & Civic Platform/Coalition leader
+- person_name: Donald Tusk
+  expected_country_code: PL
+  label: LOCATED_IN
+  counterpart_type: place
+  acceptable_counterparts:
+  - Poland
+  - Warsaw
+  - Gdańsk
+  rationale: Polish head of government
+- person_name: Jarosław Kaczyński
+  expected_country_code: PL
+  label: MEMBER_OF
+  counterpart_type: organization
+  acceptable_counterparts:
+  - Law and Justice
+  - Law and Justice (Prawo i Sprawiedliwość)
+  - Sejm of the Republic of Poland
+  rationale: Leader of Law and Justice (PiS) & Polish MP
+- person_name: Radosław Sikorski
+  expected_country_code: PL
+  label: MEMBER_OF
+  counterpart_type: organization
+  acceptable_counterparts:
+  - Civic Platform
+  - Civic Coalition
+  - Sejm of the Republic of Poland
+  rationale: Polish Foreign Minister & Civic Platform member
+- person_name: Andrzej Duda
+  expected_country_code: PL
+  label: MEMBER_OF
+  counterpart_type: organization
+  acceptable_counterparts:
+  - Law and Justice
+  - Chancellery of the President of the Republic of Poland
+  rationale: Polish political leader affiliated with Law and Justice
+- person_name: Karol Nawrocki
+  expected_country_code: PL
+  label: LOCATED_IN
+  counterpart_type: place
+  acceptable_counterparts:
+  - Poland
+  - Warsaw
+  - Gdańsk
+  - Belweder
+  rationale: Polish national political leader
+- person_name: Marco Rubio
+  expected_country_code: US
+  label: MEMBER_OF
+  counterpart_type: organization
+  acceptable_counterparts:
+  - Republican Party
+  - United States Department of State
+  - United States Senate
+  rationale: US Secretary of State / Republican Party
+- person_name: Marco Rubio
+  expected_country_code: US
+  label: LOCATED_IN
+  counterpart_type: place
+  acceptable_counterparts:
+  - United States
+  - Washington, D.C.
+  - Miami
+  rationale: US political figure
+- person_name: Donald Trump
+  expected_country_code: US
+  label: MEMBER_OF
+  counterpart_type: organization
+  acceptable_counterparts:
+  - Republican Party
+  - The Trump Organization
+  rationale: US President & Republican Party leader
+- person_name: Mark Rutte
+  expected_country_code: NL
+  label: MEMBER_OF
+  counterpart_type: organization
+  acceptable_counterparts:
+  - NATO
+  - People's Party for Freedom and Democracy
+  rationale: NATO Secretary General
+- person_name: Ursula von der Leyen
+  expected_country_code: DE
+  label: MEMBER_OF
+  counterpart_type: organization
+  acceptable_counterparts:
+  - European Commission
+  - Christian Democratic Union
+  - European Union Parliamentary Group in the German Bundestag
+  rationale: President of the European Commission & CDU politician
+- person_name: Friedrich Merz
+  expected_country_code: DE
+  label: MEMBER_OF
+  counterpart_type: organization
+  acceptable_counterparts:
+  - Christian Democratic Union
+  - CDU
+  rationale: German Chancellor / CDU leader
+- person_name: Emmanuel Macron
+  expected_country_code: FR
+  label: MEMBER_OF
+  counterpart_type: organization
+  acceptable_counterparts:
+  - Renaissance
+  - La République En Marche
+  rationale: President of France
+- person_name: Volodymyr Zelenskyy
+  expected_country_code: UA
+  label: LOCATED_IN
+  counterpart_type: place
+  acceptable_counterparts:
+  - Ukraine
+  - Kyiv
+  - Mariinskyi Palace
+  rationale: President of Ukraine

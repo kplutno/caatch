@@ -2,31 +2,31 @@
 from app.models.connection import Connection
 from app.models.duplicate_candidate import PersonDuplicateCandidate
 from app.models.entity import Entity
-from app.models.feedback import EditorialFeedback, FeedbackCategory, FeedbackStatus
 from app.models.media import MediaOutlet, PoliticalLeaning, ReliabilityTier
 from app.models.projections import (
+    AdminOverviewProjection,
     DirtyWorkQueue,
     EventMentionProjection,
     PersonFeedProjection,
     PersonFeedScopeMeta,
     PersonFeedScopeRank,
 )
+from app.models.reference import GeoScopeConfig, WeightPolicyConfig
 from app.models.resilience import EntityAlias, PipelineRun
 from app.models.similarity import EntitySimilarity, EntityVector
 from app.models.source import SourceReference
 from app.models.user import User
 
 __all__ = [
+    "AdminOverviewProjection",
     "Connection",
     "DirtyWorkQueue",
-    "EditorialFeedback",
     "Entity",
     "EntityAlias",
     "EntitySimilarity",
     "EntityVector",
     "EventMentionProjection",
-    "FeedbackCategory",
-    "FeedbackStatus",
+    "GeoScopeConfig",
     "MediaOutlet",
     "PersonDuplicateCandidate",
     "PersonFeedProjection",
@@ -37,4 +37,5 @@ __all__ = [
     "ReliabilityTier",
     "SourceReference",
     "User",
+    "WeightPolicyConfig",
 ]

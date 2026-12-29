@@ -36,7 +36,7 @@ async def get_connection_rules():
 async def create_connection(
     connection: ConnectionCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
 ):
     # Validate entities exist
     source = await get_entity_by_id(session, connection.source_id)
@@ -149,7 +149,7 @@ async def read_connections(
 async def delete_connection(
     connection_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
 ):
     db_connection = await session.get(Connection, connection_id)
     if not db_connection:

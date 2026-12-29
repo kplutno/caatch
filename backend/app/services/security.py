@@ -8,8 +8,8 @@ Security controls implemented:
   `token_version` revocation (password change, logout, or demotion revokes all prior tokens).
 - `HttpOnly`, `SameSite=Lax`, env-controlled `Secure` cookies + double-submit CSRF verification.
 - Sliding-window per-IP rate limiting + 5-strike per-account lockout (15 min).
-- Strict RBAC (`require_current_user`, `require_moderator_or_admin`, `require_admin`) with
-  optional internal cluster `X-Internal-Service-Token` for K8s CronJobs.
+- Strict RBAC (`require_current_user`, `require_moderator_or_admin`, `require_admin`)
+  for authenticated active accounts only.
 - Security response headers middleware (`nosniff`, `DENY`, `Referrer-Policy`, `Permissions-Policy`).
 """
 
@@ -35,7 +35,6 @@ from app.observability import log_security_event
 
 ACCESS_COOKIE_NAME = "caatch_access"
 CSRF_COOKIE_NAME = "caatch_csrf"
-INTERNAL_TOKEN_HEADER = "X-Internal-Service-Token"
 CSRF_HEADER_NAME = "X-CSRF-Token"
 
 _SCRYPT_N = 16384
@@ -47,46 +46,95 @@ _ACCESS_TOKEN_TTL_SECONDS = int(os.getenv("ACCESS_TOKEN_TTL_SECONDS", "3600"))
 _MAX_FAILED_LOGINS = 5
 _LOCKOUT_MINUTES = 15
 
-# Dummy hash precomputed at import so unknown-email login takes identical scrypt time
-_DUMMY_SALT = b"caatch_dummy_salt"
-_DUMMY_DK = hashlib.scrypt(
-    b"TimingSafeDummyPass1!",
-    salt=_DUMMY_SALT,
+# Precomputed scrypt pad so unknown-email logins spend identical CPU time as real lookups
+_TIMING_PAD_SALT = b"caatch_timing_pad"
+_TIMING_PAD_KEY = hashlib.scrypt(
+    b"caatch-constant-time-login-pad",
+    salt=_TIMING_PAD_SALT,
     n=_SCRYPT_N,
     r=_SCRYPT_R,
     p=_SCRYPT_P,
     dklen=_SCRYPT_DKLEN,
 )
 
-# Sliding-window IP rate limiter state: key -> deque[monotonic timestamps]
-_RATE_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
-_MAX_RATE_BUCKETS = 10_000
+
+class SlidingWindowRateLimiter:
+    """Bounded-memory per-IP/subject sliding-window rate limiter."""
+
+    def __init__(self, *, max_buckets: int = 10_000) -> None:
+        self._buckets: dict[str, deque[float]] = defaultdict(deque)
+        self._max_buckets = max_buckets
+
+    def clear(self) -> None:
+        self._buckets.clear()
+
+    def check(
+        self,
+        request: Request,
+        *,
+        action: str,
+        max_requests: int = 15,
+        window_seconds: int = 300,
+        subject: str | None = None,
+    ) -> None:
+        client_ip = request.client.host if request.client else "unknown"
+        key = f"{action}:{subject or client_ip}"
+        now = time.monotonic()
+        cutoff = now - window_seconds
+
+        # Bound memory against spoofed-IP bucket exhaustion DoS
+        if len(self._buckets) >= self._max_buckets and key not in self._buckets:
+            stale_keys = [
+                k for k, dq in self._buckets.items() if not dq or dq[-1] < cutoff
+            ]
+            for k in stale_keys:
+                self._buckets.pop(k, None)
+            if len(self._buckets) >= self._max_buckets:
+                oldest_key = min(
+                    self._buckets,
+                    key=lambda k: self._buckets[k][-1] if self._buckets[k] else 0.0,
+                )
+                self._buckets.pop(oldest_key, None)
+
+        bucket = self._buckets[key]
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        if len(bucket) >= max_requests:
+            log_security_event(
+                "rate_limit_exceeded",
+                outcome="failure",
+                client_ip=client_ip,
+                details={"action": action, "max_requests": max_requests},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many attempts. Please wait a few minutes and try again.",
+                headers={"Retry-After": str(window_seconds)},
+            )
+        bucket.append(now)
 
 
-class _EphemeralDevSecrets:
-    """Lazily generates high-entropy per-process secrets for local dev/test without globals or hardcoded literals."""
+rate_limiter = SlidingWindowRateLimiter()
+
+
+class _EphemeralJwtSecret:
+    """Lazily generates a high-entropy per-process JWT key when running locally without env config."""
 
     def __init__(self) -> None:
         self._jwt_key: bytes | None = None
-        self._internal_token: str | None = None
 
-    def jwt_secret(self) -> bytes:
+    def get(self) -> bytes:
         if self._jwt_key is None:
             self._jwt_key = secrets.token_bytes(32)
         return self._jwt_key
 
-    def internal_token(self) -> str:
-        if self._internal_token is None:
-            self._internal_token = secrets.token_urlsafe(32)
-        return self._internal_token
+
+_EPHEMERAL_JWT_SECRET = _EphemeralJwtSecret()
 
 
-_EPHEMERAL_DEV_SECRETS = _EphemeralDevSecrets()
-
-
-def reset_rate_limits() -> None:
-    """Clear in-memory rate-limit buckets (used by automated test fixtures)."""
-    _RATE_BUCKETS.clear()
+def user_role_name(user: User) -> str:
+    """Return the canonical string value of a user's RBAC role."""
+    return user.role.value if isinstance(user.role, UserRole) else str(user.role)
 
 
 def _jwt_secret() -> bytes:
@@ -98,16 +146,7 @@ def _jwt_secret() -> bytes:
         raise RuntimeError(
             "CAATCH_JWT_SECRET must be explicitly configured in staging/prod"
         )
-    return _EPHEMERAL_DEV_SECRETS.jwt_secret()
-
-
-def _internal_service_token() -> str:
-    env_tok = os.getenv("INTERNAL_SERVICE_TOKEN", "").strip()
-    if env_tok:
-        return env_tok
-    if os.getenv("ENVIRONMENT", "dev").lower() == "dev":
-        return _EPHEMERAL_DEV_SECRETS.internal_token()
-    return ""
+    return _EPHEMERAL_JWT_SECRET.get()
 
 
 def _cookie_secure() -> bool:
@@ -164,10 +203,10 @@ def hash_password(password: str) -> str:
 def verify_password(password: str, stored_hash: str) -> bool:
     """Verify a password against a stored scrypt hash in constant time."""
     if not stored_hash or not stored_hash.startswith("scrypt$"):
-        # Perform dummy derivation to preserve constant timing
+        # Perform constant-time scrypt derivation to prevent timing side channels
         hashlib.scrypt(
             password.encode("utf-8"),
-            salt=_DUMMY_SALT,
+            salt=_TIMING_PAD_SALT,
             n=_SCRYPT_N,
             r=_SCRYPT_R,
             p=_SCRYPT_P,
@@ -191,17 +230,17 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
 
 
-def dummy_password_check(password: str) -> None:
-    """Run constant-time scrypt derivation when email does not exist."""
+def verify_timing_consistent_fallback(password: str) -> None:
+    """Run constant-time scrypt derivation on unknown/inactive accounts to prevent email enumeration."""
     derived = hashlib.scrypt(
         password.encode("utf-8"),
-        salt=_DUMMY_SALT,
+        salt=_TIMING_PAD_SALT,
         n=_SCRYPT_N,
         r=_SCRYPT_R,
         p=_SCRYPT_P,
         dklen=_SCRYPT_DKLEN,
     )
-    hmac.compare_digest(derived, _DUMMY_DK)
+    hmac.compare_digest(derived, _TIMING_PAD_KEY)
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -302,39 +341,13 @@ def check_rate_limit(
     subject: str | None = None,
 ) -> None:
     """Enforce bounded-memory per-IP/subject sliding-window rate limits on sensitive endpoints."""
-    client_ip = request.client.host if request.client else "unknown"
-    key = f"{action}:{subject or client_ip}"
-    now = time.monotonic()
-    cutoff = now - window_seconds
-
-    # Bound memory against spoofed-IP bucket exhaustion DoS
-    if len(_RATE_BUCKETS) >= _MAX_RATE_BUCKETS and key not in _RATE_BUCKETS:
-        stale_keys = [k for k, dq in _RATE_BUCKETS.items() if not dq or dq[-1] < cutoff]
-        for k in stale_keys:
-            _RATE_BUCKETS.pop(k, None)
-        if len(_RATE_BUCKETS) >= _MAX_RATE_BUCKETS:
-            oldest_key = min(
-                _RATE_BUCKETS,
-                key=lambda k: _RATE_BUCKETS[k][-1] if _RATE_BUCKETS[k] else 0.0,
-            )
-            _RATE_BUCKETS.pop(oldest_key, None)
-
-    bucket = _RATE_BUCKETS[key]
-    while bucket and bucket[0] < cutoff:
-        bucket.popleft()
-    if len(bucket) >= max_requests:
-        log_security_event(
-            "rate_limit_exceeded",
-            outcome="failure",
-            client_ip=client_ip,
-            details={"action": action, "max_requests": max_requests},
-        )
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many attempts. Please wait a few minutes and try again.",
-            headers={"Retry-After": str(window_seconds)},
-        )
-    bucket.append(now)
+    rate_limiter.check(
+        request,
+        action=action,
+        max_requests=max_requests,
+        window_seconds=window_seconds,
+        subject=subject,
+    )
 
 
 def _extract_token_and_source(request: Request) -> tuple[str | None, str]:
@@ -371,15 +384,6 @@ def _verify_csrf_if_cookie_mutating(request: Request, source: str) -> None:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="CSRF verification failed. Please refresh the page and try again.",
         )
-
-
-def has_valid_internal_service_token(request: Request) -> bool:
-    """Allow trusted in-cluster K8s CronJobs to authenticate via shared secret header."""
-    expected = _internal_service_token()
-    if not expected:
-        return False
-    provided = request.headers.get(INTERNAL_TOKEN_HEADER, "").strip()
-    return bool(provided) and hmac.compare_digest(provided, expected)
 
 
 async def get_optional_current_user(
@@ -421,10 +425,8 @@ async def require_current_user(
 async def require_moderator_or_admin(
     request: Request,
     user: Annotated[User | None, Depends(get_optional_current_user)],
-) -> User | None:
-    """Allow `admin` or `moderator` users (or trusted internal CronJobs)."""
-    if has_valid_internal_service_token(request):
-        return None
+) -> User:
+    """Require an authenticated `admin` or `moderator` account."""
     if user is None:
         log_security_event(
             "rbac_unauthenticated",
@@ -436,7 +438,7 @@ async def require_moderator_or_admin(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Please sign in to access this page.",
         )
-    role_val = str(getattr(user.role, "value", user.role))
+    role_val = user_role_name(user)
     if role_val not in {UserRole.ADMIN.value, UserRole.MODERATOR.value}:
         log_security_event(
             "rbac_forbidden",
@@ -456,10 +458,8 @@ async def require_moderator_or_admin(
 async def require_admin(
     request: Request,
     user: Annotated[User | None, Depends(get_optional_current_user)],
-) -> User | None:
-    """Allow `admin` users only (or trusted internal CronJobs)."""
-    if has_valid_internal_service_token(request):
-        return None
+) -> User:
+    """Require an authenticated `admin` account."""
     if user is None:
         log_security_event(
             "rbac_unauthenticated",
@@ -471,7 +471,7 @@ async def require_admin(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Administrator authentication required.",
         )
-    role_val = str(getattr(user.role, "value", user.role))
+    role_val = user_role_name(user)
     if role_val != UserRole.ADMIN.value:
         log_security_event(
             "rbac_forbidden",

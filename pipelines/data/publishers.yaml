@@ -1,0 +1,366 @@
+# Domain-to-country, display publisher names, and byline hygiene rules for RSS & news ingestion.
+publisher_countries:
+  ANSA:
+    country_code: IT
+    country_name: Italy
+  BBC:
+    country_code: GB
+    country_name: United Kingdom
+  Bankier.pl:
+    country_code: PL
+    country_name: Poland
+  Business Insider Polska:
+    country_code: PL
+    country_name: Poland
+  CNN:
+    country_code: US
+    country_name: United States
+  Corriere della Sera:
+    country_code: IT
+    country_name: Italy
+  Council of the EU:
+    country_code: BE
+    country_name: Belgium
+  DR:
+    country_code: DK
+    country_name: Denmark
+  Denník N:
+    country_code: SK
+    country_name: Slovakia
+  Der Spiegel:
+    country_code: DE
+    country_name: Germany
+  Der Standard:
+    country_code: AT
+    country_name: Austria
+  Deutsche Welle:
+    country_code: DE
+    country_name: Germany
+  Die Zeit:
+    country_code: DE
+    country_name: Germany
+  Digi24:
+    country_code: RO
+    country_name: Romania
+  Do Rzeczy:
+    country_code: PL
+    country_name: Poland
+  ERR:
+    country_code: EE
+    country_name: Estonia
+  EUobserver:
+    country_code: BE
+    country_name: Belgium
+  El Mundo:
+    country_code: ES
+    country_name: Spain
+  El País:
+    country_code: ES
+    country_name: Spain
+  Euractiv:
+    country_code: BE
+    country_name: Belgium
+  Euronews:
+    country_code: FR
+    country_name: France
+  European Commission:
+    country_code: BE
+    country_name: Belgium
+  European Interest:
+    country_code: BE
+    country_name: Belgium
+  European Parliament:
+    country_code: BE
+    country_name: Belgium
+  FAZ:
+    country_code: DE
+    country_name: Germany
+  Financial Times:
+    country_code: GB
+    country_name: United Kingdom
+  Fox News:
+    country_code: US
+    country_name: United States
+  France 24:
+    country_code: FR
+    country_name: France
+  Franceinfo:
+    country_code: FR
+    country_name: France
+  Gazeta Wyborcza:
+    country_code: PL
+    country_name: Poland
+  Gazeta.pl:
+    country_code: PL
+    country_name: Poland
+  Hungary Today:
+    country_code: HU
+    country_name: Hungary
+  Interia:
+    country_code: PL
+    country_name: Poland
+  LRT:
+    country_code: LT
+    country_name: Lithuania
+  LSM:
+    country_code: LV
+    country_name: Latvia
+  La Repubblica:
+    country_code: IT
+    country_name: Italy
+  Le Figaro:
+    country_code: FR
+    country_name: France
+  Le Monde:
+    country_code: FR
+    country_name: France
+  Money.pl:
+    country_code: PL
+    country_name: Poland
+  NOS:
+    country_code: NL
+    country_name: Netherlands
+  NRK:
+    country_code: 'NO'
+    country_name: Norway
+  NZZ:
+    country_code: CH
+    country_name: Switzerland
+  Niezależna.pl:
+    country_code: PL
+    country_name: Poland
+  Notes from Poland:
+    country_code: PL
+    country_name: Poland
+  OKO.press:
+    country_code: PL
+    country_name: Poland
+  Observador:
+    country_code: PT
+    country_name: Portugal
+  Onet:
+    country_code: PL
+    country_name: Poland
+  PAP:
+    country_code: PL
+    country_name: Poland
+  Politico Europe:
+    country_code: BE
+    country_name: Belgium
+  Polsat News:
+    country_code: PL
+    country_name: Poland
+  RMF24:
+    country_code: PL
+    country_name: Poland
+  RTÉ:
+    country_code: IE
+    country_name: Ireland
+  Romania Insider:
+    country_code: RO
+    country_name: Romania
+  Rzeczpospolita:
+    country_code: PL
+    country_name: Poland
+  SME:
+    country_code: SK
+    country_name: Slovakia
+  SRF:
+    country_code: CH
+    country_name: Switzerland
+  SVT:
+    country_code: SE
+    country_name: Sweden
+  Sejm RP:
+    country_code: PL
+    country_name: Poland
+  TVN24:
+    country_code: PL
+    country_name: Poland
+  TVP Info:
+    country_code: PL
+    country_name: Poland
+  Tagesschau:
+    country_code: DE
+    country_name: Germany
+  Telex:
+    country_code: HU
+    country_name: Hungary
+  The Guardian:
+    country_code: GB
+    country_name: United Kingdom
+  The Kyiv Independent:
+    country_code: UA
+    country_name: Ukraine
+  The New York Times:
+    country_code: US
+    country_name: United States
+  The Wall Street Journal:
+    country_code: US
+    country_name: United States
+  The Washington Post:
+    country_code: US
+    country_name: United States
+  Ukrainska Pravda:
+    country_code: UA
+    country_name: Ukraine
+  Ukrinform:
+    country_code: UA
+    country_name: Ukraine
+  VRT NWS:
+    country_code: BE
+    country_name: Belgium
+  Wirtualna Polska:
+    country_code: PL
+    country_name: Poland
+  Wprost:
+    country_code: PL
+    country_name: Poland
+  Yle:
+    country_code: FI
+    country_name: Finland
+  wPolityce.pl:
+    country_code: PL
+    country_name: Poland
+  ČT24:
+    country_code: CZ
+    country_name: Czechia
+publisher_names:
+  aljazeera.com: Al Jazeera
+  ansa.it: ANSA
+  apnews.com: Associated Press
+  bankier.pl: Bankier.pl
+  bbc.co.uk: BBC
+  bbc.com: BBC
+  bbci.co.uk: BBC
+  bloomberg.com: Bloomberg
+  businessinsider.com.pl: Business Insider Polska
+  ceskatelevize.cz: ČT24
+  cnn.com: CNN
+  consilium.europa.eu: Council of the EU
+  corriere.it: Corriere della Sera
+  corriereobjects.it: Corriere della Sera
+  dennikn.sk: Denník N
+  derstandard.at: Der Standard
+  digi24.ro: Digi24
+  dorzeczy.pl: Do Rzeczy
+  dr.dk: DR
+  dw.com: Deutsche Welle
+  ec.europa.eu: European Commission
+  elmundo.es: El Mundo
+  elpais.com: El País
+  en.wikipedia.org: Wikipedia
+  err.ee: ERR
+  euobserver.com: EUobserver
+  euractiv.com: Euractiv
+  euronews.com: Euronews
+  europarl.europa.eu: European Parliament
+  europeaninterest.eu: European Interest
+  faz.net: FAZ
+  foxnews.com: Fox News
+  france24.com: France 24
+  franceinfo.fr: Franceinfo
+  francetvinfo.fr: Franceinfo
+  ft.com: Financial Times
+  gazeta.pl: Gazeta.pl
+  hungarytoday.hu: Hungary Today
+  interia.pl: Interia
+  kyivindependent.com: The Kyiv Independent
+  lefigaro.fr: Le Figaro
+  lemonde.fr: Le Monde
+  lrt.lt: LRT
+  lsm.lv: LSM
+  money.pl: Money.pl
+  nato.int: NATO
+  niezalezna.pl: Niezależna.pl
+  nos.nl: NOS
+  notesfrompoland.com: Notes from Poland
+  nrk.no: NRK
+  nytimes.com: The New York Times
+  nzz.ch: NZZ
+  observador.pt: Observador
+  oko.press: OKO.press
+  onet.pl: Onet
+  pap.pl: PAP
+  pl.wikipedia.org: Wikipedia (PL)
+  politico.com: Politico
+  politico.eu: Politico Europe
+  polsatnews.pl: Polsat News
+  pravda.com.ua: Ukrainska Pravda
+  repubblica.it: La Repubblica
+  reuters.com: Reuters
+  rmf24.pl: RMF24
+  romania-insider.com: Romania Insider
+  rp.pl: Rzeczpospolita
+  rte.ie: RTÉ
+  sejm.gov.pl: Sejm RP
+  sme.sk: SME
+  spiegel.de: Der Spiegel
+  srf.ch: SRF
+  svt.se: SVT
+  tagesschau.de: Tagesschau
+  telex.hu: Telex
+  theguardian.com: The Guardian
+  tvn24.pl: TVN24
+  tvp.info: TVP Info
+  uecdn.es: El Mundo
+  ukrinform.net: Ukrinform
+  vrt.be: VRT NWS
+  washingtonpost.com: The Washington Post
+  whitehouse.gov: The White House
+  wp.pl: Wirtualna Polska
+  wpolityce.pl: wPolityce.pl
+  wprost.pl: Wprost
+  wsj.com: The Wall Street Journal
+  wyborcza.pl: Gazeta Wyborcza
+  yle.fi: Yle
+  zeit.de: Die Zeit
+non_journalist_names:
+- admin
+- administrator
+- afp
+- ansa
+- ap
+- associated press
+- bbc
+- cnn
+- correspondent
+- corriere della sera
+- der spiegel
+- desk
+- deutsche welle
+- die zeit
+- dpa
+- editor
+- editorial
+- editors
+- efe
+- el pais
+- euractiv
+- euronews
+- france 24
+- gazeta wyborcza
+- interia
+- la repubblica
+- le monde
+- news
+- newsroom
+- onet
+- online
+- pap
+- politico
+- polsat news
+- press
+- redakcja
+- reuters
+- rmf24
+- rzeczpospolita
+- staff
+- tagesschau
+- team
+- the guardian
+- tvn24
+- ukrinform
+- web
+- wirtualna polska
+- zespol

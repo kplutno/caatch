@@ -53,18 +53,22 @@ def make_isolated_session() -> requests.Session:
 def _read_k8s_secret_key(key: str) -> str:
     """Best-effort local helper to read a key from K8s Secret `caatch-secrets`."""
     try:
-        out = subprocess.check_output(
-            [
-                "kubectl",
-                "get",
-                "secret",
-                "caatch-secrets",
-                "-o",
-                f"jsonpath={{.data.{key}}}",
-            ],
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-        ).decode("utf-8").strip()
+        out = (
+            subprocess.check_output(
+                [
+                    "kubectl",
+                    "get",
+                    "secret",
+                    "caatch-secrets",
+                    "-o",
+                    f"jsonpath={{.data.{key}}}",
+                ],
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            .decode("utf-8")
+            .strip()
+        )
         if out:
             return base64.b64decode(out).decode("utf-8").strip()
     except Exception:  # noqa: BLE001
@@ -73,7 +77,7 @@ def _read_k8s_secret_key(key: str) -> str:
 
 
 def get_admin_auth_headers() -> dict[str, str]:
-    """Authenticate via admin login or cluster secret token without hardcoded passwords."""
+    """Authenticate via real admin login without hardcoded passwords."""
     admin_password = os.getenv("INTEGRATION_ADMIN_PASSWORD", "").strip()
     if not admin_password:
         admin_password = _read_k8s_secret_key("bootstrap-admin-password")
@@ -86,16 +90,13 @@ def get_admin_auth_headers() -> dict[str, str]:
             )
             if resp.status_code == 200:
                 return {"Authorization": f"Bearer {resp.json()['access_token']}"}
-
-    internal_tok = os.getenv("INTERNAL_SERVICE_TOKEN", "").strip()
-    if not internal_tok:
-        internal_tok = _read_k8s_secret_key("internal-service-token")
-    if internal_tok:
-        return {"X-Internal-Service-Token": internal_tok}
+            raise RuntimeError(
+                f"Admin login failed ({resp.status_code}): {resp.text[:200]}"
+            )
 
     raise RuntimeError(
         "Unable to authenticate integration tests: set INTEGRATION_ADMIN_PASSWORD "
-        "or INTERNAL_SERVICE_TOKEN (or ensure K8s secret `caatch-secrets` is accessible)."
+        "(or ensure K8s secret `caatch-secrets` with `bootstrap-admin-password` is accessible)."
     )
 
 

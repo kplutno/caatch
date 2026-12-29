@@ -1,11 +1,14 @@
 """Tests for Round 3 backend & database performance optimizations."""
 
+import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import AsyncClient
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.models.connection import Connection
 from app.models.entity import EntityType
 from app.models.source import SourceReference
 
@@ -51,8 +54,6 @@ async def test_source_name_pushdown_and_sql_windowed_top_connections(
     )
 
     # Attach both wikipedia and gdelt_news sources to person
-    import uuid
-
     pid = uuid.UUID(p["id"])
     db_session.add(
         SourceReference(
@@ -76,10 +77,13 @@ async def test_source_name_pushdown_and_sql_windowed_top_connections(
     )
     await db_session.commit()
 
-    # Run link weight batch job so connection freshness/weight are populated
-    from app.batch_jobs import run_batch_job
-
-    await run_batch_job(db_session, "refresh_weights")
+    # Simulate batch-computed weights/freshness written by caatch-graph-maintenance
+    for idx, conn_row in enumerate((await db_session.exec(select(Connection))).all()):
+        conn_row.weight = round(2.0 - idx * 0.05, 4)
+        conn_row.freshness = 0.85
+        conn_row.weight_updated_at = now
+        db_session.add(conn_row)
+    await db_session.commit()
 
     # Query with source_name=wikipedia + windowed top connections (max 10 events)
     resp = await client.get(

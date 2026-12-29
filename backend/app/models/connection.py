@@ -1,5 +1,5 @@
 import uuid
-from enum import Enum
+from enum import StrEnum
 
 from pydantic import NaiveDatetime
 from sqlalchemy import UUID, ForeignKey, Index
@@ -9,7 +9,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.models.entity import Entity, EntityRead, EntityType
 
 
-class ConnectionLabel(str, Enum):
+class ConnectionLabel(StrEnum):
     MEMBER_OF = "MEMBER_OF"
     LOCATED_IN = "LOCATED_IN"
     ATTENDED = "ATTENDED"

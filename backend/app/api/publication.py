@@ -30,7 +30,7 @@ router = APIRouter(prefix="/api/publications", tags=["publications"])
 async def create_publication(
     publication: PublicationCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
 ):
     created = await create_typed_entity(session, EntityType.publication, publication)
     # Decoupled nearline precompute: enqueue publication for offline ingestion worker
@@ -128,7 +128,7 @@ async def update_publication(
     publication_id: uuid.UUID,
     publication_data: PublicationCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
 ):
     return await update_typed_entity(
         session, EntityType.publication, publication_id, publication_data, "Publication"
@@ -139,7 +139,7 @@ async def update_publication(
 async def delete_publication(
     publication_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
 ):
     return await delete_typed_entity(
         session, EntityType.publication, publication_id, "Publication"

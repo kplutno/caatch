@@ -3,7 +3,6 @@
 backend:
   auth:
     jwtSecret: ""
-    internalServiceToken: ""
     bootstrapAdminEmail: "admin@caatch.app"
     bootstrapAdminPassword: ""
     bootstrapAdminName: "Caatch Admin"

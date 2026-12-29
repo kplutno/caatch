@@ -23,9 +23,8 @@ cockroach:
   storage:
     size: 1Gi
 
-ingestion:
+pipelines:
   enabled: true
-  mode: cronjob
   autoLoad: true
   image:
     pullPolicy: IfNotPresent

@@ -24,12 +24,11 @@ backend:
       memory: 1024Mi
   auth:
     # In staging/prod, provide a pre-existing Kubernetes Secret name (e.g. via External Secrets / Vault)
-    # containing keys: jwt-secret, internal-service-token, bootstrap-admin-password, database-url.
+    # containing keys: jwt-secret, bootstrap-admin-password, database-url.
     existingSecret: ""
     # Never commit real values here; leave empty to auto-generate random secrets on first dev install
     # or override via gitignored k8s/values-*.local.yaml / --set.
     jwtSecret: ""
-    internalServiceToken: ""
     allowedOrigins: "http://localhost:3000,http://127.0.0.1:3000"
     cookieSecure: ""
     bootstrapAdminEmail: ""
@@ -82,11 +81,10 @@ ingress:
   annotations: {}
   tls: []
 
-ingestion:
+pipelines:
   enabled: true
-  mode: cronjob
   image:
-    repository: caatch-ingestion
+    repository: caatch-pipelines
     tag: latest
     pullPolicy: IfNotPresent
   configPath: /app/config/eu_nato_us_europe.yaml
@@ -94,36 +92,21 @@ ingestion:
     - parquet
   autoLoad: false
   schedules:
-    stream: "*/15 * * * *"
-    refresh: "15 3 * * *"
-    snapshot: "30 3 * * *"
-    compact: "45 3 * * *"
-    weights: "0 */6 * * *"
-    promotePublications: "15 */6 * * *"
-    mediaSync: "30 */6 * * *"
-    dedup: "15 4 * * *"
-    findDuplicatePeople: "25 4 * * *"
-    similarity: "30 4 * * *"
-    enrich: "0 5 * * *"
-    quality: "45 5 * * *"
+    projections: "*/2 * * * *"
+    liveSync: "*/15 * * * *"
+    graphMaintenance: "0 */6 * * *"
+    qualityBackup: "0 4 * * *"
   snapshotFormat: "parquet"
   snapshotKeepLatest: 10
-  watchIntervalMinutes: 15
-  refreshStaleAfterDays: 7
   pruneRawDays: 14
   weightRefreshStaleAfterHours: 6
   weightRefreshBatchSize: 500
-  dedupMinSimilarity: 0.84
   dedupMaxMerges: 500
   similarityTopK: 15
   similarityMinScore: 0.10
-  enrichLimit: 400
+  enrichLimit: 300
   qualityMinScore: 75
-  retry:
-    maxAttempts: 5
-    baseDelaySeconds: 2
-    maxDelaySeconds: 60
-  backoffLimit: 3
+  backoffLimit: 2
   startingDeadlineSeconds: 600
   activeDeadlineSeconds: 900
   successfulJobsHistoryLimit: 3

@@ -64,6 +64,7 @@ async def list_sources(
 async def get_entity_sources(
     entity_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
+    limit: int = Query(default=100, ge=1, le=500),
 ):
     stmt = (
         select(SourceReference)
@@ -72,6 +73,7 @@ async def get_entity_sources(
             & (col(SourceReference.target_type) != "connection")
         )
         .order_by(col(SourceReference.source_name), col(SourceReference.url))
+        .limit(limit)
     )
     rows = (await session.exec(stmt)).all()
     return [SourceReferenceRead.model_validate(r) for r in rows]
@@ -83,6 +85,7 @@ async def get_entity_sources(
 async def get_connection_sources(
     connection_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
+    limit: int = Query(default=100, ge=1, le=500),
 ):
     stmt = (
         select(SourceReference)
@@ -91,6 +94,7 @@ async def get_connection_sources(
             & (col(SourceReference.target_type) == "connection")
         )
         .order_by(col(SourceReference.source_name), col(SourceReference.url))
+        .limit(limit)
     )
     rows = (await session.exec(stmt)).all()
     return [SourceReferenceRead.model_validate(r) for r in rows]

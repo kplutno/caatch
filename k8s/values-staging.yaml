@@ -26,9 +26,8 @@ cockroach:
   password: ""
   database: caatch_staging
 
-ingestion:
+pipelines:
   enabled: true
-  mode: cronjob
   autoLoad: false
   image:
     tag: staging-stable

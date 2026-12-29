@@ -85,16 +85,16 @@ docker build -t caatch-frontend:$TAG \
   --build-arg NEXT_PUBLIC_IMAGE_TAG=$TAG \
   ./frontend
 
-# Build ingestion worker image
-echo "Building ingestion image..."
-docker build -t caatch-ingestion:$TAG ./ingestion
+# Build pipelines worker image
+echo "Building pipelines image..."
+docker build -t caatch-pipelines:$TAG ./pipelines
 
 # Load images into Kind cluster (dev environment)
 if [ "$ENV" = "dev" ] && command -v kind >/dev/null 2>&1; then
   echo "Loading new images into Kind cluster 'desktop'..."
   kind load docker-image caatch-backend:$TAG --name desktop
   kind load docker-image caatch-frontend:$TAG --name desktop
-  kind load docker-image caatch-ingestion:$TAG --name desktop
+  kind load docker-image caatch-pipelines:$TAG --name desktop
 fi
 
 # Deploy Helm chart (automatically include gitignored local secret overrides if present)
@@ -106,9 +106,6 @@ if [ -f "$LOCAL_VALUES_FILE" ]; then
 fi
 if [ -n "${CAATCH_JWT_SECRET:-}" ]; then
   HELM_EXTRA_ARGS+=(--set "backend.auth.jwtSecret=$CAATCH_JWT_SECRET")
-fi
-if [ -n "${INTERNAL_SERVICE_TOKEN:-}" ]; then
-  HELM_EXTRA_ARGS+=(--set "backend.auth.internalServiceToken=$INTERNAL_SERVICE_TOKEN")
 fi
 if [ -n "${BOOTSTRAP_ADMIN_EMAIL:-}" ]; then
   HELM_EXTRA_ARGS+=(--set "backend.auth.bootstrapAdminEmail=$BOOTSTRAP_ADMIN_EMAIL")
@@ -123,7 +120,7 @@ helm upgrade --install caatch ./k8s \
   "${HELM_EXTRA_ARGS[@]}" \
   --set "backend.image.tag=$TAG" \
   --set "frontend.image.tag=$TAG" \
-  --set "ingestion.image.tag=$TAG"
+  --set "pipelines.image.tag=$TAG"
 
 # Automatically expose ports and load local Parquet data in dev environment ONLY.
 # In staging and prod, database seeding/loading must always be executed manually.
@@ -173,7 +170,7 @@ if [ "$ENV" = "dev" ] && [ -z "$CI" ]; then
     if [ "$CLEAN" = true ]; then
       RESTORE_FLAGS="--clear"
     fi
-    (cd ingestion && poetry run caatch-ingest snapshot restore --version "$SNAP_VER" --database-url "cockroachdb+asyncpg://root@localhost:26257/caatch" $RESTORE_FLAGS)
+    (cd pipelines && poetry run caatch-pipelines snapshot restore --version "$SNAP_VER" --database-url "cockroachdb+asyncpg://root@localhost:26257/caatch" $RESTORE_FLAGS)
     kill "$CRDB_PF_PID" 2>/dev/null || true
   elif [ -d "data/processed" ] && command -v poetry >/dev/null 2>&1; then
     echo "Loading local Parquet dataset into dev CockroachDB (dev-only)..."
@@ -192,14 +189,9 @@ if [ "$ENV" = "dev" ] && [ -z "$CI" ]; then
     if [ "$CLEAN" = true ]; then
       LOAD_FLAGS="--full"
     fi
-    (cd ingestion && poetry run caatch-ingest load --database-url "cockroachdb+asyncpg://root@localhost:26257/caatch" $LOAD_FLAGS)
+    (cd pipelines && poetry run caatch-pipelines load --database-url "cockroachdb+asyncpg://root@localhost:26257/caatch" $LOAD_FLAGS)
+    (cd pipelines && poetry run caatch-pipelines stage sync_reference_data --database-url "cockroachdb+asyncpg://root@localhost:26257/caatch")
     kill "$CRDB_PF_PID" 2>/dev/null || true
-
-    echo "Launching incremental link weight calculation job..."
-    INTERNAL_TOK=$(kubectl get secret caatch-secrets -o jsonpath='{.data.internal-service-token}' 2>/dev/null | base64 -d || true)
-    if [ -n "$INTERNAL_TOK" ]; then
-      curl -sf -X POST -H "X-Internal-Service-Token: $INTERNAL_TOK" "http://localhost:8000/api/system/jobs/refresh_weights?stale_after_hours=6" >/dev/null || true
-    fi
   fi
 
   if kubectl get svc caatch-kibana >/dev/null 2>&1; then

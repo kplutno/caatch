@@ -1,0 +1,2330 @@
+# Curated media outlets loaded into CockroachDB `media_outlet` table (editable in DB via /api/admin/media-outlets).
+outlets:
+- domain: reuters.com
+  name: Reuters
+  aliases:
+  - reuters
+  country_code: GB
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.96
+  is_state_media: false
+- domain: apnews.com
+  name: Associated Press
+  aliases:
+  - ap
+  - associated press
+  country_code: US
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.96
+  is_state_media: false
+- domain: afp.com
+  name: AFP
+  aliases:
+  - afp
+  - afp via france 24
+  - france-presse
+  country_code: FR
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.95
+  is_state_media: false
+- domain: bbc.com
+  name: BBC News
+  aliases:
+  - bbc
+  - bbc news
+  - bbc.co.uk
+  country_code: GB
+  political_leaning: center
+  leaning_score: -0.1
+  reliability_tier: high
+  reliability_score: 0.9
+  is_state_media: false
+- domain: dw.com
+  name: Deutsche Welle
+  aliases:
+  - dw
+  - deutsche welle
+  country_code: DE
+  political_leaning: center
+  leaning_score: -0.1
+  reliability_tier: high
+  reliability_score: 0.89
+  is_state_media: false
+- domain: euronews.com
+  name: Euronews
+  aliases:
+  - euronews
+  country_code: FR
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.85
+  is_state_media: false
+- domain: france24.com
+  name: France 24
+  aliases:
+  - france 24
+  - france24
+  country_code: FR
+  political_leaning: center
+  leaning_score: -0.1
+  reliability_tier: high
+  reliability_score: 0.88
+  is_state_media: false
+- domain: ft.com
+  name: Financial Times
+  aliases:
+  - financial times
+  - ft
+  country_code: GB
+  political_leaning: center
+  leaning_score: 0.1
+  reliability_tier: high
+  reliability_score: 0.92
+  is_state_media: false
+- domain: politico.eu
+  name: Politico Europe
+  aliases:
+  - politico europe
+  - politico.eu
+  country_code: BE
+  political_leaning: center
+  leaning_score: -0.1
+  reliability_tier: high
+  reliability_score: 0.88
+  is_state_media: false
+- domain: politico.com
+  name: Politico
+  aliases:
+  - politico
+  country_code: US
+  political_leaning: center_left
+  leaning_score: -0.25
+  reliability_tier: high
+  reliability_score: 0.86
+  is_state_media: false
+- domain: euractiv.com
+  name: Euractiv
+  aliases:
+  - euractiv
+  country_code: BE
+  political_leaning: center
+  leaning_score: -0.05
+  reliability_tier: high
+  reliability_score: 0.85
+  is_state_media: false
+- domain: euobserver.com
+  name: EUobserver
+  aliases:
+  - euobserver
+  country_code: BE
+  political_leaning: center_left
+  leaning_score: -0.2
+  reliability_tier: high
+  reliability_score: 0.86
+  is_state_media: false
+- domain: europeaninterest.eu
+  name: European Interest
+  aliases:
+  - european interest
+  country_code: BE
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.78
+  is_state_media: false
+- domain: cbc.ca
+  name: CBC News
+  aliases:
+  - cbc
+  - cbc news
+  country_code: CA
+  political_leaning: center_left
+  leaning_score: -0.25
+  reliability_tier: high
+  reliability_score: 0.88
+  is_state_media: false
+- domain: irishtimes.com
+  name: The Irish Times
+  aliases:
+  - irish times
+  - the irish times
+  country_code: IE
+  political_leaning: center_left
+  leaning_score: -0.2
+  reliability_tier: high
+  reliability_score: 0.87
+  is_state_media: false
+- domain: timesofisrael.com
+  name: The Times of Israel
+  aliases:
+  - the times of israel
+  - times of israel
+  country_code: IL
+  political_leaning: center
+  leaning_score: 0.05
+  reliability_tier: high
+  reliability_score: 0.84
+  is_state_media: false
+- domain: kyivpost.com
+  name: Kyiv Post
+  aliases:
+  - kyiv post
+  country_code: UA
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.82
+  is_state_media: false
+- domain: cnbc.com
+  name: CNBC
+  aliases:
+  - cnbc
+  country_code: US
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.84
+  is_state_media: false
+- domain: nbcnews.com
+  name: NBC News
+  aliases:
+  - nbc news
+  - nbc
+  country_code: US
+  political_leaning: center_left
+  leaning_score: -0.35
+  reliability_tier: high
+  reliability_score: 0.83
+  is_state_media: false
+- domain: pap.pl
+  name: PAP (Polish Press Agency)
+  aliases:
+  - pap
+  - polska agencja prasowa
+  country_code: PL
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.92
+  is_state_media: false
+- domain: rp.pl
+  name: Rzeczpospolita
+  aliases:
+  - rzeczpospolita
+  - rp
+  country_code: PL
+  political_leaning: center_right
+  leaning_score: 0.3
+  reliability_tier: high
+  reliability_score: 0.88
+  is_state_media: false
+- domain: notesfrompoland.com
+  name: Notes from Poland
+  aliases:
+  - notes from poland
+  country_code: PL
+  political_leaning: center
+  leaning_score: -0.05
+  reliability_tier: high
+  reliability_score: 0.9
+  is_state_media: false
+- domain: onet.pl
+  name: Onet
+  aliases:
+  - onet
+  - wiadomosci.onet.pl
+  country_code: PL
+  political_leaning: center_left
+  leaning_score: -0.3
+  reliability_tier: high
+  reliability_score: 0.82
+  is_state_media: false
+- domain: tvn24.pl
+  name: TVN24
+  aliases:
+  - tvn24
+  country_code: PL
+  political_leaning: center_left
+  leaning_score: -0.35
+  reliability_tier: high
+  reliability_score: 0.83
+  is_state_media: false
+- domain: polsatnews.pl
+  name: Polsat News
+  aliases:
+  - polsat news
+  - polsatnews
+  country_code: PL
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.84
+  is_state_media: false
+- domain: rmf24.pl
+  name: RMF24
+  aliases:
+  - rmf24
+  - rmf fm
+  country_code: PL
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.85
+  is_state_media: false
+- domain: interia.pl
+  name: Interia
+  aliases:
+  - interia
+  - wydarzenia.interia.pl
+  country_code: PL
+  political_leaning: center
+  leaning_score: 0.05
+  reliability_tier: medium
+  reliability_score: 0.78
+  is_state_media: false
+- domain: wyborcza.pl
+  name: Gazeta Wyborcza
+  aliases:
+  - gazeta wyborcza
+  - wyborcza
+  country_code: PL
+  political_leaning: center_left
+  leaning_score: -0.5
+  reliability_tier: high
+  reliability_score: 0.82
+  is_state_media: false
+- domain: gazeta.pl
+  name: Gazeta.pl
+  aliases:
+  - gazeta.pl
+  country_code: PL
+  political_leaning: center_left
+  leaning_score: -0.45
+  reliability_tier: medium
+  reliability_score: 0.76
+  is_state_media: false
+- domain: oko.press
+  name: OKO.press
+  aliases:
+  - oko.press
+  country_code: PL
+  political_leaning: left
+  leaning_score: -0.65
+  reliability_tier: high
+  reliability_score: 0.83
+  is_state_media: false
+- domain: dorzeczy.pl
+  name: Do Rzeczy
+  aliases:
+  - do rzeczy
+  country_code: PL
+  political_leaning: right
+  leaning_score: 0.7
+  reliability_tier: medium
+  reliability_score: 0.62
+  is_state_media: false
+- domain: wpolityce.pl
+  name: wPolityce.pl
+  aliases:
+  - wpolityce
+  country_code: PL
+  political_leaning: right
+  leaning_score: 0.8
+  reliability_tier: low
+  reliability_score: 0.45
+  is_state_media: false
+- domain: niezalezna.pl
+  name: Niezależna.pl
+  aliases:
+  - niezalezna
+  country_code: PL
+  political_leaning: right
+  leaning_score: 0.8
+  reliability_tier: low
+  reliability_score: 0.44
+  is_state_media: false
+- domain: tvp.info
+  name: TVP Info
+  aliases:
+  - tvp info
+  - tvp
+  country_code: PL
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.7
+  is_state_media: true
+- domain: polskieradio.pl
+  name: Polskie Radio
+  aliases:
+  - polskie radio
+  country_code: PL
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.74
+  is_state_media: true
+- domain: wp.pl
+  name: Wirtualna Polska
+  aliases:
+  - wirtualna polska
+  - wiadomosci.wp.pl
+  - wp
+  country_code: PL
+  political_leaning: center
+  leaning_score: -0.05
+  reliability_tier: medium
+  reliability_score: 0.78
+  is_state_media: false
+- domain: wprost.pl
+  name: Wprost
+  aliases:
+  - wprost
+  country_code: PL
+  political_leaning: center_right
+  leaning_score: 0.25
+  reliability_tier: medium
+  reliability_score: 0.75
+  is_state_media: false
+- domain: bankier.pl
+  name: Bankier.pl
+  aliases:
+  - bankier
+  - bankier.pl
+  country_code: PL
+  political_leaning: center
+  leaning_score: 0.1
+  reliability_tier: high
+  reliability_score: 0.84
+  is_state_media: false
+- domain: tagesschau.de
+  name: Tagesschau
+  aliases:
+  - tagesschau
+  - ard
+  country_code: DE
+  political_leaning: center
+  leaning_score: -0.05
+  reliability_tier: high
+  reliability_score: 0.92
+  is_state_media: false
+- domain: spiegel.de
+  name: Der Spiegel
+  aliases:
+  - der spiegel
+  - spiegel
+  country_code: DE
+  political_leaning: center_left
+  leaning_score: -0.35
+  reliability_tier: high
+  reliability_score: 0.88
+  is_state_media: false
+- domain: zeit.de
+  name: Die Zeit
+  aliases:
+  - die zeit
+  - zeit
+  country_code: DE
+  political_leaning: center_left
+  leaning_score: -0.3
+  reliability_tier: high
+  reliability_score: 0.9
+  is_state_media: false
+- domain: faz.net
+  name: Frankfurter Allgemeine Zeitung
+  aliases:
+  - faz
+  - frankfurter allgemeine
+  country_code: DE
+  political_leaning: center_right
+  leaning_score: 0.3
+  reliability_tier: high
+  reliability_score: 0.9
+  is_state_media: false
+- domain: lemonde.fr
+  name: Le Monde
+  aliases:
+  - le monde
+  country_code: FR
+  political_leaning: center_left
+  leaning_score: -0.25
+  reliability_tier: high
+  reliability_score: 0.9
+  is_state_media: false
+- domain: lefigaro.fr
+  name: Le Figaro
+  aliases:
+  - le figaro
+  - figaro
+  country_code: FR
+  political_leaning: center_right
+  leaning_score: 0.35
+  reliability_tier: high
+  reliability_score: 0.86
+  is_state_media: false
+- domain: francetvinfo.fr
+  name: Franceinfo
+  aliases:
+  - franceinfo
+  - france info
+  - franceinfo.fr
+  country_code: FR
+  political_leaning: center
+  leaning_score: -0.1
+  reliability_tier: high
+  reliability_score: 0.88
+  is_state_media: false
+- domain: ansa.it
+  name: ANSA
+  aliases:
+  - ansa
+  country_code: IT
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.91
+  is_state_media: false
+- domain: repubblica.it
+  name: La Repubblica
+  aliases:
+  - la repubblica
+  - repubblica
+  country_code: IT
+  political_leaning: center_left
+  leaning_score: -0.35
+  reliability_tier: high
+  reliability_score: 0.83
+  is_state_media: false
+- domain: corriere.it
+  name: Corriere della Sera
+  aliases:
+  - corriere della sera
+  - corriere
+  - corriereobjects.it
+  country_code: IT
+  political_leaning: center
+  leaning_score: 0.05
+  reliability_tier: high
+  reliability_score: 0.88
+  is_state_media: false
+- domain: elpais.com
+  name: El País
+  aliases:
+  - el pais
+  - el país
+  country_code: ES
+  political_leaning: center_left
+  leaning_score: -0.3
+  reliability_tier: high
+  reliability_score: 0.87
+  is_state_media: false
+- domain: elmundo.es
+  name: El Mundo
+  aliases:
+  - el mundo
+  - uecdn.es
+  country_code: ES
+  political_leaning: center_right
+  leaning_score: 0.35
+  reliability_tier: high
+  reliability_score: 0.83
+  is_state_media: false
+- domain: nos.nl
+  name: NOS
+  aliases:
+  - nos
+  - nos nieuws
+  country_code: NL
+  political_leaning: center
+  leaning_score: -0.05
+  reliability_tier: high
+  reliability_score: 0.91
+  is_state_media: false
+- domain: lrt.lt
+  name: LRT
+  aliases:
+  - lrt
+  country_code: LT
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.89
+  is_state_media: false
+- domain: err.ee
+  name: ERR
+  aliases:
+  - err
+  - err news
+  country_code: EE
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.9
+  is_state_media: false
+- domain: svt.se
+  name: SVT
+  aliases:
+  - svt
+  - svt nyheter
+  country_code: SE
+  political_leaning: center
+  leaning_score: -0.05
+  reliability_tier: high
+  reliability_score: 0.91
+  is_state_media: false
+- domain: dr.dk
+  name: DR
+  aliases:
+  - dr
+  - dr nyheder
+  country_code: DK
+  political_leaning: center
+  leaning_score: -0.05
+  reliability_tier: high
+  reliability_score: 0.91
+  is_state_media: false
+- domain: rte.ie
+  name: RTÉ
+  aliases:
+  - rte
+  - rté
+  country_code: IE
+  political_leaning: center
+  leaning_score: -0.05
+  reliability_tier: high
+  reliability_score: 0.9
+  is_state_media: false
+- domain: businessinsider.com.pl
+  name: Business Insider Polska
+  aliases:
+  - business insider polska
+  country_code: PL
+  political_leaning: center
+  leaning_score: 0.05
+  reliability_tier: high
+  reliability_score: 0.82
+  is_state_media: false
+- domain: money.pl
+  name: Money.pl
+  aliases:
+  - money.pl
+  country_code: PL
+  political_leaning: center
+  leaning_score: 0.05
+  reliability_tier: high
+  reliability_score: 0.82
+  is_state_media: false
+- domain: vrt.be
+  name: VRT NWS
+  aliases:
+  - vrt
+  - vrt nws
+  country_code: BE
+  political_leaning: center
+  leaning_score: -0.05
+  reliability_tier: high
+  reliability_score: 0.91
+  is_state_media: false
+- domain: derstandard.at
+  name: Der Standard
+  aliases:
+  - der standard
+  country_code: AT
+  political_leaning: center_left
+  leaning_score: -0.3
+  reliability_tier: high
+  reliability_score: 0.88
+  is_state_media: false
+- domain: srf.ch
+  name: SRF
+  aliases:
+  - srf
+  country_code: CH
+  political_leaning: center
+  leaning_score: -0.05
+  reliability_tier: high
+  reliability_score: 0.92
+  is_state_media: false
+- domain: nzz.ch
+  name: Neue Zürcher Zeitung
+  aliases:
+  - nzz
+  - neue zürcher zeitung
+  country_code: CH
+  political_leaning: center_right
+  leaning_score: 0.3
+  reliability_tier: high
+  reliability_score: 0.9
+  is_state_media: false
+- domain: ceskatelevize.cz
+  name: ČT24
+  aliases:
+  - ct24
+  - čt24
+  country_code: CZ
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.91
+  is_state_media: false
+- domain: dennikn.sk
+  name: Denník N
+  aliases:
+  - dennik n
+  - denník n
+  country_code: SK
+  political_leaning: center_left
+  leaning_score: -0.25
+  reliability_tier: high
+  reliability_score: 0.87
+  is_state_media: false
+- domain: sme.sk
+  name: SME
+  aliases:
+  - sme
+  country_code: SK
+  political_leaning: center_left
+  leaning_score: -0.2
+  reliability_tier: high
+  reliability_score: 0.86
+  is_state_media: false
+- domain: telex.hu
+  name: Telex
+  aliases:
+  - telex
+  country_code: HU
+  political_leaning: center_left
+  leaning_score: -0.25
+  reliability_tier: high
+  reliability_score: 0.86
+  is_state_media: false
+- domain: hungarytoday.hu
+  name: Hungary Today
+  aliases:
+  - hungary today
+  country_code: HU
+  political_leaning: center_right
+  leaning_score: 0.35
+  reliability_tier: medium
+  reliability_score: 0.7
+  is_state_media: false
+- domain: digi24.ro
+  name: Digi24
+  aliases:
+  - digi24
+  country_code: RO
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.84
+  is_state_media: false
+- domain: romania-insider.com
+  name: Romania Insider
+  aliases:
+  - romania insider
+  country_code: RO
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.85
+  is_state_media: false
+- domain: observador.pt
+  name: Observador
+  aliases:
+  - observador
+  country_code: PT
+  political_leaning: center_right
+  leaning_score: 0.25
+  reliability_tier: high
+  reliability_score: 0.83
+  is_state_media: false
+- domain: yle.fi
+  name: Yle
+  aliases:
+  - yle
+  - yle news
+  country_code: FI
+  political_leaning: center
+  leaning_score: -0.05
+  reliability_tier: high
+  reliability_score: 0.92
+  is_state_media: false
+- domain: nrk.no
+  name: NRK
+  aliases:
+  - nrk
+  country_code: 'NO'
+  political_leaning: center
+  leaning_score: -0.05
+  reliability_tier: high
+  reliability_score: 0.92
+  is_state_media: false
+- domain: lsm.lv
+  name: LSM
+  aliases:
+  - lsm
+  country_code: LV
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.9
+  is_state_media: false
+- domain: ukrinform.net
+  name: Ukrinform
+  aliases:
+  - ukrinform
+  country_code: UA
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.82
+  is_state_media: true
+- domain: pravda.com.ua
+  name: Ukrainska Pravda
+  aliases:
+  - ukrainska pravda
+  country_code: UA
+  political_leaning: center
+  leaning_score: -0.1
+  reliability_tier: high
+  reliability_score: 0.84
+  is_state_media: false
+- domain: nytimes.com
+  name: The New York Times
+  aliases:
+  - the new york times
+  - new york times
+  - nyt
+  country_code: US
+  political_leaning: center_left
+  leaning_score: -0.4
+  reliability_tier: high
+  reliability_score: 0.88
+  is_state_media: false
+- domain: washingtonpost.com
+  name: The Washington Post
+  aliases:
+  - the washington post
+  - washington post
+  country_code: US
+  political_leaning: center_left
+  leaning_score: -0.4
+  reliability_tier: high
+  reliability_score: 0.86
+  is_state_media: false
+- domain: wsj.com
+  name: The Wall Street Journal
+  aliases:
+  - the wall street journal
+  - wall street journal
+  - wsj
+  country_code: US
+  political_leaning: center_right
+  leaning_score: 0.35
+  reliability_tier: high
+  reliability_score: 0.89
+  is_state_media: false
+- domain: theguardian.com
+  name: The Guardian
+  aliases:
+  - the guardian
+  - guardian
+  country_code: GB
+  political_leaning: center_left
+  leaning_score: -0.5
+  reliability_tier: high
+  reliability_score: 0.84
+  is_state_media: false
+- domain: cnn.com
+  name: CNN
+  aliases:
+  - cnn
+  country_code: US
+  political_leaning: center_left
+  leaning_score: -0.45
+  reliability_tier: medium
+  reliability_score: 0.74
+  is_state_media: false
+- domain: foxnews.com
+  name: Fox News
+  aliases:
+  - fox news
+  - foxnews
+  country_code: US
+  political_leaning: right
+  leaning_score: 0.7
+  reliability_tier: medium
+  reliability_score: 0.56
+  is_state_media: false
+- domain: nypost.com
+  name: New York Post
+  aliases:
+  - new york post
+  - nypost
+  country_code: US
+  political_leaning: center_right
+  leaning_score: 0.55
+  reliability_tier: medium
+  reliability_score: 0.58
+  is_state_media: false
+- domain: newsweek.com
+  name: Newsweek
+  aliases:
+  - newsweek
+  country_code: US
+  political_leaning: center
+  leaning_score: -0.05
+  reliability_tier: medium
+  reliability_score: 0.72
+  is_state_media: false
+- domain: independent.co.uk
+  name: The Independent
+  aliases:
+  - the independent
+  - independent
+  country_code: GB
+  political_leaning: center_left
+  leaning_score: -0.45
+  reliability_tier: medium
+  reliability_score: 0.74
+  is_state_media: false
+- domain: dailymail.co.uk
+  name: Daily Mail
+  aliases:
+  - dailymail.com
+  - daily mail
+  - dailymail
+  country_code: GB
+  political_leaning: right
+  leaning_score: 0.65
+  reliability_tier: low
+  reliability_score: 0.42
+  is_state_media: false
+- domain: express.co.uk
+  name: Daily Express
+  aliases:
+  - daily express
+  - express
+  country_code: GB
+  political_leaning: right
+  leaning_score: 0.7
+  reliability_tier: low
+  reliability_score: 0.4
+  is_state_media: false
+- domain: mirror.co.uk
+  name: Daily Mirror
+  aliases:
+  - daily mirror
+  - mirror
+  country_code: GB
+  political_leaning: left
+  leaning_score: -0.65
+  reliability_tier: low
+  reliability_score: 0.44
+  is_state_media: false
+- domain: dailykos.com
+  name: Daily Kos
+  aliases:
+  - daily kos
+  country_code: US
+  political_leaning: left
+  leaning_score: -0.85
+  reliability_tier: low
+  reliability_score: 0.42
+  is_state_media: false
+- domain: aljazeera.com
+  name: Al Jazeera
+  aliases:
+  - al jazeera
+  - aljazeera
+  country_code: QA
+  political_leaning: center_left
+  leaning_score: -0.25
+  reliability_tier: medium
+  reliability_score: 0.72
+  is_state_media: true
+- domain: aa.com.tr
+  name: Anadolu Agency
+  aliases:
+  - aa
+  - anadolu agency
+  country_code: TR
+  political_leaning: center_right
+  leaning_score: 0.35
+  reliability_tier: medium
+  reliability_score: 0.6
+  is_state_media: true
+- domain: yahoo.com
+  name: Yahoo News
+  aliases:
+  - yahoo
+  - yahoo news
+  - news.yahoo.com
+  country_code: US
+  political_leaning: center_left
+  leaning_score: -0.2
+  reliability_tier: medium
+  reliability_score: 0.74
+  is_state_media: false
+- domain: aol.com
+  name: AOL News
+  aliases:
+  - aol
+  - aol.co.uk
+  country_code: US
+  political_leaning: center
+  leaning_score: -0.1
+  reliability_tier: medium
+  reliability_score: 0.7
+  is_state_media: false
+- domain: prnewswire.com
+  name: PR Newswire
+  aliases:
+  - prnewswire
+  country_code: US
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: low
+  reliability_score: 0.35
+  is_state_media: false
+- domain: targetednews.com
+  name: Targeted News Service
+  aliases:
+  - targetednews
+  country_code: US
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: low
+  reliability_score: 0.4
+  is_state_media: false
+- domain: winnipegfreepress.com
+  name: Winnipeg Free Press
+  aliases:
+  - winnipeg free press
+  country_code: CA
+  political_leaning: center_left
+  leaning_score: -0.2
+  reliability_tier: high
+  reliability_score: 0.84
+  is_state_media: false
+- domain: timesofindia.indiatimes.com
+  name: The Times of India
+  aliases:
+  - times of india
+  country_code: IN
+  political_leaning: center_right
+  leaning_score: 0.25
+  reliability_tier: medium
+  reliability_score: 0.68
+  is_state_media: false
+- domain: cbsnews.com
+  name: CBS News
+  aliases:
+  - cbs news
+  - cbs
+  country_code: US
+  political_leaning: center_left
+  leaning_score: -0.25
+  reliability_tier: high
+  reliability_score: 0.86
+  is_state_media: false
+- domain: abcnews.com
+  name: ABC News
+  aliases:
+  - abc news
+  - abcnews.go.com
+  country_code: US
+  political_leaning: center_left
+  leaning_score: -0.25
+  reliability_tier: high
+  reliability_score: 0.86
+  is_state_media: false
+- domain: latimes.com
+  name: Los Angeles Times
+  aliases:
+  - los angeles times
+  - la times
+  country_code: US
+  political_leaning: center_left
+  leaning_score: -0.35
+  reliability_tier: high
+  reliability_score: 0.86
+  is_state_media: false
+- domain: bostonglobe.com
+  name: The Boston Globe
+  aliases:
+  - boston globe
+  - the boston globe
+  country_code: US
+  political_leaning: center_left
+  leaning_score: -0.4
+  reliability_tier: high
+  reliability_score: 0.86
+  is_state_media: false
+- domain: forbes.com
+  name: Forbes
+  aliases:
+  - forbes
+  country_code: US
+  political_leaning: center_right
+  leaning_score: 0.2
+  reliability_tier: high
+  reliability_score: 0.82
+  is_state_media: false
+- domain: axios.com
+  name: Axios
+  aliases:
+  - axios
+  country_code: US
+  political_leaning: center_left
+  leaning_score: -0.2
+  reliability_tier: high
+  reliability_score: 0.87
+  is_state_media: false
+- domain: businessinsider.com
+  name: Business Insider
+  aliases:
+  - business insider
+  - markets.businessinsider.com
+  country_code: US
+  political_leaning: center_left
+  leaning_score: -0.2
+  reliability_tier: medium
+  reliability_score: 0.78
+  is_state_media: false
+- domain: thetimes.com
+  name: The Times
+  aliases:
+  - the times
+  - thetimes.co.uk
+  country_code: GB
+  political_leaning: center_right
+  leaning_score: 0.3
+  reliability_tier: high
+  reliability_score: 0.88
+  is_state_media: false
+- domain: news.sky.com
+  name: Sky News
+  aliases:
+  - sky news
+  - sky.com
+  country_code: GB
+  political_leaning: center
+  leaning_score: 0.05
+  reliability_tier: high
+  reliability_score: 0.84
+  is_state_media: false
+- domain: ibtimes.co.uk
+  name: International Business Times UK
+  aliases:
+  - ibtimes uk
+  - ibtimes.com
+  country_code: GB
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.74
+  is_state_media: false
+- domain: thenational.scot
+  name: The National (Scotland)
+  aliases:
+  - the national scotland
+  country_code: GB
+  political_leaning: left
+  leaning_score: -0.6
+  reliability_tier: medium
+  reliability_score: 0.66
+  is_state_media: false
+- domain: heraldscotland.com
+  name: The Herald (Scotland)
+  aliases:
+  - herald scotland
+  country_code: GB
+  political_leaning: center
+  leaning_score: -0.05
+  reliability_tier: high
+  reliability_score: 0.82
+  is_state_media: false
+- domain: dailyrecord.co.uk
+  name: Daily Record
+  aliases:
+  - daily record
+  country_code: GB
+  political_leaning: center_left
+  leaning_score: -0.45
+  reliability_tier: medium
+  reliability_score: 0.6
+  is_state_media: false
+- domain: dailystar.co.uk
+  name: Daily Star
+  aliases:
+  - daily star
+  country_code: GB
+  political_leaning: center_right
+  leaning_score: 0.25
+  reliability_tier: low
+  reliability_score: 0.42
+  is_state_media: false
+- domain: metro.co.uk
+  name: Metro UK
+  aliases:
+  - metro uk
+  - metro
+  country_code: GB
+  political_leaning: center
+  leaning_score: -0.1
+  reliability_tier: medium
+  reliability_score: 0.66
+  is_state_media: false
+- domain: lbc.co.uk
+  name: LBC
+  aliases:
+  - lbc
+  country_code: GB
+  political_leaning: center
+  leaning_score: 0.05
+  reliability_tier: medium
+  reliability_score: 0.76
+  is_state_media: false
+- domain: manchestereveningnews.co.uk
+  name: Manchester Evening News
+  aliases:
+  - manchester evening news
+  country_code: GB
+  political_leaning: center_left
+  leaning_score: -0.25
+  reliability_tier: medium
+  reliability_score: 0.7
+  is_state_media: false
+- domain: liverpoolecho.co.uk
+  name: Liverpool Echo
+  aliases:
+  - liverpool echo
+  country_code: GB
+  political_leaning: center_left
+  leaning_score: -0.3
+  reliability_tier: medium
+  reliability_score: 0.68
+  is_state_media: false
+- domain: walesonline.co.uk
+  name: WalesOnline
+  aliases:
+  - walesonline
+  country_code: GB
+  political_leaning: center_left
+  leaning_score: -0.2
+  reliability_tier: medium
+  reliability_score: 0.68
+  is_state_media: false
+- domain: belfastlive.co.uk
+  name: Belfast Live
+  aliases:
+  - belfast live
+  country_code: GB
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.7
+  is_state_media: false
+- domain: irishnews.com
+  name: The Irish News
+  aliases:
+  - irish news
+  country_code: GB
+  political_leaning: center_left
+  leaning_score: -0.25
+  reliability_tier: high
+  reliability_score: 0.84
+  is_state_media: false
+- domain: irishmirror.ie
+  name: Irish Mirror
+  aliases:
+  - irish mirror
+  country_code: IE
+  political_leaning: center_left
+  leaning_score: -0.4
+  reliability_tier: medium
+  reliability_score: 0.58
+  is_state_media: false
+- domain: morningstaronline.co.uk
+  name: Morning Star
+  aliases:
+  - morning star
+  country_code: GB
+  political_leaning: left
+  leaning_score: -0.85
+  reliability_tier: medium
+  reliability_score: 0.55
+  is_state_media: false
+- domain: rfi.fr
+  name: Radio France Internationale
+  aliases:
+  - rfi
+  country_code: FR
+  political_leaning: center
+  leaning_score: -0.1
+  reliability_tier: high
+  reliability_score: 0.9
+  is_state_media: false
+- domain: lavanguardia.com
+  name: La Vanguardia
+  aliases:
+  - la vanguardia
+  country_code: ES
+  political_leaning: center
+  leaning_score: -0.05
+  reliability_tier: high
+  reliability_score: 0.85
+  is_state_media: false
+- domain: abc.es
+  name: ABC (Spain)
+  aliases:
+  - abc.es
+  country_code: ES
+  political_leaning: right
+  leaning_score: 0.6
+  reliability_tier: medium
+  reliability_score: 0.76
+  is_state_media: false
+- domain: larazon.es
+  name: La Razón
+  aliases:
+  - la razon
+  - la razón
+  country_code: ES
+  political_leaning: right
+  leaning_score: 0.65
+  reliability_tier: medium
+  reliability_score: 0.72
+  is_state_media: false
+- domain: 20minutos.es
+  name: 20minutos
+  aliases:
+  - 20minutos
+  country_code: ES
+  political_leaning: center
+  leaning_score: -0.05
+  reliability_tier: medium
+  reliability_score: 0.78
+  is_state_media: false
+- domain: elconfidencial.com
+  name: El Confidencial
+  aliases:
+  - el confidencial
+  country_code: ES
+  political_leaning: center_right
+  leaning_score: 0.25
+  reliability_tier: high
+  reliability_score: 0.84
+  is_state_media: false
+- domain: libertaddigital.com
+  name: Libertad Digital
+  aliases:
+  - libertad digital
+  country_code: ES
+  political_leaning: right
+  leaning_score: 0.75
+  reliability_tier: medium
+  reliability_score: 0.62
+  is_state_media: false
+- domain: sapo.pt
+  name: SAPO
+  aliases:
+  - sapo
+  country_code: PT
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.78
+  is_state_media: false
+- domain: theportugalnews.com
+  name: The Portugal News
+  aliases:
+  - the portugal news
+  country_code: PT
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.82
+  is_state_media: false
+- domain: vrtnws.be
+  name: VRT NWS (vrtnws.be)
+  aliases:
+  - vrtnws.be
+  country_code: BE
+  political_leaning: center
+  leaning_score: -0.05
+  reliability_tier: high
+  reliability_score: 0.91
+  is_state_media: false
+- domain: finanznachrichten.de
+  name: FinanzNachrichten
+  aliases:
+  - finanznachrichten
+  country_code: DE
+  political_leaning: center
+  leaning_score: 0.05
+  reliability_tier: high
+  reliability_score: 0.82
+  is_state_media: false
+- domain: 24-ore.com
+  name: 24-ore
+  aliases:
+  - 24-ore
+  country_code: IT
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.7
+  is_state_media: false
+- domain: cyprus-mail.com
+  name: Cyprus Mail
+  aliases:
+  - cyprus mail
+  country_code: CY
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.84
+  is_state_media: false
+- domain: timesofmalta.com
+  name: Times of Malta
+  aliases:
+  - times of malta
+  country_code: MT
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.86
+  is_state_media: false
+- domain: iltalehti.fi
+  name: Iltalehti
+  aliases:
+  - iltalehti
+  country_code: FI
+  political_leaning: center
+  leaning_score: 0.05
+  reliability_tier: high
+  reliability_score: 0.82
+  is_state_media: false
+- domain: 15min.lt
+  name: 15min
+  aliases:
+  - 15min
+  country_code: LT
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.84
+  is_state_media: false
+- domain: index.hr
+  name: Index.hr
+  aliases:
+  - index.hr
+  country_code: HR
+  political_leaning: center_left
+  leaning_score: -0.25
+  reliability_tier: medium
+  reliability_score: 0.76
+  is_state_media: false
+- domain: vecernji.hr
+  name: Večernji list
+  aliases:
+  - vecernji list
+  - večernji list
+  country_code: HR
+  political_leaning: center_right
+  leaning_score: 0.3
+  reliability_tier: high
+  reliability_score: 0.8
+  is_state_media: false
+- domain: stiripesurse.ro
+  name: Știri pe surse
+  aliases:
+  - stiripesurse
+  country_code: RO
+  political_leaning: center
+  leaning_score: 0.05
+  reliability_tier: medium
+  reliability_score: 0.7
+  is_state_media: false
+- domain: ziare.com
+  name: Ziare.com
+  aliases:
+  - ziare.com
+  country_code: RO
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.76
+  is_state_media: false
+- domain: adevarul.ro
+  name: Adevărul
+  aliases:
+  - adevarul
+  - adevărul
+  country_code: RO
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.82
+  is_state_media: false
+- domain: business24.ro
+  name: Business24.ro
+  aliases:
+  - business24.ro
+  country_code: RO
+  political_leaning: center
+  leaning_score: 0.05
+  reliability_tier: medium
+  reliability_score: 0.74
+  is_state_media: false
+- domain: fakti.bg
+  name: Fakti.bg
+  aliases:
+  - fakti.bg
+  country_code: BG
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.72
+  is_state_media: false
+- domain: inewsgr.com
+  name: iNewsgr
+  aliases:
+  - inewsgr
+  country_code: GR
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.7
+  is_state_media: false
+- domain: bankingnews.gr
+  name: BankingNews Greece
+  aliases:
+  - bankingnews.gr
+  country_code: GR
+  political_leaning: center_right
+  leaning_score: 0.2
+  reliability_tier: medium
+  reliability_score: 0.68
+  is_state_media: false
+- domain: in.gr
+  name: in.gr
+  aliases:
+  - in.gr
+  country_code: GR
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.8
+  is_state_media: false
+- domain: protothema.gr
+  name: Proto Thema
+  aliases:
+  - proto thema
+  country_code: GR
+  political_leaning: center_right
+  leaning_score: 0.35
+  reliability_tier: medium
+  reliability_score: 0.74
+  is_state_media: false
+- domain: newpost.gr
+  name: Newpost.gr
+  aliases:
+  - newpost.gr
+  country_code: GR
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.72
+  is_state_media: false
+- domain: politika.rs
+  name: Politika
+  aliases:
+  - politika.rs
+  country_code: RS
+  political_leaning: center_right
+  leaning_score: 0.3
+  reliability_tier: medium
+  reliability_score: 0.72
+  is_state_media: false
+- domain: blic.rs
+  name: Blic
+  aliases:
+  - blic
+  country_code: RS
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.68
+  is_state_media: false
+- domain: novosti.rs
+  name: Večernje novosti
+  aliases:
+  - novosti.rs
+  country_code: RS
+  political_leaning: right
+  leaning_score: 0.6
+  reliability_tier: low
+  reliability_score: 0.48
+  is_state_media: false
+- domain: naslovi.net
+  name: Naslovi.net
+  aliases:
+  - naslovi.net
+  country_code: RS
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.7
+  is_state_media: false
+- domain: informer.rs
+  name: Informer
+  aliases:
+  - informer.rs
+  country_code: RS
+  political_leaning: right
+  leaning_score: 0.75
+  reliability_tier: low
+  reliability_score: 0.35
+  is_state_media: false
+- domain: telegrafi.com
+  name: Telegrafi
+  aliases:
+  - telegrafi
+  country_code: XK
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.74
+  is_state_media: false
+- domain: albeu.com
+  name: Albeu
+  aliases:
+  - albeu
+  country_code: AL
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.7
+  is_state_media: false
+- domain: botasot.info
+  name: Bota Sot
+  aliases:
+  - bota sot
+  country_code: XK
+  political_leaning: center_right
+  leaning_score: 0.25
+  reliability_tier: medium
+  reliability_score: 0.66
+  is_state_media: false
+- domain: kyivindependent.com
+  name: The Kyiv Independent
+  aliases:
+  - kyiv independent
+  - the kyiv independent
+  country_code: UA
+  political_leaning: center
+  leaning_score: -0.05
+  reliability_tier: high
+  reliability_score: 0.88
+  is_state_media: false
+- domain: en.interfax.com.ua
+  name: Interfax-Ukraine
+  aliases:
+  - interfax.com.ua
+  - interfax-ukraine
+  country_code: UA
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.86
+  is_state_media: false
+- domain: unn.ua
+  name: UNN
+  aliases:
+  - unn
+  - unn.com.ua
+  country_code: UA
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.76
+  is_state_media: false
+- domain: 24tv.ua
+  name: 24 Kanal
+  aliases:
+  - 24tv
+  - 24 kanal
+  country_code: UA
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.76
+  is_state_media: false
+- domain: glavcom.ua
+  name: Glavcom
+  aliases:
+  - glavcom
+  country_code: UA
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.74
+  is_state_media: false
+- domain: obozrevatel.com
+  name: Obozrevatel
+  aliases:
+  - obozrevatel
+  country_code: UA
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.72
+  is_state_media: false
+- domain: focus.ua
+  name: Focus Ukraine
+  aliases:
+  - focus.ua
+  country_code: UA
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.76
+  is_state_media: false
+- domain: tsn.ua
+  name: TSN
+  aliases:
+  - tsn.ua
+  country_code: UA
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.76
+  is_state_media: false
+- domain: glavred.info
+  name: Glavred
+  aliases:
+  - glavred
+  country_code: UA
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.7
+  is_state_media: false
+- domain: themoscowtimes.com
+  name: The Moscow Times
+  aliases:
+  - the moscow times
+  - moscow times
+  country_code: NL
+  political_leaning: center_left
+  leaning_score: -0.25
+  reliability_tier: high
+  reliability_score: 0.84
+  is_state_media: false
+- domain: rbc.ru
+  name: RBC
+  aliases:
+  - rbc
+  country_code: RU
+  political_leaning: center
+  leaning_score: 0.05
+  reliability_tier: medium
+  reliability_score: 0.64
+  is_state_media: false
+- domain: vedomosti.ru
+  name: Vedomosti
+  aliases:
+  - vedomosti
+  country_code: RU
+  political_leaning: center_right
+  leaning_score: 0.2
+  reliability_tier: medium
+  reliability_score: 0.6
+  is_state_media: false
+- domain: interfax.ru
+  name: Interfax
+  aliases:
+  - interfax
+  country_code: RU
+  political_leaning: center
+  leaning_score: 0.15
+  reliability_tier: medium
+  reliability_score: 0.62
+  is_state_media: false
+- domain: ria.ru
+  name: RIA Novosti
+  aliases:
+  - ria novosti
+  country_code: RU
+  political_leaning: right
+  leaning_score: 0.7
+  reliability_tier: low
+  reliability_score: 0.25
+  is_state_media: true
+- domain: russiatoday.ru
+  name: RT
+  aliases:
+  - rt.com
+  - russia today
+  country_code: RU
+  political_leaning: right
+  leaning_score: 0.75
+  reliability_tier: low
+  reliability_score: 0.2
+  is_state_media: true
+- domain: lenta.ru
+  name: Lenta.ru
+  aliases:
+  - lenta.ru
+  country_code: RU
+  political_leaning: center_right
+  leaning_score: 0.45
+  reliability_tier: low
+  reliability_score: 0.35
+  is_state_media: true
+- domain: vz.ru
+  name: Vzglyad
+  aliases:
+  - vz.ru
+  country_code: RU
+  political_leaning: right
+  leaning_score: 0.65
+  reliability_tier: low
+  reliability_score: 0.3
+  is_state_media: false
+- domain: rg.ru
+  name: Rossiyskaya Gazeta
+  aliases:
+  - rg.ru
+  country_code: RU
+  political_leaning: right
+  leaning_score: 0.6
+  reliability_tier: low
+  reliability_score: 0.3
+  is_state_media: true
+- domain: vesti.ru
+  name: Vesti
+  aliases:
+  - vesti.ru
+  country_code: RU
+  political_leaning: right
+  leaning_score: 0.7
+  reliability_tier: low
+  reliability_score: 0.25
+  is_state_media: true
+- domain: aif.ru
+  name: Argumenty i Fakty
+  aliases:
+  - aif.ru
+  country_code: RU
+  political_leaning: center_right
+  leaning_score: 0.5
+  reliability_tier: low
+  reliability_score: 0.35
+  is_state_media: false
+- domain: iz.ru
+  name: Izvestia
+  aliases:
+  - izvestia
+  - iz.ru
+  country_code: RU
+  political_leaning: right
+  leaning_score: 0.6
+  reliability_tier: low
+  reliability_score: 0.32
+  is_state_media: false
+- domain: life.ru
+  name: Life.ru
+  aliases:
+  - life.ru
+  country_code: RU
+  political_leaning: right
+  leaning_score: 0.55
+  reliability_tier: low
+  reliability_score: 0.3
+  is_state_media: false
+- domain: news.mail.ru
+  name: Mail.ru News
+  aliases:
+  - mail.ru
+  country_code: RU
+  political_leaning: center_right
+  leaning_score: 0.35
+  reliability_tier: low
+  reliability_score: 0.4
+  is_state_media: false
+- domain: mk.ru
+  name: Moskovskij Komsomolets
+  aliases:
+  - mk.ru
+  country_code: RU
+  political_leaning: center_right
+  leaning_score: 0.45
+  reliability_tier: low
+  reliability_score: 0.38
+  is_state_media: false
+- domain: m24.ru
+  name: Moscow 24
+  aliases:
+  - m24.ru
+  country_code: RU
+  political_leaning: center_right
+  leaning_score: 0.4
+  reliability_tier: low
+  reliability_score: 0.35
+  is_state_media: true
+- domain: runews24.ru
+  name: RuNews24
+  aliases:
+  - runews24.ru
+  country_code: RU
+  political_leaning: center_right
+  leaning_score: 0.4
+  reliability_tier: low
+  reliability_score: 0.35
+  is_state_media: false
+- domain: 1prime.ru
+  name: PRIME News Agency
+  aliases:
+  - 1prime.ru
+  country_code: RU
+  political_leaning: center_right
+  leaning_score: 0.35
+  reliability_tier: low
+  reliability_score: 0.4
+  is_state_media: true
+- domain: english.news.cn
+  name: Xinhua
+  aliases:
+  - xinhua
+  - news.cn
+  country_code: CN
+  political_leaning: left
+  leaning_score: -0.5
+  reliability_tier: low
+  reliability_score: 0.32
+  is_state_media: true
+- domain: jpost.com
+  name: The Jerusalem Post
+  aliases:
+  - jerusalem post
+  - the jerusalem post
+  country_code: IL
+  political_leaning: center_right
+  leaning_score: 0.25
+  reliability_tier: high
+  reliability_score: 0.82
+  is_state_media: false
+- domain: ynetnews.com
+  name: Ynetnews
+  aliases:
+  - ynetnews
+  - ynet
+  country_code: IL
+  political_leaning: center
+  leaning_score: -0.05
+  reliability_tier: high
+  reliability_score: 0.82
+  is_state_media: false
+- domain: israelnationalnews.com
+  name: Arutz Sheva (Israel National News)
+  aliases:
+  - israel national news
+  country_code: IL
+  political_leaning: right
+  leaning_score: 0.65
+  reliability_tier: medium
+  reliability_score: 0.62
+  is_state_media: false
+- domain: jns.org
+  name: Jewish News Syndicate
+  aliases:
+  - jns
+  country_code: US
+  political_leaning: right
+  leaning_score: 0.6
+  reliability_tier: medium
+  reliability_score: 0.66
+  is_state_media: false
+- domain: arabnews.com
+  name: Arab News
+  aliases:
+  - arab news
+  country_code: SA
+  political_leaning: center_right
+  leaning_score: 0.25
+  reliability_tier: medium
+  reliability_score: 0.68
+  is_state_media: false
+- domain: middleeasteye.net
+  name: Middle East Eye
+  aliases:
+  - middle east eye
+  country_code: GB
+  political_leaning: center_left
+  leaning_score: -0.3
+  reliability_tier: medium
+  reliability_score: 0.7
+  is_state_media: false
+- domain: dailysabah.com
+  name: Daily Sabah
+  aliases:
+  - daily sabah
+  country_code: TR
+  political_leaning: right
+  leaning_score: 0.6
+  reliability_tier: low
+  reliability_score: 0.45
+  is_state_media: false
+- domain: haberler.com
+  name: Haberler.com
+  aliases:
+  - haberler
+  country_code: TR
+  political_leaning: center
+  leaning_score: 0.05
+  reliability_tier: medium
+  reliability_score: 0.68
+  is_state_media: false
+- domain: globalnews.ca
+  name: Global News
+  aliases:
+  - global news
+  country_code: CA
+  political_leaning: center
+  leaning_score: -0.05
+  reliability_tier: high
+  reliability_score: 0.88
+  is_state_media: false
+- domain: cp24.com
+  name: CP24
+  aliases:
+  - cp24
+  country_code: CA
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.84
+  is_state_media: false
+- domain: theconversation.com
+  name: The Conversation
+  aliases:
+  - the conversation
+  country_code: AU
+  political_leaning: center_left
+  leaning_score: -0.2
+  reliability_tier: high
+  reliability_score: 0.9
+  is_state_media: false
+- domain: nzherald.co.nz
+  name: The New Zealand Herald
+  aliases:
+  - nz herald
+  country_code: NZ
+  political_leaning: center
+  leaning_score: 0.05
+  reliability_tier: high
+  reliability_score: 0.85
+  is_state_media: false
+- domain: straitstimes.com
+  name: The Straits Times
+  aliases:
+  - straits times
+  - the straits times
+  country_code: SG
+  political_leaning: center
+  leaning_score: 0.05
+  reliability_tier: high
+  reliability_score: 0.84
+  is_state_media: false
+- domain: taipeitimes.com
+  name: Taipei Times
+  aliases:
+  - taipei times
+  country_code: TW
+  political_leaning: center_left
+  leaning_score: -0.2
+  reliability_tier: high
+  reliability_score: 0.84
+  is_state_media: false
+- domain: manilatimes.net
+  name: The Manila Times
+  aliases:
+  - manila times
+  country_code: PH
+  political_leaning: center_right
+  leaning_score: 0.25
+  reliability_tier: medium
+  reliability_score: 0.72
+  is_state_media: false
+- domain: hindustantimes.com
+  name: Hindustan Times
+  aliases:
+  - hindustan times
+  country_code: IN
+  political_leaning: center
+  leaning_score: 0.05
+  reliability_tier: medium
+  reliability_score: 0.76
+  is_state_media: false
+- domain: thehindu.com
+  name: The Hindu
+  aliases:
+  - the hindu
+  country_code: IN
+  political_leaning: center_left
+  leaning_score: -0.25
+  reliability_tier: high
+  reliability_score: 0.85
+  is_state_media: false
+- domain: economictimes.indiatimes.com
+  name: The Economic Times
+  aliases:
+  - economic times
+  country_code: IN
+  political_leaning: center_right
+  leaning_score: 0.2
+  reliability_tier: high
+  reliability_score: 0.8
+  is_state_media: false
+- domain: moneycontrol.com
+  name: Moneycontrol
+  aliases:
+  - moneycontrol
+  country_code: IN
+  political_leaning: center
+  leaning_score: 0.05
+  reliability_tier: high
+  reliability_score: 0.8
+  is_state_media: false
+- domain: breitbart.com
+  name: Breitbart
+  aliases:
+  - breitbart
+  country_code: US
+  political_leaning: right
+  leaning_score: 0.85
+  reliability_tier: low
+  reliability_score: 0.38
+  is_state_media: false
+- domain: washingtonexaminer.com
+  name: Washington Examiner
+  aliases:
+  - washington examiner
+  country_code: US
+  political_leaning: right
+  leaning_score: 0.65
+  reliability_tier: medium
+  reliability_score: 0.64
+  is_state_media: false
+- domain: dailycaller.com
+  name: The Daily Caller
+  aliases:
+  - daily caller
+  country_code: US
+  political_leaning: right
+  leaning_score: 0.75
+  reliability_tier: medium
+  reliability_score: 0.52
+  is_state_media: false
+- domain: theepochtimes.com
+  name: The Epoch Times
+  aliases:
+  - epoch times
+  country_code: US
+  political_leaning: right
+  leaning_score: 0.8
+  reliability_tier: low
+  reliability_score: 0.42
+  is_state_media: false
+- domain: townhall.com
+  name: Townhall
+  aliases:
+  - townhall
+  country_code: US
+  political_leaning: right
+  leaning_score: 0.8
+  reliability_tier: low
+  reliability_score: 0.46
+  is_state_media: false
+- domain: redstate.com
+  name: RedState
+  aliases:
+  - redstate
+  country_code: US
+  political_leaning: right
+  leaning_score: 0.8
+  reliability_tier: low
+  reliability_score: 0.48
+  is_state_media: false
+- domain: hotair.com
+  name: Hot Air
+  aliases:
+  - hot air
+  country_code: US
+  political_leaning: right
+  leaning_score: 0.7
+  reliability_tier: medium
+  reliability_score: 0.56
+  is_state_media: false
+- domain: pjmedia.com
+  name: PJ Media
+  aliases:
+  - pj media
+  country_code: US
+  political_leaning: right
+  leaning_score: 0.8
+  reliability_tier: low
+  reliability_score: 0.44
+  is_state_media: false
+- domain: zerohedge.com
+  name: ZeroHedge
+  aliases:
+  - zerohedge
+  country_code: US
+  political_leaning: right
+  leaning_score: 0.75
+  reliability_tier: low
+  reliability_score: 0.35
+  is_state_media: false
+- domain: rawstory.com
+  name: Raw Story
+  aliases:
+  - raw story
+  country_code: US
+  political_leaning: left
+  leaning_score: -0.75
+  reliability_tier: medium
+  reliability_score: 0.56
+  is_state_media: false
+- domain: thedailybeast.com
+  name: The Daily Beast
+  aliases:
+  - daily beast
+  - the daily beast
+  country_code: US
+  political_leaning: left
+  leaning_score: -0.65
+  reliability_tier: medium
+  reliability_score: 0.64
+  is_state_media: false
+- domain: alternet.org
+  name: AlterNet
+  aliases:
+  - alternet
+  country_code: US
+  political_leaning: left
+  leaning_score: -0.8
+  reliability_tier: low
+  reliability_score: 0.48
+  is_state_media: false
+- domain: bignewsnetwork.com
+  name: Big News Network
+  aliases:
+  - big news network
+  country_code: AE
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.72
+  is_state_media: false
+- domain: miragenews.com
+  name: Mirage News
+  aliases:
+  - mirage news
+  country_code: AU
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.82
+  is_state_media: false
+- domain: eurasiareview.com
+  name: Eurasia Review
+  aliases:
+  - eurasia review
+  country_code: US
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.8
+  is_state_media: false
+- domain: riotimesonline.com
+  name: The Rio Times
+  aliases:
+  - rio times
+  country_code: BR
+  political_leaning: center_right
+  leaning_score: 0.25
+  reliability_tier: medium
+  reliability_score: 0.7
+  is_state_media: false
+- domain: el-balad.com
+  name: El-Balad
+  aliases:
+  - el-balad
+  country_code: EG
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.68
+  is_state_media: false
+- domain: cedarnews.net
+  name: Cedar News
+  aliases:
+  - cedarnews
+  country_code: LB
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.66
+  is_state_media: false
+- domain: news.az
+  name: News.Az
+  aliases:
+  - news.az
+  country_code: AZ
+  political_leaning: center
+  leaning_score: 0.05
+  reliability_tier: medium
+  reliability_score: 0.68
+  is_state_media: false
+- domain: azernews.az
+  name: AzerNews
+  aliases:
+  - azernews
+  country_code: AZ
+  political_leaning: center
+  leaning_score: 0.05
+  reliability_tier: medium
+  reliability_score: 0.66
+  is_state_media: false
+- domain: news.yam.md
+  name: Yam.md
+  aliases:
+  - yam.md
+  country_code: MD
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: medium
+  reliability_score: 0.68
+  is_state_media: false
+- domain: espn.com
+  name: ESPN
+  aliases:
+  - espn
+  country_code: US
+  political_leaning: center
+  leaning_score: 0.0
+  reliability_tier: high
+  reliability_score: 0.88
+  is_state_media: false

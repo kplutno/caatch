@@ -1,0 +1,284 @@
+# Static NER hygiene, deduplication aliases, and non-person filter rules used by batch pipelines.
+person_titles:
+- chancellor
+- dr
+- gen
+- general
+- gov
+- governor
+- justice
+- king
+- lady
+- lord
+- marszalek
+- minister
+- mr
+- mrs
+- ms
+- pan
+- pani
+- posel
+- premier
+- president
+- prezydent
+- prime
+- prince
+- princess
+- prof
+- queen
+- rep
+- representative
+- senator
+- sir
+non_person_exact:
+- abu dhabi
+- andreessen horowitz
+- arabia saudita
+- arctic ocean
+- atlantic ocean
+- baker tilly
+- baltic sea
+- black sea
+- bloomberg businessweek
+- buckfast abbey
+- buenos aires
+- capitol hill
+- chrysler pacifica
+- ciudad ju
+- ciudad juarez
+- costa rica
+- der spiegel
+- die welt
+- die zeit
+- downing street
+- el cajon
+- el capitan
+- el espa
+- el nino
+- el pa
+- el pais
+- el paso
+- estados unidos
+- etats unis
+- european union
+- fort worth
+- google deepmind
+- great britain
+- hong kong
+- indian ocean
+- kansas city
+- kuala lumpur
+- la nacion
+- las vegas
+- le figaro
+- le labo
+- le monde
+- lok sabha
+- los angele
+- los angeles
+- los cabos
+- los estados unidos
+- mediterranean sea
+- new jersey
+- new mexico
+- new orleans
+- new york
+- norse atlantic
+- north carolina
+- north sea
+- nueva zelanda
+- nvidia blackwell
+- pacific ocean
+- paises bajos
+- palm beach
+- parmigiano reggiano
+- persian gulf
+- puerto rico
+- putin kremlin
+- rajya sabha
+- red cross
+- red sea
+- reino unido
+- rhode island
+- rio de janeiro
+- royaume uni
+- rzeczpospolita polska
+- salt lake
+- san antonio
+- san diego
+- san francisco
+- san jose
+- santa fe
+- santa monica
+- saudi arabia
+- silicon valley
+- sloan kettering
+- south carolina
+- sri lanka
+- stany zjednoczone
+- supreme court
+- tel aviv
+- tradepoint atlantic
+- unia europejska
+- union europea
+- united kingdom
+- united nations
+- united states
+- virgin atlantic
+- wall street
+- west virginia
+- white house
+- wielka brytania
+non_person_keywords:
+- abbey
+- airlines
+- airport
+- airways
+- alliance
+- association
+- atlantic
+- bay
+- businessweek
+- canal
+- castle
+- cathedral
+- city
+- ciudad
+- college
+- commission
+- commons
+- congreso
+- congress
+- corporation
+- council
+- county
+- court
+- deepmind
+- department
+- district
+- estados
+- foundation
+- gobierno
+- gulf
+- herald
+- hospital
+- institute
+- island
+- islands
+- journal
+- kremlin
+- lake
+- ministerio
+- ministry
+- monastery
+- mountain
+- news
+- ocean
+- pacific
+- paises
+- palace
+- parlamento
+- parliament
+- party
+- police
+- press
+- province
+- reino
+- republica
+- river
+- sabha
+- sea
+- sejm
+- senado
+- senate
+- times
+- tribune
+- unido
+- unidos
+- union
+- university
+- valley
+- ventures
+- voivodeship
+- wikimedia
+leading_non_person_articles:
+- a
+- an
+- das
+- der
+- die
+- gli
+- het
+- las
+- les
+- los
+- the
+place_aliases:
+  brussel: brussels
+  bruxelles: brussels
+  czech republic: czechia
+  estados unidos: united states
+  etats unis: united states
+  gdansk: gdansk
+  great britain: united kingdom
+  kiev: kyiv
+  koln: cologne
+  krakow: krakow
+  kyiv: kyiv
+  los estados unidos: united states
+  milano: milan
+  moskva: moscow
+  munchen: munich
+  polska: poland
+  regno unito: united kingdom
+  reino unido: united kingdom
+  roma: rome
+  royaume uni: united kingdom
+  rzeczpospolita polska: poland
+  stany zjednoczone: united states
+  stati uniti: united states
+  u s: united states
+  u s a: united states
+  uk: united kingdom
+  united states of america: united states
+  usa: united states
+  vereinigte staaten: united states
+  warszawa: warsaw
+  washington d c: washington
+  washington dc: washington
+  wielka brytania: united kingdom
+  wien: vienna
+org_aliases:
+  ec: european commission
+  ep: european parliament
+  eu: european union
+  gop: republican party
+  imf: international monetary fund
+  nato: north atlantic treaty organization
+  osce: organization for security and co operation in europe
+  u s congress: united states congress
+  u s senate: united states senate
+  un: united nations
+  us congress: united states congress
+  us senate: united states senate
+  who: world health organization
+  wto: world trade organization
+org_suffixes:
+- co
+- corp
+- corporation
+- inc
+- incorporated
+- limited
+- llc
+- ltd
+- plc
+place_prefixes:
+- 'city of '
+- 'state of '
+- 'republic of '
+- 'kingdom of '
+- 'province of '
+- 'municipality of '
+- 'greater '
+- 'metropolitan '

@@ -56,6 +56,12 @@ data:
         }
       }
 
+      if [kubernetes][labels][job] and ![pipeline][name] {
+        mutate {
+          add_field => { "[pipeline][name]" => "%{[kubernetes][labels][job]}" }
+        }
+      }
+
       if ![level] {
         if [message] =~ /(?i)\berror\b|\bexception\b|\btraceback\b/ {
           mutate { add_field => { "level" => "ERROR" } }

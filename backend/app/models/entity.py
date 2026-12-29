@@ -1,12 +1,12 @@
 import uuid
-from enum import Enum
+from enum import StrEnum
 
 from pydantic import NaiveDatetime
 from sqlalchemy import UUID, Index
 from sqlmodel import AutoString, Column, Field, SQLModel
 
 
-class EntityType(str, Enum):
+class EntityType(StrEnum):
     person = "person"
     event = "event"
     place = "place"

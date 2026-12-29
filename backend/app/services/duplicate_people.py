@@ -1,16 +1,19 @@
-"""Pure-DB human-in-the-loop duplicate Person merge & dismiss operations.
+"""Fast set-based SQL duplicate Person merge & dismiss operations.
 
 All CPU/embedding-intensive duplicate candidate discovery runs strictly out-of-band
-in the `caatch-find-duplicate-people` Kubernetes CronJob (`ingestion/caatch_ingestion/duplicate_candidates.py`).
-This module performs ONLY lightweight indexed database reads & writes when a moderator
-or admin approves a merge or dismisses a candidate pair in `/admin`.
+in the `caatch-graph-maintenance` Kubernetes CronJob (`pipelines/caatch_pipelines/duplicate_candidates.py`).
+This module executes purely set-based indexed SQL statements (zero full-edge ORM
+hydration or N+1 row loops) so merging even high-degree entities completes in milliseconds.
 """
 
+import time
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import delete, func
+from sqlalchemy import and_, delete, func, update
+from sqlalchemy import select as sa_select
+from sqlalchemy.orm import aliased
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -19,6 +22,7 @@ from app.models.duplicate_candidate import PersonDuplicateCandidate
 from app.models.entity import Entity, EntityType
 from app.models.resilience import EntityAlias
 from app.models.source import SourceReference
+from app.services.db_resilience import run_with_db_retry
 from app.services.dirty_queue import enqueue_dirty_work
 
 _PLACEHOLDER_PREFIXES: tuple[str, ...] = (
@@ -52,18 +56,33 @@ async def merge_duplicate_people(
     candidate_id: uuid.UUID | None = None,
     reviewer_email: str | None = None,
 ) -> dict[str, Any]:
-    """Atomically merge `remove_id` into `keep_id` after human review.
-
-    - Enriches missing metadata on `keep` from `remove` (preferring richer bio/QID).
-    - Relinks all connections & sources without duplicates or self-loops (using indexed
-      single-column queries on `source_id` and `target_id` — zero OR table scans).
-    - Records a permanent `EntityAlias(reason='human_review_merge')` redirect.
-    - Updates candidate status to `'merged'` and cleans up other pending pairs touching `remove_id`.
-    - Deletes `remove_id` as a single-row DELETE and queues `keep_id` for batch projection refresh.
-    """
+    """Atomically merge `remove_id` into `keep_id` using set-based indexed SQL."""
     if keep_id == remove_id:
         raise ValueError("keep_id and remove_id must be distinct people")
 
+    return await run_with_db_retry(
+        session,
+        lambda: _merge_duplicate_people_once(
+            session,
+            keep_id=keep_id,
+            remove_id=remove_id,
+            candidate_id=candidate_id,
+            reviewer_email=reviewer_email,
+        ),
+        max_attempts=4,
+        base_delay_seconds=0.1,
+    )
+
+
+async def _merge_duplicate_people_once(
+    session: AsyncSession,
+    *,
+    keep_id: uuid.UUID,
+    remove_id: uuid.UUID,
+    candidate_id: uuid.UUID | None = None,
+    reviewer_email: str | None = None,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
     keep = await session.get(Entity, keep_id)
     remove = await session.get(Entity, remove_id)
     if keep is None or keep.type != EntityType.person:
@@ -71,9 +90,11 @@ async def merge_duplicate_people(
     if remove is None or remove.type != EntityType.person:
         raise LookupError("Duplicate person not found")
 
+    keep_name = keep.name
+    remove_name = remove.name
     now = datetime.now(UTC).replace(tzinfo=None)
 
-    # 1. Enrich surviving person with any richer/missing metadata from duplicate
+    # 1. Enrich surviving person metadata in-place (0 extra queries)
     keep_has_bio = _is_meaningful_bio(keep.description)
     rem_has_bio = _is_meaningful_bio(remove.description)
     if (not keep_has_bio and rem_has_bio) or (
@@ -102,98 +123,120 @@ async def merge_duplicate_people(
         keep.external_id = remove.external_id
     if remove.is_fictional and not keep.is_fictional:
         keep.is_fictional = True
+    keep.relevance_score = max(keep.relevance_score, remove.relevance_score)
     session.add(keep)
 
-    # 2. Relink connections using separate indexed queries on source_id & target_id
-    keep_out = list(
-        (
-            await session.exec(
-                select(Connection).where(col(Connection.source_id) == keep_id)
-            )
-        ).all()
-    )
-    keep_in = list(
-        (
-            await session.exec(
-                select(Connection).where(col(Connection.target_id) == keep_id)
-            )
-        ).all()
-    )
-    seen_edges: set[tuple[uuid.UUID, uuid.UUID, str]] = {
-        (c.source_id, c.target_id, str(getattr(c.label, "value", c.label)))
-        for c in (*keep_out, *keep_in)
-    }
+    # 2. Set-based SQL connection dedup & relink (ZERO ORM row loading!)
+    k_conn = aliased(Connection)
 
-    rem_out = list(
-        (
-            await session.exec(
-                select(Connection).where(col(Connection.source_id) == remove_id)
+    # 2a. Remove edges between remove_id and keep_id that would become self-loops
+    res_self_out = await session.exec(
+        delete(Connection).where(
+            and_(
+                col(Connection.source_id) == remove_id,
+                col(Connection.target_id) == keep_id,
             )
-        ).all()
-    )
-    rem_in = list(
-        (
-            await session.exec(
-                select(Connection).where(col(Connection.target_id) == remove_id)
-            )
-        ).all()
-    )
-    rem_conns_by_id = {c.id: c for c in (*rem_out, *rem_in)}
-
-    connections_relinked = 0
-    connections_deduped = 0
-    for conn in rem_conns_by_id.values():
-        new_src = keep_id if conn.source_id == remove_id else conn.source_id
-        new_dst = keep_id if conn.target_id == remove_id else conn.target_id
-        lbl = str(getattr(conn.label, "value", conn.label))
-        edge_key = (new_src, new_dst, lbl)
-        if new_src == new_dst or edge_key in seen_edges:
-            await session.delete(conn)
-            connections_deduped += 1
-        else:
-            seen_edges.add(edge_key)
-            conn.source_id = new_src
-            conn.target_id = new_dst
-            conn.weight_updated_at = None
-            session.add(conn)
-            connections_relinked += 1
-
-    # 3. Relink provenance SourceReference rows without duplicating (source_name, url)
-    keep_sources = (
-        await session.exec(
-            select(SourceReference).where(col(SourceReference.target_id) == keep_id)
         )
-    ).all()
-    seen_urls: set[tuple[str, str]] = {(s.source_name, s.url) for s in keep_sources}
-
-    rem_sources = (
-        await session.exec(
-            select(SourceReference).where(col(SourceReference.target_id) == remove_id)
+    )
+    res_self_in = await session.exec(
+        delete(Connection).where(
+            and_(
+                col(Connection.source_id) == keep_id,
+                col(Connection.target_id) == remove_id,
+            )
         )
-    ).all()
-    sources_relinked = 0
-    sources_deduped = 0
-    for src in rem_sources:
-        skey = (src.source_name, src.url)
-        if skey in seen_urls:
-            await session.delete(src)
-            sources_deduped += 1
-        else:
-            seen_urls.add(skey)
-            src.target_id = keep_id
-            session.add(src)
-            sources_relinked += 1
+    )
 
-    # 4. Record permanent EntityAlias redirect (including transitive aliases)
-    prior_aliases = (
-        await session.exec(
-            select(EntityAlias).where(col(EntityAlias.canonical_id) == remove_id)
+    # 2b. Remove outgoing connections on remove_id already present on keep_id
+    res_dup_out = await session.exec(
+        delete(Connection).where(
+            and_(
+                col(Connection.source_id) == remove_id,
+                sa_select(col(k_conn.id))
+                .where(
+                    and_(
+                        col(k_conn.source_id) == keep_id,
+                        col(k_conn.target_id) == col(Connection.target_id),
+                        col(k_conn.label) == col(Connection.label),
+                    )
+                )
+                .exists(),
+            )
         )
-    ).all()
-    for prior in prior_aliases:
-        prior.canonical_id = keep_id
-        session.add(prior)
+    )
 
+    # 2c. Remove incoming connections on remove_id already present on keep_id
+    res_dup_in = await session.exec(
+        delete(Connection).where(
+            and_(
+                col(Connection.target_id) == remove_id,
+                sa_select(col(k_conn.id))
+                .where(
+                    and_(
+                        col(k_conn.target_id) == keep_id,
+                        col(k_conn.source_id) == col(Connection.source_id),
+                        col(k_conn.label) == col(Connection.label),
+                    )
+                )
+                .exists(),
+            )
+        )
+    )
+
+    # 2d. Bulk-relink remaining unique outgoing & incoming edges in 2 indexed UPDATEs
+    res_relink_out = await session.exec(
+        update(Connection)
+        .where(col(Connection.source_id) == remove_id)
+        .values(source_id=keep_id, weight_updated_at=None)
+    )
+    res_relink_in = await session.exec(
+        update(Connection)
+        .where(col(Connection.target_id) == remove_id)
+        .values(target_id=keep_id, weight_updated_at=None)
+    )
+
+    connections_deduped = (
+        int(res_self_out.rowcount or 0)
+        + int(res_self_in.rowcount or 0)
+        + int(res_dup_out.rowcount or 0)
+        + int(res_dup_in.rowcount or 0)
+    )
+    connections_relinked = int(res_relink_out.rowcount or 0) + int(
+        res_relink_in.rowcount or 0
+    )
+
+    # 3. Set-based SQL provenance dedup & relink (2 indexed SQL statements!)
+    k_src = aliased(SourceReference)
+    res_src_dup = await session.exec(
+        delete(SourceReference).where(
+            and_(
+                col(SourceReference.target_id) == remove_id,
+                sa_select(col(k_src.id))
+                .where(
+                    and_(
+                        col(k_src.target_id) == keep_id,
+                        col(k_src.source_name) == col(SourceReference.source_name),
+                        col(k_src.url) == col(SourceReference.url),
+                    )
+                )
+                .exists(),
+            )
+        )
+    )
+    res_src_relink = await session.exec(
+        update(SourceReference)
+        .where(col(SourceReference.target_id) == remove_id)
+        .values(target_id=keep_id)
+    )
+    sources_deduped = int(res_src_dup.rowcount or 0)
+    sources_relinked = int(res_src_relink.rowcount or 0)
+
+    # 4. Bulk-redirect transitive aliases + upsert remove_id -> keep_id alias
+    await session.exec(
+        update(EntityAlias)
+        .where(col(EntityAlias.canonical_id) == remove_id)
+        .values(canonical_id=keep_id)
+    )
     existing_alias = await session.get(EntityAlias, remove_id)
     if existing_alias is not None:
         existing_alias.canonical_id = keep_id
@@ -211,44 +254,54 @@ async def merge_duplicate_people(
             )
         )
 
-    # 5. Update candidate review records before deleting `remove_id`
+    # 5. Clean up duplicate candidate rows touching remove_id via 2 indexed DELETEs
     if candidate_id is not None:
-        cand = await session.get(PersonDuplicateCandidate, candidate_id)
-        if cand is not None:
-            cand.status = "merged"
-            cand.merged_into_id = keep_id
-            cand.reviewed_by_email = reviewer_email
-            cand.reviewed_at = now
-            session.add(cand)
+        await session.exec(
+            update(PersonDuplicateCandidate)
+            .where(col(PersonDuplicateCandidate.id) == candidate_id)
+            .values(
+                status="merged",
+                merged_into_id=keep_id,
+                reviewed_by_email=reviewer_email,
+                reviewed_at=now,
+            )
+        )
+    await session.exec(
+        delete(PersonDuplicateCandidate).where(
+            col(PersonDuplicateCandidate.person_a_id) == remove_id
+        )
+    )
+    await session.exec(
+        delete(PersonDuplicateCandidate).where(
+            col(PersonDuplicateCandidate.person_b_id) == remove_id
+        )
+    )
 
-    other_as_a = list(
+    # 6. Recompute surviving connection_count using 2 fast indexed COUNT(*) queries
+    out_cnt = int(
         (
             await session.exec(
-                select(PersonDuplicateCandidate).where(
-                    col(PersonDuplicateCandidate.person_a_id) == remove_id
-                )
+                select(func.count())
+                .select_from(Connection)
+                .where(col(Connection.source_id) == keep_id)
             )
-        ).all()
+        ).one()
     )
-    other_as_b = list(
+    in_cnt = int(
         (
             await session.exec(
-                select(PersonDuplicateCandidate).where(
-                    col(PersonDuplicateCandidate.person_b_id) == remove_id
-                )
+                select(func.count())
+                .select_from(Connection)
+                .where(col(Connection.target_id) == keep_id)
             )
-        ).all()
+        ).one()
     )
-    for row in (*other_as_a, *other_as_b):
-        await session.delete(row)
-
-    keep.connection_count = len(seen_edges)
-    keep.relevance_score = max(keep.relevance_score, remove.relevance_score)
+    keep.connection_count = out_cnt + in_cnt
     session.add(keep)
 
     await session.flush()
 
-    # Single-row DELETE avoids CockroachDB multi-row inverted-index lock-table contention
+    # Single-row DELETE avoids CockroachDB multi-row GIN inverted-index lock contention
     await session.exec(delete(Entity).where(col(Entity.id) == remove_id))
     await session.commit()
 
@@ -262,13 +315,14 @@ async def merge_duplicate_people(
     return {
         "status": "merged",
         "keep_id": str(keep_id),
-        "keep_name": keep.name,
+        "keep_name": keep_name,
         "removed_id": str(remove_id),
-        "removed_name": remove.name,
+        "removed_name": remove_name,
         "connections_relinked": connections_relinked,
         "connections_deduped": connections_deduped,
         "sources_relinked": sources_relinked,
         "sources_deduped": sources_deduped,
+        "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
 
 
@@ -291,15 +345,3 @@ async def dismiss_duplicate_candidate(
         "status": "dismissed",
         "id": str(cand.id),
     }
-
-
-async def count_pending_duplicate_candidates(session: AsyncSession) -> int:
-    return int(
-        (
-            await session.exec(
-                select(func.count())
-                .select_from(PersonDuplicateCandidate)
-                .where(col(PersonDuplicateCandidate.status) == "pending")
-            )
-        ).one()
-    )

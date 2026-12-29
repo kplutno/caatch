@@ -42,6 +42,43 @@ jobs:
         working-directory: ./backend
         run: poetry run pytest tests/ -v
 
+  pipelines-lint-test:
+    name: Batch Pipelines Lint & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Poetry
+        run: |
+          curl -sSL https://install.python-poetry.org | python3 -
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Install Pipelines Dependencies
+        working-directory: ./pipelines
+        run: poetry install
+
+      - name: Run Linter (Ruff)
+        working-directory: ./pipelines
+        run: poetry run ruff check .
+
+      - name: Run Formatter Check (Ruff)
+        working-directory: ./pipelines
+        run: poetry run ruff format --check .
+
+      - name: Run Type Checker (Mypy)
+        working-directory: ./pipelines
+        run: poetry run mypy caatch_pipelines/
+
+      - name: Run Pipelines Unit Tests (Pytest)
+        working-directory: ./pipelines
+        run: poetry run pytest tests/ -v
+
   frontend-lint-build:
     name: Frontend Lint & Build Check
     runs-on: ubuntu-latest
@@ -167,13 +204,10 @@ jobs:
 
           echo "Reading ephemeral K8s credentials for integration tests..."
           ADMIN_PW=$(kubectl get secret caatch-secrets -o jsonpath='{.data.bootstrap-admin-password}' | base64 -d)
-          INTERNAL_TOK=$(kubectl get secret caatch-secrets -o jsonpath='{.data.internal-service-token}' | base64 -d)
           echo "::add-mask::$ADMIN_PW"
-          echo "::add-mask::$INTERNAL_TOK"
 
           INTEGRATION_ADMIN_EMAIL="admin@caatch.app" \
           INTEGRATION_ADMIN_PASSWORD="$ADMIN_PW" \
-          INTERNAL_SERVICE_TOKEN="$INTERNAL_TOK" \
           pytest tests/integration/ -v
 
       - name: Dump Kubernetes debug info on failure

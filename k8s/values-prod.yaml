@@ -26,9 +26,8 @@ cockroach:
   password: ""
   database: caatch_prod
 
-ingestion:
+pipelines:
   enabled: true
-  mode: cronjob
   autoLoad: false
   image:
     tag: prod-stable

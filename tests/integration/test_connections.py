@@ -70,7 +70,9 @@ class TestConnectionCRUD:
     def test_create_connection_located_in_person(self, admin_headers: dict[str, str]):
         person = _create_entity(admin_headers, "person", "Located Person")
         place = _create_entity(admin_headers, "place", "Located Place")
-        conn = _create_connection(admin_headers, person["id"], place["id"], "LOCATED_IN")
+        conn = _create_connection(
+            admin_headers, person["id"], place["id"], "LOCATED_IN"
+        )
         assert conn["label"] == "LOCATED_IN"
 
     def test_create_connection_organization_located_in(
@@ -90,7 +92,9 @@ class TestConnectionCRUD:
     def test_create_connection_place_located_in(self, admin_headers: dict[str, str]):
         city = _create_entity(admin_headers, "place", "City")
         country = _create_entity(admin_headers, "place", "Country")
-        conn = _create_connection(admin_headers, city["id"], country["id"], "LOCATED_IN")
+        conn = _create_connection(
+            admin_headers, city["id"], country["id"], "LOCATED_IN"
+        )
         assert conn["label"] == "LOCATED_IN"
 
     def test_create_connection_with_description(self, admin_headers: dict[str, str]):
@@ -169,9 +173,7 @@ class TestConnectionCRUD:
         assert resp.status_code == 400
         assert "not allowed" in resp.json()["detail"]
 
-    def test_create_connection_invalid_target_type(
-        self, admin_headers: dict[str, str]
-    ):
+    def test_create_connection_invalid_target_type(self, admin_headers: dict[str, str]):
         p1 = _create_entity(admin_headers, "person", "Src Person")
         p2 = _create_entity(admin_headers, "person", "Target Person")
         resp = requests.post(
@@ -210,7 +212,9 @@ class TestConnectionCRUD:
     def test_delete_connection(self, admin_headers: dict[str, str]):
         person = _create_entity(admin_headers, "person", "Del Conn Person")
         place = _create_entity(admin_headers, "place", "Del Conn Place")
-        conn = _create_connection(admin_headers, person["id"], place["id"], "LOCATED_IN")
+        conn = _create_connection(
+            admin_headers, person["id"], place["id"], "LOCATED_IN"
+        )
         resp = requests.delete(
             f"{BASE}/api/connections/{conn['id']}", headers=admin_headers, timeout=10
         )

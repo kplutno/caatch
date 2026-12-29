@@ -4,7 +4,20 @@ from httpx import AsyncClient
 
 @pytest.mark.asyncio
 async def test_geo_scope_country_and_city_filters(client: AsyncClient):
-    """Verify scope (EU/NATO/US/EUROPE/WORLD), country, and city filtering on persons."""
+    """Verify DB-backed geo_scope (EU/NATO/US/EUROPE/WORLD), country, and city filtering."""
+    # Seed editable DB geo_scope configs (populated in production from pipelines/data/geo_scopes.yaml)
+    for scope_key, label, countries in (
+        ("EU", "EU", ["PL", "DE", "FR"]),
+        ("NATO", "NATO", ["PL", "US", "GB"]),
+        ("EUROPE", "Europe", ["PL", "DE", "FR", "GB"]),
+        ("US", "US", ["US"]),
+    ):
+        put_res = await client.put(
+            "/api/admin/geo-scopes",
+            json={"scope_key": scope_key, "label": label, "countries": countries},
+        )
+        assert put_res.status_code == 200
+
     resp_pl = await client.post(
         "/api/persons",
         json={

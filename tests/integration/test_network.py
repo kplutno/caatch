@@ -128,7 +128,9 @@ class TestEgoNetwork:
 
     def test_larger_network(self, admin_headers: dict[str, str]):
         hub = _create_entity(admin_headers, "organization", "Hub Org")
-        members = [_create_entity(admin_headers, "person", f"Member {i}") for i in range(4)]
+        members = [
+            _create_entity(admin_headers, "person", f"Member {i}") for i in range(4)
+        ]
         for m in members:
             _create_connection(admin_headers, m["id"], hub["id"], "MEMBER_OF")
 

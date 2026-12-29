@@ -22,7 +22,11 @@ from app.api import (
     user,
 )
 from app.database import async_session_factory
-from app.observability import ObservabilityMiddleware, configure_logging
+from app.observability import (
+    ObservabilityMiddleware,
+    configure_logging,
+    shutdown_logging,
+)
 from app.services.security import SecurityHeadersMiddleware, ensure_bootstrap_admin
 
 configure_logging("backend")
@@ -31,12 +35,19 @@ _logger = logging.getLogger("caatch")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+    _logger.info(
+        "Caatch API starting (env=%s, version=%s)",
+        os.getenv("ENVIRONMENT", "dev"),
+        os.getenv("IMAGE_TAG", "local-dev"),
+    )
     try:
         async with async_session_factory() as session:
             await ensure_bootstrap_admin(session)
     except Exception as exc:  # noqa: BLE001
         _logger.debug("Skipped bootstrap admin seed during startup: %s", exc)
     yield
+    _logger.info("Caatch API shutting down — flushing non-blocking log queues")
+    await shutdown_logging()
 
 
 _is_production = os.getenv("ENVIRONMENT", "dev").lower() in {"prod", "production"}

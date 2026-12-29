@@ -28,7 +28,7 @@ router = APIRouter(prefix="/api/organizations", tags=["organizations"])
 async def create_organization(
     organization: OrganizationCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
 ):
     return await create_typed_entity(session, EntityType.organization, organization)
 
@@ -112,7 +112,7 @@ async def update_organization(
     organization_id: uuid.UUID,
     organization_data: OrganizationCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
 ):
     return await update_typed_entity(
         session,
@@ -127,7 +127,7 @@ async def update_organization(
 async def delete_organization(
     organization_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
 ):
     return await delete_typed_entity(
         session, EntityType.organization, organization_id, "Organization"

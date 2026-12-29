@@ -1,0 +1,15 @@
+{{- if and .Values.pipelines.enabled .Values.pipelines.storage.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "caatch.fullname" . }}-pipelines-data
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: pipelines
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ .Values.pipelines.storage.size }}
+{{- end }}

@@ -1,18 +1,23 @@
-"""Structured JSON observability, request tracing middleware, and pipeline telemetry.
+"""Non-blocking structured ECS JSON observability, request tracing, and Kibana deep links.
 
-Produces Elastic Common Schema (ECS)-compatible JSON logs on stdout (collected by
-Filebeat in dev or cloud log agents in staging/prod) and optionally ships structured
-events directly to Logstash HTTP input in dev when `LOGSTASH_HTTP_URL` is set.
+All log records are emitted through a bounded non-blocking `QueueHandler` drained by a
+background `QueueListener` thread so stdout/stderr I/O NEVER blocks the asyncio event loop.
+In dev ELK, optional Logstash HTTP shipping also flows through a bounded `asyncio.Queue`
+drained by a single background task (zero per-request task spawning).
 """
 
 import asyncio
+import atexit
 import json
 import logging
+import logging.handlers
 import os
+import queue
 import re
 import sys
 import time
 import uuid
+from contextlib import suppress
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -53,6 +58,9 @@ _STANDARD_LOG_ATTRS: frozenset[str] = frozenset(
     }
 )
 
+_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_SLOW_REQUEST_WARN_MS = float(os.getenv("SLOW_REQUEST_WARN_MS", "1000.0"))
+
 
 class ECSJsonFormatter(logging.Formatter):
     """Formats Python log records as single-line ECS-compatible JSON."""
@@ -80,9 +88,13 @@ class ECSJsonFormatter(logging.Formatter):
         if req_id:
             payload["request_id"] = req_id
 
-        for key, value in record.__dict__.items():
-            if key not in _STANDARD_LOG_ATTRS and not key.startswith("_"):
-                payload[key] = value
+        payload.update(
+            {
+                key: value
+                for key, value in record.__dict__.items()
+                if key not in _STANDARD_LOG_ATTRS and not key.startswith("_")
+            }
+        )
 
         if record.exc_info:
             exc_type = record.exc_info[0].__name__ if record.exc_info[0] else "Error"
@@ -95,26 +107,90 @@ class ECSJsonFormatter(logging.Formatter):
         return json.dumps(payload, default=str, ensure_ascii=False)
 
 
-class _AsyncLogstashShipper:
-    """Best-effort non-blocking HTTP shipper to Logstash (used in dev when enabled)."""
+class _NonBlockingQueueHandler(logging.handlers.QueueHandler):
+    """QueueHandler that never blocks the caller thread (drops oldest record on overflow)."""
 
-    def __init__(self, url: str) -> None:
+    def __init__(self, log_queue: queue.Queue[logging.LogRecord]) -> None:
+        super().__init__(log_queue)
+        self._bounded_queue = log_queue
+
+    def enqueue(self, record: logging.LogRecord) -> None:
+        try:
+            self._bounded_queue.put_nowait(record)
+        except queue.Full:
+            with suppress(queue.Empty):
+                self._bounded_queue.get_nowait()
+            with suppress(queue.Full):
+                self._bounded_queue.put_nowait(record)
+
+
+class _LoggingRuntime:
+    """Owns the background QueueListener without Python `global` statements."""
+
+    def __init__(self) -> None:
+        self.listener: logging.handlers.QueueListener | None = None
+        self.queue: queue.Queue[logging.LogRecord] | None = None
+
+    def stop(self) -> None:
+        if self.listener is not None:
+            with suppress(Exception):
+                self.listener.stop()
+            self.listener = None
+
+
+_logging_runtime = _LoggingRuntime()
+atexit.register(_logging_runtime.stop)
+
+
+class _AsyncLogstashShipper:
+    """Bounded, non-blocking background HTTP shipper to Logstash (used in dev ELK)."""
+
+    def __init__(self, url: str, max_queue_size: int = 2048) -> None:
         self._url = url
         self._client = httpx.AsyncClient(timeout=2.0)
+        self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
+            maxsize=max_queue_size
+        )
+        self._worker_task: asyncio.Task[None] | None = None
 
-    async def send(self, event: dict[str, Any]) -> None:
+    def enqueue_nowait(self, event: dict[str, Any]) -> None:
         try:
-            await self._client.post(self._url, json=event)
-        except (httpx.HTTPError, OSError, RuntimeError):
-            # Observability shipping must never break API requests
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._worker_task is None or self._worker_task.done():
+            self._worker_task = loop.create_task(self._drain_loop())
+        try:
+            self._queue.put_nowait(event)
+        except asyncio.QueueFull:
+            with suppress(asyncio.QueueEmpty):
+                self._queue.get_nowait()
+            with suppress(asyncio.QueueFull):
+                self._queue.put_nowait(event)
+
+    async def _drain_loop(self) -> None:
+        try:
+            while True:
+                event = await self._queue.get()
+                try:
+                    await self._client.post(self._url, json=event)
+                except (httpx.HTTPError, OSError, RuntimeError):
+                    pass
+                finally:
+                    self._queue.task_done()
+        except asyncio.CancelledError:
             return
 
     async def aclose(self) -> None:
+        if self._worker_task is not None and not self._worker_task.done():
+            self._worker_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._worker_task
         await self._client.aclose()
 
 
 class _ShipperRegistry:
-    """Lazily manages a single HTTP Logstash shipper keyed by URL without globals."""
+    """Lazily manages a single bounded Logstash shipper keyed by URL without globals."""
 
     def __init__(self) -> None:
         self._url: str = ""
@@ -129,27 +205,24 @@ class _ShipperRegistry:
             self._shipper = _AsyncLogstashShipper(url)
         return self._shipper
 
+    async def aclose(self) -> None:
+        if self._shipper is not None:
+            await self._shipper.aclose()
+            self._shipper = None
+            self._url = ""
+
 
 _shipper_registry = _ShipperRegistry()
 
 
-def _get_shipper() -> _AsyncLogstashShipper | None:
-    return _shipper_registry.get()
-
-
 def _schedule_ship(event: dict[str, Any]) -> None:
-    shipper = _get_shipper()
-    if shipper is None:
-        return
-    try:
-        loop = asyncio.get_running_loop()
-        loop.create_task(shipper.send(event))
-    except RuntimeError:
-        return
+    shipper = _shipper_registry.get()
+    if shipper is not None:
+        shipper.enqueue_nowait(event)
 
 
 def configure_logging(service_name: str = "backend") -> logging.Logger:
-    """Configure root + app loggers with structured ECS JSON formatting."""
+    """Configure non-blocking structured ECS JSON logging backed by a QueueListener."""
     level_name = os.getenv("LOG_LEVEL", "INFO").upper()
     log_format = os.getenv("LOG_FORMAT", "json").lower()
     level = getattr(logging, level_name, logging.INFO)
@@ -159,17 +232,39 @@ def configure_logging(service_name: str = "backend") -> logging.Logger:
     logger.propagate = False
 
     if not logger.handlers:
-        handler = logging.StreamHandler(sys.stdout)
-        handler.setLevel(level)
+        stream_handler = logging.StreamHandler(sys.stdout)
+        stream_handler.setLevel(level)
         if log_format == "json":
-            handler.setFormatter(ECSJsonFormatter(service_name=service_name))
+            stream_handler.setFormatter(ECSJsonFormatter(service_name=service_name))
         else:
-            handler.setFormatter(
+            stream_handler.setFormatter(
                 logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
             )
-        logger.addHandler(handler)
+
+        # In pytest (where caplog/stdout capture is active), keep synchronous handler so
+        # capsys/caplog observe records deterministically; in production/runtime use
+        # non-blocking QueueHandler + background QueueListener thread!
+        if "pytest" in sys.modules:
+            logger.addHandler(stream_handler)
+        else:
+            log_queue: queue.Queue[logging.LogRecord] = queue.Queue(maxsize=10000)
+            q_handler = _NonBlockingQueueHandler(log_queue)
+            q_handler.setLevel(level)
+            listener = logging.handlers.QueueListener(
+                log_queue, stream_handler, respect_handler_level=True
+            )
+            listener.start()
+            _logging_runtime.queue = log_queue
+            _logging_runtime.listener = listener
+            logger.addHandler(q_handler)
 
     return logger
+
+
+async def shutdown_logging() -> None:
+    """Flush non-blocking log queues and close the Logstash shipper on app shutdown."""
+    await _shipper_registry.aclose()
+    _logging_runtime.stop()
 
 
 obs_logger = configure_logging("backend")
@@ -185,31 +280,21 @@ def _status_class(status_code: int) -> str:
     return "5xx"
 
 
-def build_kibana_pipeline_logs_url(
-    *,
-    run_id: str,
-    pipeline_name: str,
-    started_at: datetime,
-    finished_at: datetime | None = None,
-    status: str = "failed",
-) -> str | None:
-    """Build a direct Kibana Discover URL scoped to a pipeline run's exact ID, name, and time window.
-
-    Returns `None` when no Kibana public URL is configured outside dev ELK.
-    """
+def _resolve_kibana_public_url() -> str | None:
     public_url = os.getenv("KIBANA_PUBLIC_URL", "").strip().rstrip("/")
-    if not public_url:
-        if (
-            os.getenv("ENVIRONMENT", "dev").lower() == "dev"
-            and os.getenv("LOGSTASH_HTTP_URL", "").strip()
-        ):
-            public_url = "http://localhost:5601"
-        else:
-            return None
+    if public_url:
+        return public_url
+    if (
+        os.getenv("ENVIRONMENT", "dev").lower() == "dev"
+        and os.getenv("LOGSTASH_HTTP_URL", "").strip()
+    ):
+        return "http://localhost:5601"
+    return None
 
-    env = os.getenv("ENVIRONMENT", "dev").strip() or "dev"
-    data_view_id = os.getenv("KIBANA_DATA_VIEW_ID", "").strip() or f"caatch-logs-{env}"
 
+def _pipeline_time_window(
+    started_at: datetime, finished_at: datetime | None
+) -> tuple[str, str]:
     start_utc = (
         started_at.replace(tzinfo=UTC)
         if started_at.tzinfo is None
@@ -221,25 +306,45 @@ def build_kibana_pipeline_logs_url(
         if end_ref.tzinfo is None
         else end_ref.astimezone(UTC)
     )
-    win_from = (start_utc - timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-    win_to = (end_utc + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    return (
+        (start_utc - timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+        (end_utc + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+    )
+
+
+def build_kibana_pipeline_logs_url(
+    *,
+    run_id: str,
+    pipeline_name: str,
+    started_at: datetime,
+    finished_at: datetime | None = None,
+    status: str = "failed",
+) -> str | None:
+    """Build a direct Kibana Discover URL scoped to a pipeline run's exact ID, name, and time window."""
+    public_url = _resolve_kibana_public_url()
+    if not public_url:
+        return None
+
+    env = os.getenv("ENVIRONMENT", "dev").strip() or "dev"
+    data_view_id = os.getenv("KIBANA_DATA_VIEW_ID", "").strip() or f"caatch-logs-{env}"
+    win_from, win_to = _pipeline_time_window(started_at, finished_at)
 
     safe_run_id = re.sub(r"[^A-Za-z0-9._-]", "", run_id)
     safe_pipe = re.sub(r"[^A-Za-z0-9._-]", "", pipeline_name)
     if status == "failed":
         kql = (
             f'pipeline.run_id:"{safe_run_id}" or '
-            f'(pipeline.name:"{safe_pipe}" and (event.outcome:"failed" or level:"ERROR"))'
+            f'(pipeline.name:"{safe_pipe}" and '
+            f'(pipeline.status:"failed" or event.outcome:"failure" or level:"ERROR"))'
         )
     else:
         kql = f'pipeline.run_id:"{safe_run_id}" or pipeline.name:"{safe_pipe}"'
 
-    # Escape single quotes for Kibana RISON query string
     kql_rison = kql.replace("'", "!'")
     g_state = f"(time:(from:'{win_from}',to:'{win_to}'))"
     a_state = (
-        f"(columns:!(level,service.name,pipeline.name,pipeline.run_id,"
-        f"error.type,error.message,message),"
+        f"(columns:!(level,service.name,pipeline.name,pipeline.stage,pipeline.run_id,"
+        f"pipeline.status,error.type,error.message,message),"
         f"dataViewId:'{data_view_id}',"
         f"query:(language:kuery,query:'{kql_rison}'),"
         f"sort:!(!('@timestamp',desc)))"
@@ -251,65 +356,28 @@ def build_kibana_pipeline_logs_url(
     )
 
 
-def log_pipeline_event(
-    pipeline_name: str,
+def build_kibana_pipeline_dashboard_url(
     *,
-    stats: dict[str, Any],
-    status: str = "success",
-    run_id: str | None = None,
-    error_type: str | None = None,
-    error_message: str | None = None,
-    error_traceback: str | None = None,
-) -> None:
-    """Emit a structured telemetry event for a backend pipeline run (correlated by `pipeline.run_id`)."""
-    duration_ms = float(stats.get("duration_ms") or 0.0)
-    is_error = status.lower() in {"failed", "failure", "error"}
-    pipeline_payload: dict[str, Any] = {
-        "name": pipeline_name,
-        "status": status,
-        "duration_ms": duration_ms,
-        "stats": stats,
-    }
-    if run_id:
-        pipeline_payload["run_id"] = run_id
-
-    event_fields: dict[str, Any] = {
-        "event": {"kind": "pipeline_run", "category": "pipeline", "outcome": status},
-        "pipeline": pipeline_payload,
-        "latency_ms": duration_ms,
-    }
-    if is_error or error_message or error_traceback:
-        event_fields["error"] = {
-            "type": error_type or "PipelineError",
-            "message": error_message or str(stats.get("error") or ""),
-            "stack_trace": error_traceback or "",
-        }
-
-    msg = (
-        f"pipeline.{pipeline_name} FAILED in {duration_ms:.1f}ms: {error_message or 'unknown error'}"
-        if is_error
-        else f"pipeline.{pipeline_name} completed in {duration_ms:.1f}ms"
-    )
-    if is_error:
-        obs_logger.error(msg, extra=event_fields)
-    else:
-        obs_logger.info(msg, extra=event_fields)
-
-    _schedule_ship(
-        {
-            "@timestamp": datetime.now(UTC).isoformat(),
-            "level": "ERROR" if is_error else "INFO",
-            "logger": "caatch.pipeline",
-            "message": msg,
-            "service": {
-                "name": "backend",
-                "version": os.getenv("IMAGE_TAG", "local-dev"),
-                "environment": os.getenv("ENVIRONMENT", "dev"),
-            },
-            "environment": os.getenv("ENVIRONMENT", "dev"),
-            "request_id": request_id_ctx.get(),
-            **event_fields,
-        }
+    run_id: str,
+    pipeline_name: str,
+    started_at: datetime,
+    finished_at: datetime | None = None,
+) -> str | None:
+    """Build a direct Kibana Dashboard URL into `Caatch Pipeline Run Logs` filtered to `run_id`."""
+    public_url = _resolve_kibana_public_url()
+    if not public_url:
+        return None
+    env = os.getenv("ENVIRONMENT", "dev").strip() or "dev"
+    win_from, win_to = _pipeline_time_window(started_at, finished_at)
+    safe_run_id = re.sub(r"[^A-Za-z0-9._-]", "", run_id)
+    safe_pipe = re.sub(r"[^A-Za-z0-9._-]", "", pipeline_name)
+    kql = f'pipeline.run_id:"{safe_run_id}" or pipeline.name:"{safe_pipe}"'
+    g_state = f"(time:(from:'{win_from}',to:'{win_to}'))"
+    a_state = f"(query:(language:kuery,query:'{kql}'))"
+    return (
+        f"{public_url}/app/dashboards#/view/caatch-pipeline-run-logs-{env}"
+        f"?_g={quote(g_state, safe="():,!-*'")}"
+        f"&_a={quote(a_state, safe="():,!-*'")}"
     )
 
 
@@ -322,7 +390,7 @@ def log_security_event(
     client_ip: str | None = None,
     details: dict[str, Any] | None = None,
 ) -> None:
-    """Emit a structured ECS authentication/RBAC security audit event into ELK."""
+    """Emit a structured non-blocking ECS authentication/RBAC security audit event."""
     fields: dict[str, Any] = {
         "event": {
             "kind": "security_audit",
@@ -357,39 +425,32 @@ def log_security_event(
     )
 
 
-def log_quality_metrics(report: dict[str, Any]) -> None:
-    """Emit structured data-quality & graph-inventory metrics for Kibana dashboards."""
-    score = float(report.get("overall_score") or 0.0)
-    status = str(report.get("overall_status") or "unknown")
-    snapshot = report.get("graph_snapshot") or {}
-    checks_summary = {
-        str(c.get("name")): float(c.get("score") or 0.0)
-        for c in (report.get("checks") or [])
-        if isinstance(c, dict) and c.get("name")
-    }
+def log_admin_event(
+    action: str,
+    *,
+    actor_email: str,
+    actor_role: str,
+    target: str | None = None,
+    details: dict[str, Any] | None = None,
+) -> None:
+    """Emit a structured non-blocking ECS audit event for admin/moderator writes."""
     fields: dict[str, Any] = {
         "event": {
-            "kind": "quality_report",
-            "category": "data_quality",
-            "outcome": status,
+            "kind": "admin_audit",
+            "category": "admin",
+            "action": action,
+            "outcome": "success",
         },
-        "quality": {
-            "overall_score": score,
-            "overall_status": status,
-            "passed_checks": int(report.get("passed_checks") or 0),
-            "warned_checks": int(report.get("warned_checks") or 0),
-            "failed_checks": int(report.get("failed_checks") or 0),
-            "check_scores": checks_summary,
-        },
-        "graph": snapshot,
+        "user": {"email": actor_email, "role": actor_role},
+        "admin": {"target": target, **(details or {})},
     }
-    msg = f"data_quality score={score:.2f} status={status}"
+    msg = f"admin.{action} target={target or '-'} actor={actor_email}"
     obs_logger.info(msg, extra=fields)
     _schedule_ship(
         {
             "@timestamp": datetime.now(UTC).isoformat(),
-            "level": "INFO" if status == "pass" else "WARNING",
-            "logger": "caatch.quality",
+            "level": "INFO",
+            "logger": "caatch.admin",
             "message": msg,
             "service": {
                 "name": "backend",
@@ -403,11 +464,39 @@ def log_quality_metrics(report: dict[str, Any]) -> None:
     )
 
 
-_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+def log_db_retry(
+    *,
+    attempt: int,
+    max_attempts: int,
+    delay_seconds: float,
+    error: str,
+) -> None:
+    """Emit a non-blocking structured WARNING when a CockroachDB serialization retry fires."""
+    fields: dict[str, Any] = {
+        "event": {
+            "kind": "db_retry",
+            "category": "database",
+            "outcome": "retry",
+        },
+        "db": {
+            "attempt": attempt,
+            "max_attempts": max_attempts,
+            "delay_s": round(delay_seconds, 3),
+        },
+        "error": {"type": "SerializationRetry", "message": error[:400]},
+    }
+    obs_logger.warning(
+        "CockroachDB retry %d/%d in %.2fs: %s",
+        attempt,
+        max_attempts,
+        delay_seconds,
+        error[:200],
+        extra=fields,
+    )
 
 
 class ObservabilityMiddleware(BaseHTTPMiddleware):
-    """Attaches X-Request-ID and emits structured HTTP request telemetry logs."""
+    """Attaches X-Request-ID and emits non-blocking structured HTTP request telemetry logs."""
 
     async def dispatch(
         self, request: Request, call_next: RequestResponseEndpoint
@@ -435,10 +524,11 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
             route_obj = request.scope.get("route")
             route_path = getattr(route_obj, "path", None) or request.url.path
             status_cls = _status_class(status_code)
+            is_slow = latency_ms >= _SLOW_REQUEST_WARN_MS
             level = (
                 "ERROR"
                 if status_code >= 500
-                else ("WARNING" if status_code >= 400 else "INFO")
+                else ("WARNING" if (status_code >= 400 or is_slow) else "INFO")
             )
             fields: dict[str, Any] = {
                 "event": {"kind": "http_request", "category": "web"},

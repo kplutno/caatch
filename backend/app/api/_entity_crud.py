@@ -3,7 +3,6 @@
 import base64
 import json
 import math
-import re
 import uuid
 from datetime import datetime
 from typing import Any, Literal, TypeVar
@@ -26,18 +25,89 @@ from app.models.projections import (
     PersonFeedScopeRank,
 )
 from app.models.source import SourceReference, SourceReferenceRead
-from app.services.article_grouping import group_article_mentions
 from app.services.db_resilience import run_with_db_retry
 from app.services.dirty_queue import enqueue_dirty_work
-from app.services.event_ranking import PersonEventSort, rank_person_events_smart
-from app.services.freshness import evaluate_connection_freshness
-from app.services.geo_scopes import resolve_country_codes
+from app.services.reference_store import resolve_country_codes_from_db
 
 SortOrder = Literal["name", "freshness", "relevance"]
+PersonEventSort = Literal["smart", "recent", "impact"]
 
 TRead = TypeVar("TRead", bound=EntityBase)
 
-_STALENESS_INTERVAL_RE = re.compile(r"^-\d+(?:ms|s)$")
+
+async def _fetch_bounded_sources_by_target(
+    session: AsyncSession,
+    target_ids: list[uuid.UUID],
+    *,
+    max_per_target: int = 6,
+    target_type: str | None = None,
+    source_name: str | None = None,
+) -> dict[uuid.UUID, list[SourceReferenceRead]]:
+    """Fetch up to `max_per_target` provenance links per target_id enforced directly in SQL."""
+    if not target_ids:
+        return {}
+    conds: list[Any] = [col(SourceReference.target_id).in_(target_ids)]
+    if target_type is not None:
+        conds.append(col(SourceReference.target_type) == target_type)
+    if source_name is not None:
+        conds.append(col(SourceReference.source_name) == source_name.lower())
+
+    ranked = (
+        sa_select(
+            col(SourceReference.id).label("src_id"),
+            func.row_number()
+            .over(
+                partition_by=col(SourceReference.target_id),
+                order_by=(
+                    col(SourceReference.source_name).asc(),
+                    col(SourceReference.url).asc(),
+                    col(SourceReference.id).asc(),
+                ),
+            )
+            .label("rn"),
+        )
+        .where(and_(*conds))
+        .subquery("ranked_sources")
+    )
+    stmt = (
+        select(SourceReference)
+        .join(ranked, col(SourceReference.id) == ranked.c.src_id)
+        .where(ranked.c.rn <= max_per_target)
+        .order_by(
+            col(SourceReference.target_id),
+            col(SourceReference.source_name),
+            col(SourceReference.url),
+        )
+    )
+    out: dict[uuid.UUID, list[SourceReferenceRead]] = {}
+    for src in (await session.exec(stmt)).all():
+        out.setdefault(src.target_id, []).append(
+            SourceReferenceRead.model_validate(src)
+        )
+    return out
+
+
+def _persisted_connection_meta(
+    c: Connection, cp_ent: Entity
+) -> tuple[datetime | None, bool, float, float]:
+    """Read precomputed timing/freshness/weight directly from DB columns (zero runtime math)."""
+    effective_at = (
+        c.effective_at
+        or c.end_time
+        or c.start_time
+        or cp_ent.ended_at
+        or cp_ent.published_at
+        or cp_ent.occurred_at
+    )
+    is_ongoing = bool(
+        c.start_time is not None and c.end_time is None and cp_ent.ended_at is None
+    )
+    return (
+        effective_at,
+        is_ongoing,
+        round(float(c.freshness), 4),
+        round(float(c.weight), 4),
+    )
 
 
 def resolve_entity_locale(
@@ -314,7 +384,9 @@ async def _list_typed_entities_once(
         conditions.append(col(Entity.media_hidden) == False)
     if search:
         conditions.append(col(Entity.name).ilike(f"%{search}%"))
-    country_codes = resolve_country_codes(scope=scope, country=country)
+    country_codes = await resolve_country_codes_from_db(
+        session, scope=scope, country=country
+    )
     if country_codes is not None:
         conditions.append(col(Entity.country_code).in_(country_codes))
     if region:
@@ -457,22 +529,13 @@ async def _list_typed_entities_once(
 
     sources_by_id: dict[uuid.UUID, list[SourceReferenceRead]] = {}
     if include_sources and sliced:
-        entity_ids = [obj.id for obj in sliced]
-        src_conds = [
-            col(SourceReference.target_id).in_(entity_ids),
-            col(SourceReference.target_type) == entity_type.value,
-        ]
-        if source_name:
-            src_conds.append(col(SourceReference.source_name) == source_name.lower())
-        src_stmt = (
-            select(SourceReference)
-            .where(and_(*src_conds))
-            .order_by(col(SourceReference.source_name), col(SourceReference.url))
+        sources_by_id = await _fetch_bounded_sources_by_target(
+            session,
+            [obj.id for obj in sliced],
+            max_per_target=20,
+            target_type=entity_type.value,
+            source_name=source_name,
         )
-        for src in (await session.exec(src_stmt)).all():
-            sources_by_id.setdefault(src.target_id, []).append(
-                SourceReferenceRead.model_validate(src)
-            )
 
     breakdown_by_id: dict[uuid.UUID, dict[str, int]] = {}
     top_conns_by_id: dict[uuid.UUID, list[WeightedConnectionRead]] = {}
@@ -578,17 +641,16 @@ async def _list_typed_entities_once(
                     cp_type_key = str(getattr(cp_type_raw, "value", cp_type_raw))
                     breakdown_by_id.setdefault(anchor_id, {})[cp_type_key] = int(cnt)
 
-            # 2. SQL Window Function Top-K per anchor entity
-            sql_cap = max_connections_per_entity + 5
+            # 2. SQL Window Function Top-K per anchor entity (exact DB-enforced limit)
             if (
                 entity_type == EntityType.person
                 and connection_entity_type == EntityType.event
             ):
-                # Ultra-fast index-only path: person -> event edges are strictly outgoing ATTENDED!
-                # Uses ix_connection_src_label_fresh (source_id, label, freshness, weight, target_id)
-                # with ZERO connection_pkey lookups and ZERO 8k-row Entity joins!
+                # Enforce parent-event collapse, dynamic freshness preference, and exact K in SQL
+                parent_conn_alias = aliased(Connection)
                 att_order: list[Any] = (
                     [
+                        case((col(Connection.freshness) >= 0.18, 0), else_=1).asc(),
                         col(Connection.freshness).desc(),
                         col(Connection.weight).desc(),
                         col(Connection.id).desc(),
@@ -605,20 +667,53 @@ async def _list_typed_entities_once(
                         col(Connection.source_id).label("anchor_id"),
                         col(Connection.id).label("conn_id"),
                         col(Connection.target_id).label("cp_id"),
+                        col(Connection.freshness).label("freshness"),
                         func.row_number()
                         .over(
                             partition_by=col(Connection.source_id),
                             order_by=att_order,
                         )
                         .label("rn"),
+                        func.sum(case((col(Connection.freshness) >= 0.18, 1), else_=0))
+                        .over(partition_by=col(Connection.source_id))
+                        .label("fresh_cnt"),
                     )
+                    .join(Entity, col(Entity.id) == col(Connection.target_id))
                     .where(
                         and_(
                             col(Connection.source_id).in_(page_ids),
                             col(Connection.label) == ConnectionLabel.ATTENDED.value,
+                            or_(
+                                col(Entity.parent_event_id).is_(None),
+                                ~sa_select(col(parent_conn_alias.id))
+                                .where(
+                                    and_(
+                                        col(parent_conn_alias.source_id)
+                                        == col(Connection.source_id),
+                                        col(parent_conn_alias.target_id)
+                                        == col(Entity.parent_event_id),
+                                    )
+                                )
+                                .exists(),
+                            ),
                         )
                     )
                     .subquery()
+                )
+                rn_filter: Any = (
+                    or_(
+                        and_(
+                            att_ranked.c.fresh_cnt > 0,
+                            att_ranked.c.freshness >= 0.18,
+                            att_ranked.c.rn <= max_connections_per_entity,
+                        ),
+                        and_(
+                            att_ranked.c.fresh_cnt == 0,
+                            att_ranked.c.rn <= min(2, max_connections_per_entity),
+                        ),
+                    )
+                    if dynamic_connections
+                    else (att_ranked.c.rn <= max_connections_per_entity)
                 )
                 top_pair_rows = (
                     await session.execute(
@@ -626,7 +721,9 @@ async def _list_typed_entities_once(
                             att_ranked.c.anchor_id,
                             att_ranked.c.conn_id,
                             att_ranked.c.cp_id,
-                        ).where(att_ranked.c.rn <= sql_cap)
+                        )
+                        .where(rn_filter)
+                        .order_by(att_ranked.c.anchor_id, att_ranked.c.rn.asc())
                     )
                 ).all()
             else:
@@ -701,7 +798,9 @@ async def _list_typed_entities_once(
                             ranked_subq.c.anchor_id,
                             ranked_subq.c.conn_id,
                             ranked_subq.c.cp_id,
-                        ).where(ranked_subq.c.rn <= sql_cap)
+                        )
+                        .where(ranked_subq.c.rn <= max_connections_per_entity)
+                        .order_by(ranked_subq.c.anchor_id, ranked_subq.c.rn.asc())
                     )
                 ).all()
 
@@ -735,13 +834,8 @@ async def _list_typed_entities_once(
                 cp_ent = counterparts_map.get(cp_id)
                 if anchor_ent is None or c is None or cp_ent is None:
                     continue
-                score = evaluate_connection_freshness(anchor_ent, c, cp_ent)
-                use_persisted = c.weight_updated_at is not None and c.weight > 0.0
-                eff_freshness = (
-                    round(float(c.freshness), 4) if use_persisted else score.freshness
-                )
-                eff_weight = (
-                    round(float(c.weight), 4) if use_persisted else score.weight
+                eff_at, is_ongoing, eff_freshness, eff_weight = (
+                    _persisted_connection_meta(c, cp_ent)
                 )
                 cp_type_key = str(getattr(cp_ent.type, "value", cp_ent.type))
                 scored_by_anchor[anchor_id].append(
@@ -769,53 +863,14 @@ async def _list_typed_entities_once(
                         counterpart_subevent_count=cp_ent.subevent_count,
                         start_time=c.start_time,
                         end_time=c.end_time,
-                        effective_at=score.effective_at,
+                        effective_at=eff_at,
                         freshness=eff_freshness,
                         weight=eff_weight,
-                        is_ongoing=score.is_ongoing,
+                        is_ongoing=is_ongoing,
                     )
                 )
 
-            for eid, items_list in scored_by_anchor.items():
-                present_parent_ids = {
-                    x.counterpart_id
-                    for x in items_list
-                    if x.counterpart_is_parent_event
-                }
-                if present_parent_ids:
-                    items_list = [
-                        x
-                        for x in items_list
-                        if not (
-                            x.counterpart_parent_event_id is not None
-                            and x.counterpart_parent_event_id in present_parent_ids
-                        )
-                    ]
-                if dynamic_connections:
-                    # Under the dual-horizon curve, freshness >= 0.18 cleanly covers ~7 days
-                    # of recent news while filtering out archival/historical items to the fallback cap.
-                    fresh_items = [x for x in items_list if x.freshness >= 0.18]
-                    if fresh_items:
-                        top_conns_by_id[eid] = rank_person_events_smart(
-                            fresh_items,
-                            sort_mode="smart",
-                            limit=max_connections_per_entity,
-                        )
-                    else:
-                        fallback_cap = min(
-                            2, max_connections_per_entity, len(items_list)
-                        )
-                        top_conns_by_id[eid] = rank_person_events_smart(
-                            items_list,
-                            sort_mode="smart",
-                            limit=fallback_cap,
-                        )
-                else:
-                    items_list.sort(
-                        key=lambda x: (x.weight, x.freshness, x.counterpart_name),
-                        reverse=True,
-                    )
-                    top_conns_by_id[eid] = items_list[:max_connections_per_entity]
+            top_conns_by_id.update(scored_by_anchor)
 
     items: list[TRead] = []
     for obj in sliced:
@@ -886,77 +941,143 @@ async def get_typed_entity_detail(
                     & (col(SourceReference.target_type) == entity_type.value)
                 )
                 .order_by(col(SourceReference.source_name), col(SourceReference.url))
+                .limit(100)
             )
         ).all()
         item.sources = [SourceReferenceRead.model_validate(s) for s in src_rows]
 
     if include_connections and hasattr(item, "top_connections"):
-        conn_rows = list(
-            (
-                await session.exec(
-                    select(Connection).where(
-                        or_(
-                            col(Connection.source_id) == entity_id,
-                            col(Connection.target_id) == entity_id,
-                        )
-                    )
-                )
-            ).all()
+        # Enforce visibility filter, ordering, and `max_connections` strictly in SQL!
+        visible_cp_cond = or_(
+            col(Entity.type) != EntityType.publication,
+            col(Entity.media_hidden) == False,
         )
-        counterpart_ids = {
-            c.target_id if c.source_id == entity_id else c.source_id for c in conn_rows
-        } - {entity_id}
-        counterparts_map: dict[uuid.UUID, Entity] = {entity_id: db_obj}
-        if counterpart_ids:
-            cp_rows = (
-                await session.exec(
-                    select(Entity).where(col(Entity.id).in_(list(counterpart_ids)))
-                )
-            ).all()
-            for cp in cp_rows:
-                counterparts_map[cp.id] = cp
 
-        # Batch fetch provenance links for both connections and counterpart entities
-        conn_ids = [c.id for c in conn_rows]
-        source_target_ids = list(set(conn_ids) | set(counterpart_ids))
+        # 1. Exact connection_breakdown via SQL GROUP BY (excluding hidden media)
+        if hasattr(item, "connection_breakdown"):
+            bd_out: Any = sa_select(col(Connection.target_id).label("cp_id")).where(
+                col(Connection.source_id) == entity_id
+            )
+            bd_in: Any = sa_select(col(Connection.source_id).label("cp_id")).where(
+                col(Connection.target_id) == entity_id
+            )
+            bd_edges = union_all(bd_out, bd_in).subquery("detail_bd_edges")
+            bd_stmt = (
+                sa_select(col(Entity.type), func.count().label("cnt"))
+                .select_from(bd_edges)
+                .join(Entity, col(Entity.id) == bd_edges.c.cp_id)
+                .where(visible_cp_cond)
+                .group_by(col(Entity.type))
+            )
+            breakdown: dict[str, int] = {}
+            for cp_type_raw, cnt in (await session.execute(bd_stmt)).all():
+                breakdown[str(getattr(cp_type_raw, "value", cp_type_raw))] = int(cnt)
+            item.connection_breakdown = breakdown
+
+        # 2. Push `ORDER BY ... LIMIT max_connections` into BOTH branches before UNION ALL
+        out_branch = (
+            sa_select(
+                col(Connection.id).label("conn_id"),
+                col(Connection.target_id).label("cp_id"),
+                col(Connection.weight).label("weight"),
+                col(Connection.freshness).label("freshness"),
+                col(Entity.name).label("cp_name"),
+            )
+            .join(Entity, col(Entity.id) == col(Connection.target_id))
+            .where(and_(col(Connection.source_id) == entity_id, visible_cp_cond))
+            .order_by(
+                col(Connection.weight).desc(),
+                col(Connection.freshness).desc(),
+                col(Entity.name).desc(),
+                col(Connection.id).desc(),
+            )
+            .limit(max_connections)
+            .subquery("detail_out_top")
+        )
+        in_branch = (
+            sa_select(
+                col(Connection.id).label("conn_id"),
+                col(Connection.source_id).label("cp_id"),
+                col(Connection.weight).label("weight"),
+                col(Connection.freshness).label("freshness"),
+                col(Entity.name).label("cp_name"),
+            )
+            .join(Entity, col(Entity.id) == col(Connection.source_id))
+            .where(and_(col(Connection.target_id) == entity_id, visible_cp_cond))
+            .order_by(
+                col(Connection.weight).desc(),
+                col(Connection.freshness).desc(),
+                col(Entity.name).desc(),
+                col(Connection.id).desc(),
+            )
+            .limit(max_connections)
+            .subquery("detail_in_top")
+        )
+        merged_top = union_all(sa_select(out_branch), sa_select(in_branch)).subquery(
+            "detail_merged_top"
+        )
+        top_cte = (
+            sa_select(
+                merged_top.c.conn_id,
+                merged_top.c.cp_id,
+                merged_top.c.weight,
+                merged_top.c.freshness,
+                merged_top.c.cp_name,
+            )
+            .order_by(
+                merged_top.c.weight.desc(),
+                merged_top.c.freshness.desc(),
+                merged_top.c.cp_name.desc(),
+                merged_top.c.conn_id.desc(),
+            )
+            .limit(max_connections)
+            .cte("detail_top_conns")
+        )
+        hydrated_detail_stmt = (
+            sa_select(Connection, Entity)
+            .select_from(top_cte)
+            .join(Connection, col(Connection.id) == top_cte.c.conn_id)
+            .join(Entity, col(Entity.id) == top_cte.c.cp_id)
+            .order_by(
+                top_cte.c.weight.desc(),
+                top_cte.c.freshness.desc(),
+                top_cte.c.cp_name.desc(),
+                top_cte.c.conn_id.desc(),
+            )
+        )
+        top_pairs: list[tuple[Connection, Entity]] = [
+            (r[0], r[1]) for r in (await session.execute(hydrated_detail_stmt)).all()
+        ]
+
+        # 3. Fetch bounded sources (<=6 per target in SQL) ONLY for returned rows
         sources_by_target: dict[uuid.UUID, list[SourceReferenceRead]] = {}
-        if include_sources and source_target_ids:
-            rel_srcs = (
-                await session.exec(
-                    select(SourceReference)
-                    .where(col(SourceReference.target_id).in_(source_target_ids))
-                    .order_by(
-                        col(SourceReference.source_name), col(SourceReference.url)
-                    )
-                )
-            ).all()
-            for s in rel_srcs:
-                sources_by_target.setdefault(s.target_id, []).append(
-                    SourceReferenceRead.model_validate(s)
-                )
+        if include_sources and top_pairs:
+            source_target_ids = list(
+                {c.id for c, _ in top_pairs} | {cp.id for _, cp in top_pairs}
+            )
+            sources_by_target = await _fetch_bounded_sources_by_target(
+                session, source_target_ids, max_per_target=6
+            )
 
-        breakdown: dict[str, int] = {}
         weighted: list[WeightedConnectionRead] = []
-        for c in conn_rows:
-            cp_id = c.target_id if c.source_id == entity_id else c.source_id
-            cp_ent = counterparts_map.get(cp_id)
-            if cp_ent is None:
-                continue
-            if cp_ent.type == EntityType.publication and cp_ent.media_hidden:
-                continue
-            score = evaluate_connection_freshness(db_obj, c, cp_ent)
+        for c, cp_ent in top_pairs:
+            eff_at, is_ongoing, eff_freshness, eff_weight = _persisted_connection_meta(
+                c, cp_ent
+            )
             cp_type_key = str(getattr(cp_ent.type, "value", cp_ent.type))
-            breakdown[cp_type_key] = breakdown.get(cp_type_key, 0) + 1
 
             merged_sources: list[SourceReferenceRead] = []
-            seen_urls: set[str] = set()
-            for src_read in (
-                *sources_by_target.get(c.id, []),
-                *sources_by_target.get(cp_ent.id, []),
-            ):
-                if src_read.url not in seen_urls:
-                    seen_urls.add(src_read.url)
-                    merged_sources.append(src_read)
+            if include_sources:
+                seen_urls: set[str] = set()
+                for src_read in (
+                    *sources_by_target.get(c.id, []),
+                    *sources_by_target.get(cp_ent.id, []),
+                ):
+                    if src_read.url not in seen_urls:
+                        seen_urls.add(src_read.url)
+                        merged_sources.append(src_read)
+                        if len(merged_sources) >= 6:
+                            break
 
             weighted.append(
                 WeightedConnectionRead(
@@ -981,21 +1102,14 @@ async def get_typed_entity_detail(
                     counterpart_subevent_count=cp_ent.subevent_count,
                     start_time=c.start_time,
                     end_time=c.end_time,
-                    effective_at=score.effective_at,
-                    freshness=score.freshness,
-                    weight=score.weight,
-                    is_ongoing=score.is_ongoing,
-                    sources=merged_sources[:6],
+                    effective_at=eff_at,
+                    freshness=eff_freshness,
+                    weight=eff_weight,
+                    is_ongoing=is_ongoing,
+                    sources=merged_sources,
                 )
             )
-
-        weighted.sort(
-            key=lambda x: (x.weight, x.freshness, x.counterpart_name),
-            reverse=True,
-        )
-        if hasattr(item, "connection_breakdown"):
-            item.connection_breakdown = breakdown
-        item.top_connections = weighted[:max_connections]
+        item.top_connections = weighted
 
     return item
 
@@ -1099,7 +1213,6 @@ async def _list_entity_connections_paginated_once(
     )
 
     offset = (page - 1) * page_size
-    top_cap = offset + page_size
 
     # Fast SQL-native Storylines-only / Big-events path for Person Detail Events tab:
     # Single indexed join returning Storylines only (when storylines_only=True) or top-level
@@ -1177,8 +1290,9 @@ async def _list_entity_connections_paginated_once(
         major_total = int(major_raw[0][2]) if major_raw else 0
         major_items: list[WeightedConnectionRead] = []
         for c_row, ev_ent, _cnt in major_raw:
-            sc = evaluate_connection_freshness(db_obj, c_row, ev_ent)
-            use_persisted = c_row.weight_updated_at is not None and c_row.weight > 0.0
+            eff_at, is_ongoing, eff_freshness, eff_weight = _persisted_connection_meta(
+                c_row, ev_ent
+            )
             ev_name, ev_desc = resolve_entity_locale(
                 ev_ent.name, ev_ent.description, ev_ent.i18n_json, lang
             )
@@ -1207,16 +1321,10 @@ async def _list_entity_connections_paginated_once(
                     counterpart_subevent_count=ev_ent.subevent_count,
                     start_time=c_row.start_time,
                     end_time=c_row.end_time,
-                    effective_at=sc.effective_at,
-                    freshness=(
-                        round(float(c_row.freshness), 4)
-                        if use_persisted
-                        else sc.freshness
-                    ),
-                    weight=(
-                        round(float(c_row.weight), 4) if use_persisted else sc.weight
-                    ),
-                    is_ongoing=sc.is_ongoing,
+                    effective_at=eff_at,
+                    freshness=eff_freshness,
+                    weight=eff_weight,
+                    is_ongoing=is_ongoing,
                     sources=[],
                 )
             )
@@ -1259,47 +1367,86 @@ async def _list_entity_connections_paginated_once(
                 total_pages=max(1, math.ceil(proj_total / page_size)),
             )
 
-        # Fallback for unprojected Parent Events: aggregate publications across direct + child sub-events
+        # Fallback for unprojected Parent Events: deduplicate & paginate publications 100% in SQL
         if db_obj.is_parent_event:
-            child_ids = list(
-                (
-                    await session.exec(
-                        select(col(Entity.id)).where(
-                            and_(
-                                col(Entity.type) == EntityType.event,
-                                col(Entity.parent_event_id) == entity_id,
-                            )
-                        )
-                    )
-                ).all()
+            member_events_subq: Any = sa_select(col(Entity.id).label("ev_id")).where(
+                or_(
+                    col(Entity.id) == entity_id,
+                    and_(
+                        col(Entity.type) == EntityType.event,
+                        col(Entity.parent_event_id) == entity_id,
+                    ),
+                )
             )
-            member_ids = [entity_id, *child_ids]
+            dedup_pubs = (
+                sa_select(
+                    col(Connection.id).label("conn_id"),
+                    col(Entity.id).label("pub_id"),
+                    col(Connection.weight).label("weight"),
+                    col(Connection.freshness).label("freshness"),
+                    col(Connection.effective_at).label("eff_at"),
+                    func.row_number()
+                    .over(
+                        partition_by=col(Entity.id),
+                        order_by=(
+                            col(Connection.weight).desc(),
+                            col(Connection.freshness).desc(),
+                            col(Connection.effective_at).desc().nulls_last(),
+                            col(Connection.id).desc(),
+                        ),
+                    )
+                    .label("rn"),
+                )
+                .join(Entity, col(Entity.id) == col(Connection.source_id))
+                .where(
+                    and_(
+                        col(Connection.target_id).in_(member_events_subq),
+                        col(Entity.type) == EntityType.publication,
+                        col(Entity.media_hidden) == False,
+                    )
+                )
+                .subquery("parent_dedup_pubs")
+            )
+            page_pubs_cte = (
+                sa_select(
+                    dedup_pubs.c.conn_id,
+                    dedup_pubs.c.pub_id,
+                    dedup_pubs.c.weight,
+                    dedup_pubs.c.freshness,
+                    dedup_pubs.c.eff_at,
+                    func.count().over().label("total_cnt"),
+                )
+                .where(dedup_pubs.c.rn == 1)
+                .order_by(
+                    dedup_pubs.c.weight.desc(),
+                    dedup_pubs.c.freshness.desc(),
+                    dedup_pubs.c.eff_at.desc().nulls_last(),
+                    dedup_pubs.c.conn_id.desc(),
+                )
+                .offset(offset)
+                .limit(page_size)
+                .cte("parent_page_pubs")
+            )
             pub_rows = (
                 await session.execute(
-                    sa_select(Connection, Entity)
-                    .join(Entity, col(Entity.id) == col(Connection.source_id))
-                    .where(
-                        and_(
-                            col(Connection.target_id).in_(member_ids),
-                            col(Entity.type) == EntityType.publication,
-                            col(Entity.media_hidden) == False,
-                        )
-                    )
+                    sa_select(Connection, Entity, page_pubs_cte.c.total_cnt)
+                    .select_from(page_pubs_cte)
+                    .join(Connection, col(Connection.id) == page_pubs_cte.c.conn_id)
+                    .join(Entity, col(Entity.id) == page_pubs_cte.c.pub_id)
                     .order_by(
-                        col(Connection.weight).desc(),
-                        col(Connection.freshness).desc(),
-                        col(Connection.effective_at).desc().nulls_last(),
+                        page_pubs_cte.c.weight.desc(),
+                        page_pubs_cte.c.freshness.desc(),
+                        page_pubs_cte.c.eff_at.desc().nulls_last(),
+                        page_pubs_cte.c.conn_id.desc(),
                     )
-                    .limit(250)
                 )
             ).all()
-            seen_pubs: set[uuid.UUID] = set()
+            p_total = int(pub_rows[0][2]) if pub_rows else 0
             parent_items: list[WeightedConnectionRead] = []
-            for c_row, pub_ent in pub_rows:
-                if pub_ent.id in seen_pubs:
-                    continue
-                seen_pubs.add(pub_ent.id)
-                sc = evaluate_connection_freshness(db_obj, c_row, pub_ent)
+            for c_row, pub_ent, _cnt in pub_rows:
+                eff_at, is_ongoing, eff_freshness, eff_weight = (
+                    _persisted_connection_meta(c_row, pub_ent)
+                )
                 parent_items.append(
                     WeightedConnectionRead(
                         id=c_row.id,
@@ -1320,16 +1467,14 @@ async def _list_entity_connections_paginated_once(
                         counterpart_source_updated_at=pub_ent.source_updated_at,
                         start_time=c_row.start_time,
                         end_time=c_row.end_time,
-                        effective_at=sc.effective_at,
-                        freshness=round(float(c_row.freshness or sc.freshness), 4),
-                        weight=round(float(c_row.weight or sc.weight), 4),
-                        is_ongoing=sc.is_ongoing,
+                        effective_at=eff_at,
+                        freshness=eff_freshness,
+                        weight=eff_weight,
+                        is_ongoing=is_ongoing,
                     )
                 )
-            grouped_parent = group_article_mentions(parent_items)
-            p_total = len(grouped_parent)
             return PaginatedResponse(
-                items=grouped_parent[offset : offset + page_size],
+                items=parent_items,
                 total=p_total,
                 page=page,
                 page_size=page_size,
@@ -1358,28 +1503,21 @@ async def _list_entity_connections_paginated_once(
         ).first()
         use_precomputed_smart_rank = has_smart is not None
 
-    use_smart_event_sort = (
-        entity_type == EntityType.person
-        and counterpart_type == EntityType.event
-        and event_sort == "smart"
-        and not use_precomputed_smart_rank
-        and offset < 180
-    )
     use_recent_event_sort = (
         entity_type == EntityType.person
         and counterpart_type == EntityType.event
         and event_sort == "recent"
     )
+    # Person->Event listings collapse child sub-events under any attached parent Storyline
+    # directly inside SQL so OFFSET/LIMIT and COUNT(*) are 100% exact without Python filtering.
+    collapse_person_subevents = (
+        entity_type == EntityType.person and counterpart_type == EntityType.event
+    )
+    if collapse_person_subevents:
+        use_denorm_fast_path = False
 
-    if use_article_grouping:
-        fetch_offset = 0
-        fetch_limit = min(max(top_cap * 3, 80), 250)
-    elif use_smart_event_sort:
-        fetch_offset = 0
-        fetch_limit = min(max(top_cap * 2, 45), 180)
-    else:
-        fetch_offset = offset
-        fetch_limit = page_size
+    fetch_offset = offset
+    fetch_limit = page_size
     fetch_top_cap = fetch_offset + fetch_limit
 
     if use_denorm_fast_path:
@@ -1597,6 +1735,7 @@ async def _list_entity_connections_paginated_once(
             col(Connection.target_id).label("cp_id"),
             col(Connection.weight).label("weight"),
             col(Connection.freshness).label("freshness"),
+            col(Connection.smart_rank_score).label("smart_score"),
             col(Connection.start_time).label("start_time"),
             col(Connection.end_time).label("end_time"),
         ).where(col(Connection.source_id) == entity_id)
@@ -1606,45 +1745,53 @@ async def _list_entity_connections_paginated_once(
             col(Connection.source_id).label("cp_id"),
             col(Connection.weight).label("weight"),
             col(Connection.freshness).label("freshness"),
+            col(Connection.smart_rank_score).label("smart_score"),
             col(Connection.start_time).label("start_time"),
             col(Connection.end_time).label("end_time"),
         ).where(col(Connection.target_id) == entity_id)
 
-        edge_subq = union_all(outgoing, incoming).subquery()
+        if can_out and not can_in:
+            edge_subq = outgoing.subquery()
+        elif can_in and not can_out:
+            edge_subq = incoming.subquery()
+        else:
+            edge_subq = union_all(outgoing, incoming).subquery()
 
+        cp_where_conds: list[Any] = []
         if counterpart_type is None:
-            count_stmt = (
-                sa_select(func.count())
-                .select_from(edge_subq)
-                .join(Entity, col(Entity.id) == edge_subq.c.cp_id)
-                .where(
-                    or_(
-                        col(Entity.type) != EntityType.publication,
-                        col(Entity.media_hidden) == False,
-                    )
+            cp_where_conds.append(
+                or_(
+                    col(Entity.type) != EntityType.publication,
+                    col(Entity.media_hidden) == False,
                 )
             )
         elif counterpart_type == EntityType.publication:
-            count_stmt = (
-                sa_select(func.count())
-                .select_from(edge_subq)
-                .join(Entity, col(Entity.id) == edge_subq.c.cp_id)
-                .where(
-                    and_(
-                        col(Entity.type) == EntityType.publication,
-                        col(Entity.media_hidden) == False,
-                    )
+            cp_where_conds.append(
+                and_(
+                    col(Entity.type) == EntityType.publication,
+                    col(Entity.media_hidden) == False,
                 )
             )
         else:
-            count_stmt = (
-                sa_select(func.count())
-                .select_from(edge_subq)
-                .join(Entity, col(Entity.id) == edge_subq.c.cp_id)
-                .where(col(Entity.type) == counterpart_type)
+            cp_where_conds.append(col(Entity.type) == counterpart_type)
+
+        if collapse_person_subevents:
+            parent_conn_alias = aliased(Connection)
+            cp_where_conds.append(
+                or_(
+                    col(Entity.parent_event_id).is_(None),
+                    ~sa_select(col(parent_conn_alias.id))
+                    .where(
+                        and_(
+                            col(parent_conn_alias.source_id) == entity_id,
+                            col(parent_conn_alias.target_id)
+                            == col(Entity.parent_event_id),
+                        )
+                    )
+                    .exists(),
+                )
             )
-        total = int((await session.execute(count_stmt)).scalar_one())
-        total_pages = max(1, math.ceil(total / page_size))
+        cp_clause = and_(*cp_where_conds)
 
         recency_expr = func.coalesce(
             edge_subq.c.end_time,
@@ -1653,52 +1800,61 @@ async def _list_entity_connections_paginated_once(
             col(Entity.published_at),
             col(Entity.occurred_at),
         )
+        page_order: list[Any] = (
+            [
+                edge_subq.c.smart_score.desc(),
+                recency_expr.desc().nulls_last(),
+                edge_subq.c.weight.desc(),
+                edge_subq.c.conn_id.desc(),
+            ]
+            if use_precomputed_smart_rank
+            else (
+                [
+                    recency_expr.desc().nulls_last(),
+                    edge_subq.c.weight.desc(),
+                    edge_subq.c.freshness.desc(),
+                    col(Entity.name).asc(),
+                    edge_subq.c.conn_id.desc(),
+                ]
+                if use_recent_event_sort
+                else [
+                    edge_subq.c.weight.desc(),
+                    edge_subq.c.freshness.desc(),
+                    recency_expr.desc().nulls_last(),
+                    col(Entity.name).asc(),
+                    edge_subq.c.conn_id.desc(),
+                ]
+            )
+        )
         id_page_stmt = (
-            sa_select(edge_subq.c.conn_id, Entity)
+            sa_select(
+                edge_subq.c.conn_id,
+                Entity,
+                func.count().over().label("total_cnt"),
+            )
             .select_from(edge_subq)
             .join(Entity, col(Entity.id) == edge_subq.c.cp_id)
-        )
-        if counterpart_type == EntityType.publication:
-            id_page_stmt = id_page_stmt.where(
-                and_(
-                    col(Entity.type) == EntityType.publication,
-                    col(Entity.media_hidden) == False,
-                )
-            )
-        elif counterpart_type is not None:
-            id_page_stmt = id_page_stmt.where(col(Entity.type) == counterpart_type)
-        else:
-            id_page_stmt = id_page_stmt.where(
-                or_(
-                    col(Entity.type) != EntityType.publication,
-                    col(Entity.media_hidden) == False,
-                )
-            )
-        id_page_stmt = (
-            id_page_stmt.order_by(
-                *(
-                    [
-                        recency_expr.desc().nulls_last(),
-                        edge_subq.c.weight.desc(),
-                        edge_subq.c.freshness.desc(),
-                        col(Entity.name).asc(),
-                        edge_subq.c.conn_id.desc(),
-                    ]
-                    if use_recent_event_sort
-                    else [
-                        edge_subq.c.weight.desc(),
-                        edge_subq.c.freshness.desc(),
-                        recency_expr.desc().nulls_last(),
-                        col(Entity.name).asc(),
-                        edge_subq.c.conn_id.desc(),
-                    ]
-                )
-            )
+            .where(cp_clause)
+            .order_by(*page_order)
             .offset(fetch_offset)
             .limit(fetch_limit)
         )
 
         ranked_rows = list((await session.execute(id_page_stmt)).all())
+        if ranked_rows:
+            total = int(ranked_rows[0][2])
+        elif page == 1:
+            total = 0
+        else:
+            count_stmt = (
+                sa_select(func.count())
+                .select_from(edge_subq)
+                .join(Entity, col(Entity.id) == edge_subq.c.cp_id)
+                .where(cp_clause)
+            )
+            total = int((await session.execute(count_stmt)).scalar_one())
+        total_pages = max(1, math.ceil(total / page_size))
+
         page_rows = []
         if ranked_rows:
             win_conn_ids = list({r[0] for r in ranked_rows})
@@ -1710,7 +1866,7 @@ async def _list_entity_connections_paginated_once(
                     )
                 ).all()
             }
-            for cid, cp_obj in ranked_rows:
+            for cid, cp_obj, _tot in ranked_rows:
                 c_obj = conns_by_id.get(cid)
                 if c_obj is not None:
                     page_rows.append((c_obj, cp_obj))
@@ -1718,26 +1874,15 @@ async def _list_entity_connections_paginated_once(
     sources_by_target: dict[uuid.UUID, list[SourceReferenceRead]] = {}
     if include_sources and page_rows:
         target_ids = list({c.id for c, _ in page_rows} | {cp.id for _, cp in page_rows})
-        rel_srcs = (
-            await session.exec(
-                select(SourceReference)
-                .where(col(SourceReference.target_id).in_(target_ids))
-                .order_by(col(SourceReference.source_name), col(SourceReference.url))
-            )
-        ).all()
-        for src in rel_srcs:
-            sources_by_target.setdefault(src.target_id, []).append(
-                SourceReferenceRead.model_validate(src)
-            )
+        sources_by_target = await _fetch_bounded_sources_by_target(
+            session, target_ids, max_per_target=6
+        )
 
     items: list[WeightedConnectionRead] = []
     for c, cp_ent in page_rows:
-        score = evaluate_connection_freshness(db_obj, c, cp_ent)
-        use_persisted = c.weight_updated_at is not None and c.weight > 0.0
-        eff_freshness = (
-            round(float(c.freshness), 4) if use_persisted else score.freshness
+        eff_at, is_ongoing, eff_freshness, eff_weight = _persisted_connection_meta(
+            c, cp_ent
         )
-        eff_weight = round(float(c.weight), 4) if use_persisted else score.weight
         cp_type_key = str(getattr(cp_ent.type, "value", cp_ent.type))
 
         merged_sources: list[SourceReferenceRead] = []
@@ -1750,6 +1895,8 @@ async def _list_entity_connections_paginated_once(
                 if src_read.url not in seen_urls:
                     seen_urls.add(src_read.url)
                     merged_sources.append(src_read)
+                    if len(merged_sources) >= 6:
+                        break
 
         cp_name, cp_desc = resolve_entity_locale(
             cp_ent.name, cp_ent.description, cp_ent.i18n_json, lang
@@ -1779,43 +1926,13 @@ async def _list_entity_connections_paginated_once(
                 counterpart_subevent_count=cp_ent.subevent_count,
                 start_time=c.start_time,
                 end_time=c.end_time,
-                effective_at=score.effective_at,
+                effective_at=eff_at,
                 freshness=eff_freshness,
                 weight=eff_weight,
-                is_ongoing=score.is_ongoing,
-                sources=merged_sources[:6],
+                is_ongoing=is_ongoing,
+                sources=merged_sources,
             )
         )
-
-    if entity_type == EntityType.person and counterpart_type == EntityType.event:
-        present_parent_ids = {
-            x.counterpart_id for x in items if x.counterpart_is_parent_event
-        }
-        if present_parent_ids:
-            items = [
-                x
-                for x in items
-                if not (
-                    x.counterpart_parent_event_id is not None
-                    and x.counterpart_parent_event_id in present_parent_ids
-                )
-            ]
-
-    if use_article_grouping:
-        raw_count = len(items)
-        grouped = group_article_mentions(items)
-        folded_dupes = raw_count - len(grouped)
-        if total <= fetch_limit:
-            total = len(grouped)
-        else:
-            total = max(len(grouped), total - folded_dupes)
-        total_pages = max(1, math.ceil(total / page_size))
-        items = grouped[offset : offset + page_size]
-    elif use_smart_event_sort:
-        ranked = rank_person_events_smart(items, sort_mode="smart")
-        items = ranked[offset : offset + page_size]
-    elif use_recent_event_sort:
-        items = rank_person_events_smart(items, sort_mode="recent")
 
     return PaginatedResponse(
         items=items,

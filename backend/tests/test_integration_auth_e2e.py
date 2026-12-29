@@ -1,4 +1,4 @@
-"""Full authenticated end-to-end integration test across Auth, RBAC, Media Reliability, Quality & Public Feed."""
+"""End-to-end authenticated test across Auth, RBAC, Admin Moderation, Precomputed Feed & Public Read."""
 
 from datetime import UTC, datetime, timedelta
 
@@ -14,14 +14,13 @@ from app.services.security import CSRF_HEADER_NAME, hash_password
 pytestmark = pytest.mark.asyncio
 
 
-async def test_end_to_end_authenticated_moderation_media_weighting_and_public_feed(
+async def test_end_to_end_authenticated_moderation_and_public_feed(
     anon_client: AsyncClient,
     db_session: AsyncSession,
 ) -> None:
-    """Exercise full app flow: Admin login -> media rating -> source-weighted ranking -> quality check -> member RBAC -> public feed."""
+    """Exercise full thin-API flow: Admin login -> bio edit -> public precomputed feed -> member RBAC."""
     now = datetime.now(UTC).replace(tzinfo=None)
 
-    # 1. Seed bootstrap admin & sample Polish political entities + two competing news sources
     admin = User(
         name="Caatch Admin",
         email="admin@example.com",
@@ -37,6 +36,8 @@ async def test_end_to_end_authenticated_moderation_media_weighting_and_public_fe
         country_code="PL",
         country_name="Poland",
         occurred_at=datetime(1949, 6, 18),
+        relevance_score=42.0,
+        connection_count=3,
         ingested_at=now,
     )
     pis = Entity(
@@ -59,37 +60,50 @@ async def test_end_to_end_authenticated_moderation_media_weighting_and_public_fe
         occurred_at=now - timedelta(hours=3),
         ingested_at=now,
     )
-    pub_reuters = Entity(
-        type=EntityType.publication,
-        name="Reuters: Warsaw Parliamentary Debate",
-        url="https://www.reuters.com/world/europe/warsaw-debate",
-        publisher="Reuters",
-        published_at=now - timedelta(hours=2),
-        ingested_at=now,
-    )
-    pub_tabloid = Entity(
-        type=EntityType.publication,
-        name="Daily Mail: Rumor",
-        url="https://www.dailymail.co.uk/news/rumor",
-        publisher="Daily Mail",
-        published_at=now - timedelta(hours=2),
-        ingested_at=now,
-    )
-    for ent in (kaczynski, pis, ev_reliable, ev_tabloid, pub_reuters, pub_tabloid):
+    for ent in (kaczynski, pis, ev_reliable, ev_tabloid):
         db_session.add(ent)
     await db_session.flush()
 
-    for src, dst, lbl in [
-        (kaczynski.id, pis.id, ConnectionLabel.MEMBER_OF),
-        (kaczynski.id, ev_reliable.id, ConnectionLabel.ATTENDED),
-        (kaczynski.id, ev_tabloid.id, ConnectionLabel.ATTENDED),
-        (pub_reuters.id, ev_reliable.id, ConnectionLabel.MENTIONS),
-        (pub_tabloid.id, ev_tabloid.id, ConnectionLabel.MENTIONS),
-    ]:
-        db_session.add(Connection(source_id=src, target_id=dst, label=lbl))
+    # Precomputed link weights/freshness written by batch `caatch-graph-maintenance` CronJob
+    db_session.add_all(
+        [
+            Connection(
+                source_id=kaczynski.id,
+                target_id=pis.id,
+                source_type="person",
+                target_type="organization",
+                label=ConnectionLabel.MEMBER_OF,
+                weight=0.65,
+                freshness=0.42,
+                weight_updated_at=now,
+            ),
+            Connection(
+                source_id=kaczynski.id,
+                target_id=ev_reliable.id,
+                source_type="person",
+                target_type="event",
+                label=ConnectionLabel.ATTENDED,
+                weight=2.4,
+                freshness=0.92,
+                smart_rank_score=2.2,
+                weight_updated_at=now,
+            ),
+            Connection(
+                source_id=kaczynski.id,
+                target_id=ev_tabloid.id,
+                source_type="person",
+                target_type="event",
+                label=ConnectionLabel.ATTENDED,
+                weight=0.7,
+                freshness=0.50,
+                smart_rank_score=0.6,
+                weight_updated_at=now,
+            ),
+        ]
+    )
     await db_session.commit()
 
-    # 2. Admin signs in via cookie + CSRF
+    # 1. Admin signs in via cookie + CSRF
     login = await anon_client.post(
         "/api/auth/login",
         json={"email": "admin@example.com", "password": "TestAdminFixture99"},
@@ -97,15 +111,7 @@ async def test_end_to_end_authenticated_moderation_media_weighting_and_public_fe
     assert login.status_code == 200
     csrf_hdr = {CSRF_HEADER_NAME: login.json()["csrf_token"]}
 
-    # 3. Batch media_enrichment & refresh_weights jobs (Reuters=0.96 high vs Daily Mail=0.42 low)
-    from app.batch_jobs import run_batch_job
-
-    seed = await run_batch_job(db_session, "media_enrichment")
-    assert seed["publications_matched"] == 2
-
-    await run_batch_job(db_session, "refresh_weights")
-
-    # 4. Admin curates Jarosław Kaczyński's placeholder biography (locking origin='manual')
+    # 2. Admin curates Jarosław Kaczyński's placeholder biography (locking origin='manual')
     patch_bio = await anon_client.patch(
         f"/api/admin/entities/{kaczynski.id}",
         json={
@@ -116,11 +122,7 @@ async def test_end_to_end_authenticated_moderation_media_weighting_and_public_fe
     assert patch_bio.status_code == 200
     assert patch_bio.json()["origin"] == "manual"
 
-    # 5. Batch 13-check quality evaluation job
-    qc = await run_batch_job(db_session, "quality_check")
-    assert len(qc["checks"]) == 13
-
-    # 6. Public People Feed returns Jarosław Kaczyński with reliable event ranked ABOVE tabloid event!
+    # 3. Public People Feed reads precomputed scores & returns reliable event ranked first
     feed = await anon_client.get(
         "/api/persons",
         params={
@@ -141,10 +143,9 @@ async def test_end_to_end_authenticated_moderation_media_weighting_and_public_fe
     assert jk["description"].startswith("Polish politician")
     assert len(jk["top_connections"]) == 2
     assert jk["top_connections"][0]["counterpart_name"] == "Warsaw Parliamentary Debate"
-    assert jk["top_connections"][0]["freshness"] > jk["top_connections"][1]["freshness"]
     assert jk["top_connections"][0]["weight"] > jk["top_connections"][1]["weight"]
 
-    # 7. Admin signs out; regular user registers and is blocked (403) from /api/admin/*
+    # 4. Admin signs out; regular user registers and is blocked (403) from /api/admin/*
     await anon_client.post("/api/auth/logout", headers=csrf_hdr)
     reg = await anon_client.post(
         "/api/auth/register",

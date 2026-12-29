@@ -1,12 +1,18 @@
-"""Unit tests for structured ECS JSON logging, request tracing, and pipeline telemetry."""
+"""Unit tests for non-blocking structured ECS JSON logging, request tracing, and audit telemetry."""
 
 import json
 import logging
+import queue
 
 import pytest
 from httpx import AsyncClient
 
-from app.observability import ECSJsonFormatter, log_pipeline_event
+from app.observability import (
+    ECSJsonFormatter,
+    _NonBlockingQueueHandler,
+    log_admin_event,
+    log_db_retry,
+)
 
 
 def test_ecs_json_formatter_outputs_structured_fields() -> None:
@@ -29,6 +35,27 @@ def test_ecs_json_formatter_outputs_structured_fields() -> None:
     assert parsed["service"]["name"] == "backend"
     assert parsed["latency_ms"] == 12.5
     assert "@timestamp" in parsed
+
+
+def test_non_blocking_queue_handler_never_blocks_on_overflow() -> None:
+    q: queue.Queue[logging.LogRecord] = queue.Queue(maxsize=2)
+    handler = _NonBlockingQueueHandler(q)
+    for idx in range(5):
+        handler.emit(
+            logging.LogRecord(
+                name="caatch.test",
+                level=logging.INFO,
+                pathname="test.py",
+                lineno=1,
+                msg=f"msg-{idx}",
+                args=(),
+                exc_info=None,
+            )
+        )
+    # Bounded at maxsize=2, drops oldest records instead of blocking
+    drained = [q.get_nowait().getMessage(), q.get_nowait().getMessage()]
+    assert drained == ["msg-3", "msg-4"]
+    assert q.empty()
 
 
 @pytest.mark.asyncio
@@ -67,7 +94,7 @@ async def test_observability_middleware_attaches_request_id_and_logs_request(
         logger.propagate = prev_propagate
 
 
-def test_log_pipeline_event_emits_structured_pipeline_metrics(
+def test_admin_and_db_retry_structured_audit_logs(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     logger = logging.getLogger("caatch")
@@ -75,14 +102,30 @@ def test_log_pipeline_event_emits_structured_pipeline_metrics(
     logger.propagate = True
     try:
         with caplog.at_level(logging.INFO, logger="caatch"):
-            log_pipeline_event(
-                "deduplicate",
-                stats={"entities_merged": 12, "duration_ms": 48.2},
+            log_admin_event(
+                "geo_scope_updated",
+                actor_email="admin@caatch.app",
+                actor_role="admin",
+                target="EU",
+                details={"country_count": 27},
             )
-        rec = caplog.records[-1]
-        pipe = getattr(rec, "pipeline", {})
-        assert pipe["name"] == "deduplicate"
-        assert pipe["duration_ms"] == 48.2
-        assert pipe["stats"]["entities_merged"] == 12
+            log_db_retry(
+                attempt=1,
+                max_attempts=3,
+                delay_seconds=0.12,
+                error="40001 restart transaction",
+            )
+        admin_rec = next(
+            r
+            for r in caplog.records
+            if getattr(r, "event", {}).get("kind") == "admin_audit"
+        )
+        assert getattr(admin_rec, "admin", {})["target"] == "EU"
+        retry_rec = next(
+            r
+            for r in caplog.records
+            if getattr(r, "event", {}).get("kind") == "db_retry"
+        )
+        assert getattr(retry_rec, "db", {})["attempt"] == 1
     finally:
         logger.propagate = prev_propagate

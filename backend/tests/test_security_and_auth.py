@@ -1,50 +1,20 @@
-"""Thorough security, authentication, RBAC, CSRF, lockout, rate-limit, and source-reliability tests."""
-
-from datetime import UTC, datetime, timedelta
+"""Thorough security, authentication, RBAC, CSRF, lockout, and rate-limit tests."""
 
 import pytest
 from httpx import AsyncClient
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.models.connection import Connection, ConnectionLabel
-from app.models.entity import Entity, EntityType
 from app.models.user import User, UserRole
-from app.services.freshness import evaluate_connection_freshness
 from app.services.security import (
     ACCESS_COOKIE_NAME,
     CSRF_COOKIE_NAME,
     CSRF_HEADER_NAME,
     create_access_token,
     hash_password,
-    reset_rate_limits,
+    rate_limiter,
 )
 
 pytestmark = pytest.mark.asyncio
-
-
-async def test_source_reliability_scales_both_freshness_and_weight() -> None:
-    """Lower-reliability media sources must yield lower freshness AND lower weight."""
-    now = datetime.now(UTC).replace(tzinfo=None)
-    person = Entity(type=EntityType.person, name="Donald Tusk")
-    event = Entity(
-        type=EntityType.event,
-        name="EU Summit",
-        occurred_at=now - timedelta(hours=4),
-    )
-    conn = Connection(
-        source_id=person.id,
-        target_id=event.id,
-        label=ConnectionLabel.ATTENDED,
-    )
-
-    high_score = evaluate_connection_freshness(
-        person, conn, event, now=now, source_count=2, avg_reliability=0.95
-    )
-    low_score = evaluate_connection_freshness(
-        person, conn, event, now=now, source_count=2, avg_reliability=0.35
-    )
-    assert high_score.freshness > low_score.freshness
-    assert high_score.weight > low_score.weight * 1.8
 
 
 async def test_registration_privilege_escalation_blocked_and_password_policy(
@@ -129,7 +99,7 @@ async def test_rbac_matrix_for_anon_user_moderator_and_admin(
 
     # 1. Anonymous user -> 401 on admin, read-only pipeline telemetry, and user directory
     assert (await anon_client.get("/api/admin/overview")).status_code == 401
-    assert (await anon_client.get("/api/admin/hitl-queue")).status_code == 401
+    assert (await anon_client.get("/api/admin/missing-bios")).status_code == 401
     assert (await anon_client.get("/api/system/pipelines/catalog")).status_code == 401
     assert (await anon_client.get("/api/users")).status_code == 401
 
@@ -139,20 +109,20 @@ async def test_rbac_matrix_for_anon_user_moderator_and_admin(
         await anon_client.get("/api/admin/overview", headers=member_hdr)
     ).status_code == 403
     assert (
-        await anon_client.get("/api/admin/hitl-queue", headers=member_hdr)
+        await anon_client.get("/api/admin/missing-bios", headers=member_hdr)
     ).status_code == 403
     assert (
         await anon_client.get("/api/system/pipelines/catalog", headers=member_hdr)
     ).status_code == 403
     assert (await anon_client.get("/api/users", headers=member_hdr)).status_code == 403
 
-    # 3. Moderator -> 200 on Data Quality, HITL queues & read-only pipeline status, 403 on user mgmt
+    # 3. Moderator -> 200 on Data Quality, Missing Bios & read-only pipeline status, 403 on user mgmt
     mod_hdr = {"Authorization": f"Bearer {create_access_token(u_mod)}"}
     assert (
         await anon_client.get("/api/admin/overview", headers=mod_hdr)
     ).status_code == 200
     assert (
-        await anon_client.get("/api/admin/hitl-queue", headers=mod_hdr)
+        await anon_client.get("/api/admin/missing-bios", headers=mod_hdr)
     ).status_code == 200
     assert (
         await anon_client.get("/api/system/pipelines/catalog", headers=mod_hdr)
@@ -274,7 +244,7 @@ async def test_csrf_protection_token_revocation_tampered_jwt_and_lockout(
     assert new_csrf  # non-empty
 
     # 5 failed logins trigger 423 account lockout
-    reset_rate_limits()
+    rate_limiter.clear()
     for _ in range(5):
         r = await anon_client.post(
             "/api/auth/login",
@@ -289,7 +259,7 @@ async def test_csrf_protection_token_revocation_tampered_jwt_and_lockout(
 
 
 async def test_login_rate_limiting_returns_429(anon_client: AsyncClient) -> None:
-    reset_rate_limits()
+    rate_limiter.clear()
     for _ in range(15):
         r = await anon_client.post(
             "/api/auth/login",
@@ -423,41 +393,36 @@ async def test_editorial_feedback_rbac_and_pipeline_readonly_for_moderators(
     mod_hdr = {"Authorization": f"Bearer {create_access_token(u_mod)}"}
     admin_hdr = {"Authorization": f"Bearer {create_access_token(u_admin)}"}
 
-    # Member & anon blocked from feedback
-    assert (await anon_client.get("/api/admin/feedback")).status_code == 401
+    # Dead written-feedback & legacy hitl-queue routes are removed
     assert (
-        await anon_client.post(
-            "/api/admin/feedback",
-            json={"category": "data_quality", "message": "Should be blocked"},
+        await anon_client.get("/api/admin/feedback", headers=admin_hdr)
+    ).status_code == 404
+    assert (
+        await anon_client.get("/api/admin/hitl-queue", headers=admin_hdr)
+    ).status_code == 404
+
+    # Member & anon blocked from DB-backed admin reference config endpoints
+    assert (await anon_client.get("/api/admin/geo-scopes")).status_code == 401
+    assert (
+        await anon_client.put(
+            "/api/admin/geo-scopes",
+            json={
+                "scope_key": "NORDICS",
+                "label": "Nordics",
+                "countries": ["SE", "NO"],
+            },
             headers=member_hdr,
         )
     ).status_code == 403
 
-    # Moderator submits editorial feedback
-    created = await anon_client.post(
-        "/api/admin/feedback",
-        json={
-            "category": "event_grouping",
-            "target_name": "US strikes on Cuba",
-            "message": "Group these regional reaction sub-events under the parent event.",
-        },
+    # Moderator & admin can read/update geo-scopes & weight-policies in DB
+    saved_scope = await anon_client.put(
+        "/api/admin/geo-scopes",
+        json={"scope_key": "NORDICS", "label": "Nordics", "countries": ["SE", "NO"]},
         headers=mod_hdr,
     )
-    assert created.status_code == 201
-    fb = created.json()
-    assert fb["author_email"] == "fb-mod@example.com"
-    assert fb["author_role"] == "moderator"
-    assert fb["status"] == "open"
-
-    # Admin resolves it
-    resolved = await anon_client.patch(
-        f"/api/admin/feedback/{fb['id']}",
-        json={"status": "resolved"},
-        headers=admin_hdr,
-    )
-    assert resolved.status_code == 200
-    assert resolved.json()["status"] == "resolved"
-    assert resolved.json()["resolved_by_email"] == "fb-admin@example.com"
+    assert saved_scope.status_code == 200
+    assert saved_scope.json()["scope"]["human_verified"] is True
 
     # Moderator can read pipeline runs status; compute trigger endpoints are removed (K8s CronJobs only)
     assert (
@@ -491,7 +456,7 @@ async def test_security_headers_request_id_sanitization_and_password_change_rate
     assert resp.headers["x-permitted-cross-domain-policies"] == "none"
 
     # Change-password rate limit enforces 429 after 10 bad attempts
-    reset_rate_limits()
+    rate_limiter.clear()
     reg = await anon_client.post(
         "/api/auth/register",
         json={

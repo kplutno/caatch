@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "kibana_version": "8.17.4",
   "index_template": {
     "priority": 200,
@@ -58,6 +58,7 @@
         "pipeline": {
           "properties": {
             "name": { "type": "keyword" },
+            "stage": { "type": "keyword" },
             "run_id": { "type": "keyword" },
             "status": { "type": "keyword" },
             "duration_ms": { "type": "float" }
@@ -226,7 +227,7 @@
     },
     {
       "id": "caatch-vis-pipelines-{env}",
-      "title": "[{ENV}] Pipeline & Precompute Runs (Count & Duration s)",
+      "title": "[{ENV}] Pipeline Runs (Count & Duration s)",
       "type": "table",
       "query": "event.kind : \"pipeline_run\"",
       "aggs": [
@@ -243,7 +244,7 @@
     },
     {
       "id": "caatch-vis-pipeline-timeline-{env}",
-      "title": "[{ENV}] Pipeline & Precompute Duration Over Time (s)",
+      "title": "[{ENV}] Pipeline Duration Over Time (s)",
       "type": "histogram",
       "query": "event.kind : \"pipeline_run\"",
       "aggs": [
@@ -256,6 +257,66 @@
         "addTooltip": true,
         "addLegend": true,
         "legendPosition": "right"
+      }
+    },
+    {
+      "id": "caatch-vis-pipeline-outcomes-{env}",
+      "title": "[{ENV}] Pipeline Runs by Outcome (Succeeded vs Failed)",
+      "type": "histogram",
+      "query": "event.kind : \"pipeline_run\"",
+      "aggs": [
+        { "id": "1", "enabled": true, "type": "count", "schema": "metric", "params": { "customLabel": "Runs" } },
+        { "id": "2", "enabled": true, "type": "date_histogram", "schema": "segment", "params": { "field": "@timestamp", "interval": "auto" } },
+        { "id": "3", "enabled": true, "type": "terms", "schema": "group", "params": { "field": "pipeline.status", "size": 5, "order": "desc", "orderBy": "1" } }
+      ],
+      "params": {
+        "type": "histogram",
+        "addTooltip": true,
+        "addLegend": true,
+        "legendPosition": "right",
+        "seriesParams": [
+          {
+            "show": true,
+            "type": "histogram",
+            "mode": "stacked",
+            "data": { "label": "Runs", "id": "1" },
+            "valueAxis": "ValueAxis-1"
+          }
+        ]
+      }
+    },
+    {
+      "id": "caatch-vis-failed-pipelines-{env}",
+      "title": "[{ENV}] Failed Pipeline Runs by Pipeline & Error Type",
+      "type": "table",
+      "query": "event.kind : \"pipeline_run\" and (pipeline.status : \"failed\" or event.outcome : \"failure\" or level : \"ERROR\")",
+      "aggs": [
+        { "id": "1", "enabled": true, "type": "count", "schema": "metric", "params": { "customLabel": "Failures" } },
+        { "id": "2", "enabled": true, "type": "max", "schema": "metric", "params": { "field": "pipeline.duration_s", "customLabel": "Max Duration (s)" } },
+        { "id": "3", "enabled": true, "type": "terms", "schema": "bucket", "params": { "field": "pipeline.name", "size": 15, "order": "desc", "orderBy": "1", "customLabel": "Pipeline" } },
+        { "id": "4", "enabled": true, "type": "terms", "schema": "bucket", "params": { "field": "error.type", "size": 10, "order": "desc", "orderBy": "1", "customLabel": "Error Type" } }
+      ],
+      "params": {
+        "perPage": 12,
+        "showPartialRows": false,
+        "showTotal": true
+      }
+    },
+    {
+      "id": "caatch-vis-latest-pipeline-runs-{env}",
+      "title": "[{ENV}] Latest Pipeline Runs by Run ID",
+      "type": "table",
+      "query": "event.kind : \"pipeline_run\"",
+      "aggs": [
+        { "id": "1", "enabled": true, "type": "max", "schema": "metric", "params": { "field": "pipeline.duration_s", "customLabel": "Duration (s)" } },
+        { "id": "2", "enabled": true, "type": "terms", "schema": "bucket", "params": { "field": "pipeline.run_id", "size": 25, "order": "desc", "orderBy": "_key", "customLabel": "Run ID" } },
+        { "id": "3", "enabled": true, "type": "terms", "schema": "bucket", "params": { "field": "pipeline.name", "size": 5, "order": "desc", "orderBy": "1", "customLabel": "Pipeline" } },
+        { "id": "4", "enabled": true, "type": "terms", "schema": "bucket", "params": { "field": "pipeline.status", "size": 3, "order": "desc", "orderBy": "1", "customLabel": "Status" } }
+      ],
+      "params": {
+        "perPage": 15,
+        "showPartialRows": false,
+        "showTotal": false
       }
     },
     {
@@ -315,23 +376,29 @@
       "columns": ["level", "service.name", "http.route", "http.status_code", "latency_s", "pipeline.name", "message"]
     },
     {
+      "id": "caatch-search-latest-pipeline-runs-{env}",
+      "title": "[{ENV}] Latest Pipeline Runs",
+      "query": "event.kind : \"pipeline_run\"",
+      "columns": ["pipeline.name", "pipeline.status", "pipeline.run_id", "pipeline.duration_s", "error.type", "error.message", "message"]
+    },
+    {
       "id": "caatch-search-pipeline-logs-{env}",
-      "title": "[{ENV}] Recent Pipeline & Precompute Runs",
-      "query": "event.kind : \"pipeline_run\" or service.name : \"ingestion\"",
-      "columns": ["level", "service.name", "pipeline.name", "pipeline.run_id", "pipeline.duration_s", "event.outcome", "message"]
+      "title": "[{ENV}] Per-Run Pipeline Logs (Filter by pipeline.run_id)",
+      "query": "service.name : \"pipelines\" or event.category : \"pipeline\"",
+      "columns": ["level", "pipeline.name", "pipeline.stage", "pipeline.run_id", "pipeline.status", "pipeline.duration_s", "error.type", "message"]
     },
     {
       "id": "caatch-search-pipeline-errors-{env}",
       "title": "[{ENV}] Failed Pipeline Runs & Stack Traces",
-      "query": "event.kind : \"pipeline_run\" and (event.outcome : \"failed\" or level : \"ERROR\")",
-      "columns": ["level", "service.name", "pipeline.name", "pipeline.run_id", "pipeline.duration_s", "error.type", "error.message"]
+      "query": "(event.kind : \"pipeline_run\" or service.name : \"pipelines\") and (pipeline.status : \"failed\" or event.outcome : \"failure\" or level : \"ERROR\")",
+      "columns": ["level", "service.name", "pipeline.name", "pipeline.stage", "pipeline.run_id", "pipeline.duration_s", "error.type", "error.message"]
     }
   ],
   "dashboards": [
     {
       "id": "caatch-observability-{env}",
       "title": "Caatch Observability ({ENV})",
-      "description": "Config-in-code unified observability dashboard: HTTP traffic, latency percentiles, slow routes, ingestion/precompute pipelines, data quality, graph size, security audits, and live structured logs.",
+      "description": "Config-in-code unified observability dashboard: HTTP traffic, latency percentiles, slow routes, latest & failed pipeline runs, data quality, graph size, security audits, and live structured logs.",
       "timeFrom": "now-24h",
       "timeTo": "now",
       "panels": [
@@ -339,25 +406,44 @@
         { "type": "visualization", "ref_id": "caatch-vis-latency-{env}", "grid": { "x": 24, "y": 0, "w": 24, "h": 12 } },
         { "type": "visualization", "ref_id": "caatch-vis-routes-{env}", "grid": { "x": 0, "y": 12, "w": 24, "h": 12 } },
         { "type": "visualization", "ref_id": "caatch-vis-services-{env}", "grid": { "x": 24, "y": 12, "w": 24, "h": 12 } },
-        { "type": "visualization", "ref_id": "caatch-vis-pipelines-{env}", "grid": { "x": 0, "y": 24, "w": 24, "h": 12 } },
-        { "type": "visualization", "ref_id": "caatch-vis-quality-{env}", "grid": { "x": 24, "y": 24, "w": 24, "h": 12 } },
-        { "type": "visualization", "ref_id": "caatch-vis-security-{env}", "grid": { "x": 0, "y": 36, "w": 32, "h": 11 } },
-        { "type": "visualization", "ref_id": "caatch-vis-graph-{env}", "grid": { "x": 32, "y": 36, "w": 16, "h": 11 } },
-        { "type": "search", "ref_id": "caatch-search-logs-{env}", "grid": { "x": 0, "y": 47, "w": 48, "h": 16 } }
+        { "type": "visualization", "ref_id": "caatch-vis-pipeline-outcomes-{env}", "grid": { "x": 0, "y": 24, "w": 24, "h": 12 } },
+        { "type": "visualization", "ref_id": "caatch-vis-failed-pipelines-{env}", "grid": { "x": 24, "y": 24, "w": 24, "h": 12 } },
+        { "type": "visualization", "ref_id": "caatch-vis-quality-{env}", "grid": { "x": 0, "y": 36, "w": 24, "h": 11 } },
+        { "type": "visualization", "ref_id": "caatch-vis-graph-{env}", "grid": { "x": 24, "y": 36, "w": 24, "h": 11 } },
+        { "type": "visualization", "ref_id": "caatch-vis-security-{env}", "grid": { "x": 0, "y": 47, "w": 48, "h": 11 } },
+        { "type": "search", "ref_id": "caatch-search-latest-pipeline-runs-{env}", "grid": { "x": 0, "y": 58, "w": 48, "h": 14 } },
+        { "type": "search", "ref_id": "caatch-search-logs-{env}", "grid": { "x": 0, "y": 72, "w": 48, "h": 16 } }
       ]
     },
     {
       "id": "caatch-pipelines-{env}",
       "title": "Caatch Pipelines & Ingestion ({ENV})",
-      "description": "Config-in-code pipeline telemetry dashboard: precompute embeddings, ingest-stream throughput, weight refreshes, quality checks, and graph inventory.",
+      "description": "Config-in-code pipeline telemetry dashboard: latest runs, succeeded vs failed runs, failure breakdown by error type, duration trends, quality scores, and graph inventory.",
       "timeFrom": "now-24h",
       "timeTo": "now",
       "panels": [
-        { "type": "visualization", "ref_id": "caatch-vis-pipelines-{env}", "grid": { "x": 0, "y": 0, "w": 24, "h": 12 } },
-        { "type": "visualization", "ref_id": "caatch-vis-pipeline-timeline-{env}", "grid": { "x": 24, "y": 0, "w": 24, "h": 12 } },
-        { "type": "visualization", "ref_id": "caatch-vis-quality-{env}", "grid": { "x": 0, "y": 12, "w": 30, "h": 11 } },
-        { "type": "visualization", "ref_id": "caatch-vis-graph-{env}", "grid": { "x": 30, "y": 12, "w": 18, "h": 11 } },
-        { "type": "search", "ref_id": "caatch-search-pipeline-logs-{env}", "grid": { "x": 0, "y": 23, "w": 48, "h": 16 } }
+        { "type": "visualization", "ref_id": "caatch-vis-pipeline-outcomes-{env}", "grid": { "x": 0, "y": 0, "w": 24, "h": 12 } },
+        { "type": "visualization", "ref_id": "caatch-vis-failed-pipelines-{env}", "grid": { "x": 24, "y": 0, "w": 24, "h": 12 } },
+        { "type": "visualization", "ref_id": "caatch-vis-pipelines-{env}", "grid": { "x": 0, "y": 12, "w": 24, "h": 12 } },
+        { "type": "visualization", "ref_id": "caatch-vis-pipeline-timeline-{env}", "grid": { "x": 24, "y": 12, "w": 24, "h": 12 } },
+        { "type": "visualization", "ref_id": "caatch-vis-quality-{env}", "grid": { "x": 0, "y": 24, "w": 30, "h": 11 } },
+        { "type": "visualization", "ref_id": "caatch-vis-graph-{env}", "grid": { "x": 30, "y": 24, "w": 18, "h": 11 } },
+        { "type": "search", "ref_id": "caatch-search-latest-pipeline-runs-{env}", "grid": { "x": 0, "y": 35, "w": 48, "h": 14 } },
+        { "type": "search", "ref_id": "caatch-search-pipeline-errors-{env}", "grid": { "x": 0, "y": 49, "w": 48, "h": 14 } }
+      ]
+    },
+    {
+      "id": "caatch-pipeline-run-logs-{env}",
+      "title": "Caatch Pipeline Run Logs ({ENV})",
+      "description": "Per-run pipeline log inspector & failure diagnostics: click any pipeline.run_id or filter by pipeline.name / pipeline.status to inspect every stage log and failure stack trace.",
+      "timeFrom": "now-24h",
+      "timeTo": "now",
+      "panels": [
+        { "type": "visualization", "ref_id": "caatch-vis-pipeline-outcomes-{env}", "grid": { "x": 0, "y": 0, "w": 24, "h": 11 } },
+        { "type": "visualization", "ref_id": "caatch-vis-failed-pipelines-{env}", "grid": { "x": 24, "y": 0, "w": 24, "h": 11 } },
+        { "type": "visualization", "ref_id": "caatch-vis-latest-pipeline-runs-{env}", "grid": { "x": 0, "y": 11, "w": 48, "h": 12 } },
+        { "type": "search", "ref_id": "caatch-search-pipeline-errors-{env}", "grid": { "x": 0, "y": 23, "w": 48, "h": 14 } },
+        { "type": "search", "ref_id": "caatch-search-pipeline-logs-{env}", "grid": { "x": 0, "y": 37, "w": 48, "h": 20 } }
       ]
     }
   ]

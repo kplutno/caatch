@@ -1,0 +1,46 @@
+[tool.poetry]
+name = "caatch-pipelines"
+version = "0.2.0"
+description = "Batch data ingestion, enrichment, embeddings, scoring, projections, and quality pipelines for Caatch"
+authors = []
+readme = "README.md"
+packages = [{include = "caatch_pipelines"}]
+
+[tool.poetry.scripts]
+caatch-pipelines = "caatch_pipelines.cli:main"
+
+[tool.poetry.dependencies]
+python = "^3.12"
+polars = "^1.30.0"
+httpx = "^0.29.0"
+pydantic = "^2.10.0"
+pyyaml = "^6.0.2"
+asyncpg = "^0.32.0"
+fastembed = "^0.10.0"
+sqlmodel = "^0.0.53"
+greenlet = "^3.5.6"
+sqlalchemy-cockroachdb = "^2.0.4"
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^9.2.0"
+pytest-asyncio = "^1.5.0"
+aiosqlite = "^0.22.1"
+ruff = "^0.17.8"
+mypy = "^2.5.0"
+types-pyyaml = "^6.0.12.20250402"
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B", "C4", "PIE", "SIM", "PERF", "PLC0415"]
+ignore = ["E501", "E712"]
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "."
+explicit_package_bases = true
+warn_unused_ignores = true
+warn_return_any = true
+ignore_missing_imports = true

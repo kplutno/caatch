@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api._entity_crud import (
+    PersonEventSort,
     SortOrder,
     create_typed_entity,
     delete_typed_entity,
@@ -20,9 +21,8 @@ from app.models.pagination import PaginatedResponse
 from app.models.person import PersonCreate, PersonRead, WeightedConnectionRead
 from app.models.similarity import SimilarPersonRead
 from app.models.user import User
-from app.services.event_ranking import PersonEventSort
 from app.services.security import require_moderator_or_admin
-from app.services.similarity_pipeline import get_similar_people
+from app.services.similar_read import get_similar_people
 
 router = APIRouter(prefix="/api/persons", tags=["persons"])
 
@@ -31,7 +31,7 @@ router = APIRouter(prefix="/api/persons", tags=["persons"])
 async def create_person(
     person: PersonCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
 ):
     return await create_typed_entity(session, EntityType.person, person)
 
@@ -216,7 +216,7 @@ async def update_person(
     person_id: uuid.UUID,
     person_data: PersonCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
 ):
     return await update_typed_entity(
         session, EntityType.person, person_id, person_data, "Person"
@@ -227,6 +227,6 @@ async def update_person(
 async def delete_person(
     person_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
 ):
     return await delete_typed_entity(session, EntityType.person, person_id, "Person")

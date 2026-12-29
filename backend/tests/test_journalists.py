@@ -1,10 +1,15 @@
 """Tests for Journalist modeling: main-feed exclusion, zero weight on article links, and classification."""
 
+import uuid
 from datetime import UTC, datetime
 
 import pytest
 from httpx import AsyncClient
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
+
+from app.models.connection import Connection
+from app.models.entity import Entity
 
 
 @pytest.mark.asyncio
@@ -80,11 +85,24 @@ async def test_journalist_excluded_from_main_feed_and_zero_weight_on_articles(
     )
     assert j_mention.status_code == 200
 
-    # Run full link weight batch job
-    from app.batch_jobs import run_batch_job
-
-    wr = await run_batch_job(db_session, "refresh_weights")
-    assert wr["links_processed"] >= 1
+    # Simulate batch-computed weights (journalist edges always carry 0.0 weight; politician gets >0)
+    for conn_row in (await db_session.exec(select(Connection))).all():
+        if (
+            str(conn_row.source_id) == journalist["id"]
+            or str(conn_row.target_id) == journalist["id"]
+        ):
+            conn_row.weight = 0.0
+            conn_row.freshness = 0.0
+        else:
+            conn_row.weight = 1.8
+            conn_row.freshness = 0.9
+        conn_row.weight_updated_at = now
+        db_session.add(conn_row)
+    pol_ent = await db_session.get(Entity, uuid.UUID(politician["id"]))
+    assert pol_ent is not None
+    pol_ent.relevance_score = 1.8
+    db_session.add(pol_ent)
+    await db_session.commit()
 
     # 1. Main feed (/api/persons default) MUST exclude journalists
     main_feed = (await client.get("/api/persons")).json()

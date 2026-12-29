@@ -11,7 +11,7 @@ import {
 } from '../lib/auth';
 
 type AdminTab = 'health' | 'feedback' | 'pipelines';
-type MediaVisibilityFilter = 'unrated' | 'visible' | 'filtered' | 'all';
+type MediaVisibilityFilter = 'visible' | 'filtered' | 'all';
 
 const CHECKS_PAGE_SIZE = 8;
 const BIOS_PAGE_SIZE = 8;
@@ -51,6 +51,7 @@ interface PipelineRunItem {
   error_message: string | null;
   error_traceback?: string | null;
   kibana_logs_url?: string | null;
+  kibana_dashboard_url?: string | null;
 }
 
 interface PipelineCatalogItem {
@@ -143,7 +144,9 @@ interface MediaOutletItem {
   leaning_score: number;
   reliability_tier: string;
   reliability_score: number;
+  is_visible?: boolean;
   is_filtered_out: boolean;
+  visibility_reason?: string;
   publication_count: number;
   human_verified: boolean;
   notes: string | null;
@@ -153,9 +156,9 @@ interface PaginatedMediaOutletsResponse {
   items: MediaOutletItem[];
   counts?: {
     all: number;
-    unrated: number;
     visible: number;
     filtered: number;
+    unrated?: number;
   };
   total: number;
   page: number;
@@ -170,11 +173,65 @@ const ADMIN_TABS: { id: AdminTab; label: string }[] = [
 ];
 
 const MEDIA_VISIBILITY_TABS: { id: MediaVisibilityFilter; label: string }[] = [
-  { id: 'unrated', label: 'Unrated (Hidden)' },
-  { id: 'visible', label: 'Shown in UI' },
+  { id: 'visible', label: 'Visible' },
   { id: 'filtered', label: 'Filtered out' },
   { id: 'all', label: 'All' },
 ];
+
+const VISIBILITY_COLUMN_INFO =
+  'Controls whether articles from this outlet appear in the public UI. When Visible, articles are shown; when Filtered out, articles are still ingested, weighted, and stored, but hidden from public pages.';
+
+function resolveOutletVisible(outlet: MediaOutletItem): boolean {
+  if (typeof outlet.is_visible === 'boolean') return outlet.is_visible;
+  return !outlet.is_filtered_out;
+}
+
+function resolveOutletVisibilityReason(outlet: MediaOutletItem): string {
+  if (outlet.visibility_reason) return outlet.visibility_reason;
+  const visible = resolveOutletVisible(outlet);
+  if (visible) {
+    if (outlet.human_verified) {
+      return outlet.reliability_tier === 'unrated'
+        ? 'Visible: manually enabled by a moderator (reliability not yet rated).'
+        : `Visible: rated ${outlet.reliability_tier} reliability and approved by a moderator.`;
+    }
+    return `Visible: curated ${outlet.reliability_tier}-reliability source shown in the public UI.`;
+  }
+  if (outlet.reliability_tier === 'unrated' && !outlet.human_verified) {
+    return 'Filtered out: unrated source (hidden by default until enabled or rated). Articles are still ingested and weighted.';
+  }
+  if (outlet.human_verified) {
+    return 'Filtered out: manually hidden by a moderator. Articles are still ingested, weighted, and stored.';
+  }
+  return 'Filtered out: excluded from public UI display (articles remain stored and weighted).';
+}
+
+function InfoTooltipButton({
+  label,
+  text,
+}: {
+  label: string;
+  text: string;
+}) {
+  return (
+    <span className="relative inline-flex items-center group">
+      <button
+        type="button"
+        aria-label={label}
+        title={text}
+        className="w-4 h-4 rounded-full border border-[#C8C5BD] bg-[#FAF9F6] text-[10px] font-semibold leading-none text-[#5E5C57] hover:text-[#181817] hover:border-[#181817] inline-flex items-center justify-center cursor-help focus:outline-none focus:border-[#181817]"
+      >
+        i
+      </button>
+      <span
+        role="tooltip"
+        className="pointer-events-none hidden group-hover:block group-focus-within:block absolute right-0 top-full mt-1.5 z-30 w-64 rounded border border-[#D4D1C9] bg-[#181817] px-2.5 py-2 text-left text-[11px] font-normal leading-snug text-[#FAF9F6] whitespace-normal"
+      >
+        {text}
+      </span>
+    </span>
+  );
+}
 
 const FRIENDLY_CHECK_LABELS: Record<string, string> = {
   golden_links: 'Key political connections',
@@ -332,10 +389,9 @@ export default function AdminDashboardPage() {
   const [outlets, setOutlets] = useState<MediaOutletItem[]>([]);
   const [mediaCounts, setMediaCounts] = useState<{
     all: number;
-    unrated: number;
     visible: number;
     filtered: number;
-  }>({ all: 0, unrated: 0, visible: 0, filtered: 0 });
+  }>({ all: 0, visible: 0, filtered: 0 });
   const [mediaVisibility, setMediaVisibility] =
     useState<MediaVisibilityFilter>('all');
   const [mediaSearch, setMediaSearch] = useState('');
@@ -373,22 +429,13 @@ export default function AdminDashboardPage() {
 
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [healthLoaded, setHealthLoaded] = useState(false);
+  const [feedbackLoaded, setFeedbackLoaded] = useState(false);
+  const [pipelinesLoaded, setPipelinesLoaded] = useState(false);
+  const [tabLoading, setTabLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-
-  const switchTab = (nextTab: AdminTab) => {
-    setActiveTab(nextTab);
-    if (typeof window !== 'undefined') {
-      const url = new URL(window.location.href);
-      if (nextTab === 'health') {
-        url.searchParams.delete('tab');
-      } else {
-        url.searchParams.set('tab', nextTab);
-      }
-      window.history.replaceState({}, '', url.toString());
-    }
-  };
 
   const fetchOverview = useCallback(async () => {
     const res = await apiFetch('/api/admin/overview');
@@ -469,7 +516,11 @@ export default function AdminDashboardPage() {
     const total = Number(data.total ?? items.length);
     setOutlets(items);
     if (data.counts) {
-      setMediaCounts(data.counts);
+      setMediaCounts({
+        all: Number(data.counts.all ?? 0),
+        visible: Number(data.counts.visible ?? 0),
+        filtered: Number(data.counts.filtered ?? 0),
+      });
     }
     setMediaTotal(total);
     setMediaPage(Number(data.page || 1));
@@ -492,7 +543,13 @@ export default function AdminDashboardPage() {
     );
   };
 
-  const loadAllSections = useCallback(
+  const loadHealthTab = useCallback(async () => {
+    const ovData = await fetchOverview();
+    setOverview(ovData);
+    setHealthLoaded(true);
+  }, [fetchOverview]);
+
+  const loadFeedbackTab = useCallback(
     async (opts?: {
       biosP?: number;
       dupP?: number;
@@ -500,48 +557,93 @@ export default function AdminDashboardPage() {
       mediaVis?: MediaVisibilityFilter;
       mediaQ?: string;
     }) => {
-      const bP = opts?.biosP ?? biosPage;
-      const dP = opts?.dupP ?? dupPage;
-      const mP = opts?.mediaP ?? mediaPage;
-      const mVis = opts?.mediaVis ?? mediaVisibility;
-      const mQ = opts?.mediaQ ?? mediaSearch;
+      const bP = opts?.biosP ?? 1;
+      const dP = opts?.dupP ?? 1;
+      const mP = opts?.mediaP ?? 1;
+      const mVis = opts?.mediaVis ?? 'all';
+      const mQ = opts?.mediaQ ?? '';
 
-      const [ovData, biosData, dupData, mediaData, catalogData] =
-        await Promise.all([
-          fetchOverview(),
-          fetchMissingBiosPage(bP),
-          fetchDuplicatePeoplePage(dP),
-          fetchMediaOutletsPage(mP, mVis, mQ),
-          fetchPipelineCatalog(),
-        ]);
+      const [biosRes, dupRes, mediaRes] = await Promise.allSettled([
+        fetchMissingBiosPage(bP),
+        fetchDuplicatePeoplePage(dP),
+        fetchMediaOutletsPage(mP, mVis, mQ),
+      ]);
 
-      setOverview(ovData);
-      setMissingBios(biosData.items || []);
-      setBiosPage(Number(biosData.page || 1));
-      setBiosHasMore(Boolean(biosData.has_more));
-      applyDuplicatePayload(dupData);
-      applyMediaPayload(mediaData);
-      setPipelineCatalog(catalogData);
+      const sectionErrors: string[] = [];
+      if (biosRes.status === 'fulfilled') {
+        setMissingBios(biosRes.value.items || []);
+        setBiosPage(Number(biosRes.value.page || 1));
+        setBiosHasMore(Boolean(biosRes.value.has_more));
+      } else {
+        sectionErrors.push('missing biographies');
+      }
+      if (dupRes.status === 'fulfilled') {
+        applyDuplicatePayload(dupRes.value);
+      } else {
+        sectionErrors.push('duplicate people');
+      }
+      if (mediaRes.status === 'fulfilled') {
+        applyMediaPayload(mediaRes.value);
+      } else {
+        sectionErrors.push('media outlets');
+      }
+      setFeedbackLoaded(true);
+      if (sectionErrors.length > 0) {
+        setError(`Some sections could not be loaded: ${sectionErrors.join(', ')}.`);
+      }
+    },
+    [fetchMissingBiosPage, fetchDuplicatePeoplePage, fetchMediaOutletsPage]
+  );
+
+  const loadPipelinesTab = useCallback(async () => {
+    const catalogData = await fetchPipelineCatalog();
+    setPipelineCatalog(catalogData);
+    setPipelinesLoaded(true);
+  }, [fetchPipelineCatalog]);
+
+  const loadActiveTab = useCallback(
+    async (tab: AdminTab, force = false) => {
+      if (tab === 'health' && (!healthLoaded || force)) {
+        await loadHealthTab();
+      } else if (tab === 'feedback' && (!feedbackLoaded || force)) {
+        await loadFeedbackTab();
+      } else if (tab === 'pipelines' && (!pipelinesLoaded || force)) {
+        await loadPipelinesTab();
+      }
     },
     [
-      biosPage,
-      dupPage,
-      mediaPage,
-      mediaVisibility,
-      mediaSearch,
-      fetchOverview,
-      fetchMissingBiosPage,
-      fetchDuplicatePeoplePage,
-      fetchMediaOutletsPage,
-      fetchPipelineCatalog,
+      healthLoaded,
+      feedbackLoaded,
+      pipelinesLoaded,
+      loadHealthTab,
+      loadFeedbackTab,
+      loadPipelinesTab,
     ]
   );
 
   const refreshData = useCallback(async () => {
     setIsRefreshing(true);
+    setError(null);
     try {
-      await loadAllSections();
-      // Refresh any currently expanded pipeline run lists so statuses stay fresh
+      const tasks: Promise<void>[] = [];
+      if (activeTab === 'health' || healthLoaded) tasks.push(loadHealthTab());
+      if (activeTab === 'feedback' || feedbackLoaded) {
+        tasks.push(
+          loadFeedbackTab({
+            biosP: biosPage,
+            dupP: dupPage,
+            mediaP: mediaPage,
+            mediaVis: mediaVisibility,
+            mediaQ: mediaSearch,
+          })
+        );
+      }
+      if (activeTab === 'pipelines' || pipelinesLoaded) tasks.push(loadPipelinesTab());
+      const settled = await Promise.allSettled(tasks);
+      if (settled.every((r) => r.status === 'rejected')) {
+        setError('Unable to load data quality information right now.');
+      }
+
       const openNames = Object.keys(expandedPipelines).filter(
         (k) => expandedPipelines[k]
       );
@@ -560,17 +662,31 @@ export default function AdminDashboardPage() {
           return next;
         });
       }
-      setError(null);
-    } catch {
-      setError('Unable to load data quality information right now.');
     } finally {
       setIsLoading(false);
       setIsRefreshing(false);
     }
-  }, [loadAllSections, expandedPipelines, fetchRunsForPipeline]);
+  }, [
+    activeTab,
+    biosPage,
+    dupPage,
+    mediaPage,
+    mediaVisibility,
+    mediaSearch,
+    healthLoaded,
+    feedbackLoaded,
+    pipelinesLoaded,
+    loadHealthTab,
+    loadFeedbackTab,
+    loadPipelinesTab,
+    expandedPipelines,
+    fetchRunsForPipeline,
+  ]);
 
+  // Auth hydration + load ONLY the initial active tab on mount (fast, resilient!)
   useEffect(() => {
     let cancelled = false;
+    const initialTab = readInitialTab();
     fetchCurrentUser().then(async (u) => {
       if (cancelled) return;
       setCurrentUser(u);
@@ -580,23 +696,13 @@ export default function AdminDashboardPage() {
         return;
       }
       try {
-        const [ovData, biosData, dupData, mediaData, catalogData] =
-          await Promise.all([
-            fetchOverview(),
-            fetchMissingBiosPage(1),
-            fetchDuplicatePeoplePage(1),
-            fetchMediaOutletsPage(1, 'all', ''),
-            fetchPipelineCatalog(),
-          ]);
-        if (cancelled) return;
-        setOverview(ovData);
-        setMissingBios(biosData.items || []);
-        setBiosPage(Number(biosData.page || 1));
-        setBiosHasMore(Boolean(biosData.has_more));
-        applyDuplicatePayload(dupData);
-        applyMediaPayload(mediaData);
-        setPipelineCatalog(catalogData);
-        setError(null);
+        if (initialTab === 'feedback') {
+          await loadFeedbackTab({ biosP: 1, dupP: 1, mediaP: 1, mediaVis: 'all', mediaQ: '' });
+        } else if (initialTab === 'pipelines') {
+          await loadPipelinesTab();
+        } else {
+          await loadHealthTab();
+        }
       } catch {
         if (!cancelled) {
           setError('Unable to load data quality information right now.');
@@ -608,13 +714,35 @@ export default function AdminDashboardPage() {
     return () => {
       cancelled = true;
     };
-  }, [
-    fetchOverview,
-    fetchMissingBiosPage,
-    fetchDuplicatePeoplePage,
-    fetchMediaOutletsPage,
-    fetchPipelineCatalog,
-  ]);
+  }, [loadHealthTab, loadFeedbackTab, loadPipelinesTab]);
+
+  const switchTab = (nextTab: AdminTab) => {
+    setActiveTab(nextTab);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      if (nextTab === 'health') {
+        url.searchParams.delete('tab');
+      } else {
+        url.searchParams.set('tab', nextTab);
+      }
+      window.history.replaceState({}, '', url.toString());
+    }
+    const needsLoad =
+      (nextTab === 'health' && !healthLoaded) ||
+      (nextTab === 'feedback' && !feedbackLoaded) ||
+      (nextTab === 'pipelines' && !pipelinesLoaded);
+    if (needsLoad && isAdminOrModerator(currentUser)) {
+      setTabLoading(true);
+      setError(null);
+      void loadActiveTab(nextTab, false)
+        .catch(() => {
+          setError('Unable to load this admin section right now.');
+        })
+        .finally(() => {
+          setTabLoading(false);
+        });
+    }
+  };
 
   const handleBiosPageChange = async (nextPage: number) => {
     if (nextPage < 1 || biosLoading) return;
@@ -661,11 +789,12 @@ export default function AdminDashboardPage() {
     await handleMediaFilterChange(1, mediaVisibility, mediaSearch);
   };
 
-  const runAction = async (
+  const runSectionAction = async (
     label: string,
     path: string,
-    method: 'POST' | 'PUT' | 'PATCH' | 'DELETE' = 'POST',
-    body?: unknown
+    method: 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+    body: unknown,
+    onDone: () => Promise<void>
   ) => {
     setBusyAction(label);
     setNotice(null);
@@ -673,14 +802,14 @@ export default function AdminDashboardPage() {
     try {
       const res = await apiFetch(path, {
         method,
-        body: body ? JSON.stringify(body) : undefined,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
       });
       if (!res.ok) {
         const errBody = await res.json().catch(() => ({}));
         throw new Error(errBody.detail || `${label} could not be completed.`);
       }
+      await onDone();
       setNotice(`${label} completed.`);
-      await refreshData();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : `${label} failed.`);
     } finally {
@@ -691,11 +820,17 @@ export default function AdminDashboardPage() {
   const handleSaveBio = async (entityId: string) => {
     const desc = (bioDrafts[entityId] || '').trim();
     if (!desc) return;
-    await runAction(
+    await runSectionAction(
       'Biography saved',
       `/api/admin/entities/${entityId}`,
       'PATCH',
-      { description: desc }
+      { description: desc },
+      async () => {
+        const biosData = await fetchMissingBiosPage(biosPage);
+        setMissingBios(biosData.items || []);
+        setBiosPage(Number(biosData.page || 1));
+        setBiosHasMore(Boolean(biosData.has_more));
+      }
     );
   };
 
@@ -704,19 +839,28 @@ export default function AdminDashboardPage() {
     keepId: string,
     keepName: string
   ) => {
-    await runAction(
+    await runSectionAction(
       `Merged into "${keepName}"`,
       `/api/admin/duplicate-people/${candidate.id}/merge`,
       'POST',
-      { keep_id: keepId }
+      { keep_id: keepId },
+      async () => {
+        const dupData = await fetchDuplicatePeoplePage(dupPage);
+        applyDuplicatePayload(dupData);
+      }
     );
   };
 
   const handleDismissDuplicate = async (candidate: DuplicateCandidateItem) => {
-    await runAction(
+    await runSectionAction(
       'Marked as not duplicates',
       `/api/admin/duplicate-people/${candidate.id}/dismiss`,
-      'POST'
+      'POST',
+      undefined,
+      async () => {
+        const dupData = await fetchDuplicatePeoplePage(dupPage);
+        applyDuplicatePayload(dupData);
+      }
     );
   };
 
@@ -739,12 +883,12 @@ export default function AdminDashboardPage() {
         const errBody = await res.json().catch(() => ({}));
         throw new Error(errBody.detail || 'Unable to update media outlet.');
       }
-      const [mediaData, ovData] = await Promise.all([
-        fetchMediaOutletsPage(mediaPage, mediaVisibility, mediaSearch),
-        fetchOverview(),
-      ]);
+      const mediaData = await fetchMediaOutletsPage(
+        mediaPage,
+        mediaVisibility,
+        mediaSearch
+      );
       applyMediaPayload(mediaData);
-      setOverview(ovData);
       setNotice(`Updated ${domain}.`);
     } catch (err: unknown) {
       setError(
@@ -758,17 +902,31 @@ export default function AdminDashboardPage() {
   const handleAddMediaOutlet = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newMediaDomain.trim()) return;
-    const isUnrated = newMediaTier === 'unrated';
-    await runAction('Media outlet saved', '/api/admin/media-outlets', 'PUT', {
-      domain: newMediaDomain.trim(),
-      name: newMediaName.trim() || newMediaDomain.trim(),
-      country_code: newMediaCountry.trim().toUpperCase() || null,
-      political_leaning: newMediaLeaning,
-      leaning_score: LEANING_SCORE_DEFAULT[newMediaLeaning] ?? 0.0,
-      reliability_tier: newMediaTier,
-      reliability_score: RELIABILITY_SCORE_DEFAULT[newMediaTier] ?? 0.5,
-      is_filtered_out: isUnrated ? true : newMediaFilteredOut,
-    });
+    const isVisible = !newMediaFilteredOut;
+    await runSectionAction(
+      'Media outlet saved',
+      '/api/admin/media-outlets',
+      'PUT',
+      {
+        domain: newMediaDomain.trim(),
+        name: newMediaName.trim() || newMediaDomain.trim(),
+        country_code: newMediaCountry.trim().toUpperCase() || null,
+        political_leaning: newMediaLeaning,
+        leaning_score: LEANING_SCORE_DEFAULT[newMediaLeaning] ?? 0.0,
+        reliability_tier: newMediaTier,
+        reliability_score: RELIABILITY_SCORE_DEFAULT[newMediaTier] ?? 0.5,
+        is_visible: isVisible,
+        is_filtered_out: !isVisible,
+      },
+      async () => {
+        const mediaData = await fetchMediaOutletsPage(
+          1,
+          mediaVisibility,
+          mediaSearch
+        );
+        applyMediaPayload(mediaData);
+      }
+    );
     setNewMediaDomain('');
     setNewMediaName('');
     setNewMediaCountry('');
@@ -931,6 +1089,11 @@ export default function AdminDashboardPage() {
               >
                 {notice}
               </p>
+            )}
+            {tabLoading && (
+              <div className="py-6 flex justify-center">
+                <LoadingSpinner label="Loading section…" showLabel />
+              </div>
             )}
 
             {/* TAB 1: DATA HEALTH */}
@@ -1407,10 +1570,7 @@ export default function AdminDashboardPage() {
                         <label className="inline-flex items-center gap-1.5 text-xs text-[#5E5C57] cursor-pointer">
                           <input
                             type="checkbox"
-                            checked={
-                              newMediaTier === 'unrated' || newMediaFilteredOut
-                            }
-                            disabled={newMediaTier === 'unrated'}
+                            checked={newMediaFilteredOut}
                             onChange={(e) =>
                               setNewMediaFilteredOut(e.target.checked)
                             }
@@ -1429,7 +1589,7 @@ export default function AdminDashboardPage() {
                   )}
 
                   <div>
-                    <div className="overflow-x-auto border-y border-[#E6E4DE] bg-white">
+                    <div className="overflow-x-auto sm:overflow-visible border-y border-[#E6E4DE] bg-white">
                       <table className="w-full text-left text-xs">
                         <thead className="bg-[#FAF9F6] text-[11px] text-[#6B6965] border-b border-[#E6E4DE]">
                           <tr>
@@ -1442,7 +1602,13 @@ export default function AdminDashboardPage() {
                               Reliability
                             </th>
                             <th className="px-3 py-1.5 font-medium text-right">
-                              UI Visibility
+                              <span className="inline-flex items-center justify-end gap-1.5">
+                                <span>Visibility</span>
+                                <InfoTooltipButton
+                                  label="About Visibility column"
+                                  text={VISIBILITY_COLUMN_INFO}
+                                />
+                              </span>
                             </th>
                           </tr>
                         </thead>
@@ -1458,9 +1624,8 @@ export default function AdminDashboardPage() {
                             </tr>
                           ) : (
                             outlets.map((o) => {
-                              const isHidden =
-                                o.is_filtered_out ||
-                                o.reliability_tier === 'unrated';
+                              const isVisible = resolveOutletVisible(o);
+                              const visReason = resolveOutletVisibilityReason(o);
                               const rowBusy = mediaUpdatingDomain === o.domain;
                               return (
                                 <tr
@@ -1524,24 +1689,29 @@ export default function AdminDashboardPage() {
                                     </select>
                                   </td>
                                   <td className="px-3 py-1.5 text-right">
-                                    <button
-                                      type="button"
-                                      disabled={rowBusy}
-                                      onClick={() =>
-                                        handleInlineMediaPatch(o.domain, {
-                                          is_filtered_out: !isHidden,
-                                        })
-                                      }
-                                      className={`h-6 px-2.5 rounded border text-[11px] font-medium cursor-pointer disabled:opacity-40 ${
-                                        isHidden
-                                          ? 'border-[#D4D1C9] bg-[#FAF9F6] text-[#6B6965] hover:text-[#181817]'
-                                          : 'border-[#3F5F4A] bg-white text-[#3F5F4A] hover:bg-[#F3F2EE]'
-                                      }`}
-                                    >
-                                      {isHidden
-                                        ? 'Filtered out'
-                                        : 'Shown in UI'}
-                                    </button>
+                                    <div className="inline-flex items-center justify-end gap-1.5">
+                                      <button
+                                        type="button"
+                                        aria-label={`Toggle visibility for ${o.domain}`}
+                                        disabled={rowBusy}
+                                        onClick={() =>
+                                          handleInlineMediaPatch(o.domain, {
+                                            is_visible: !isVisible,
+                                          })
+                                        }
+                                        className={`h-6 px-2.5 rounded border text-[11px] font-medium cursor-pointer disabled:opacity-40 ${
+                                          isVisible
+                                            ? 'border-[#3F5F4A] bg-white text-[#3F5F4A] hover:bg-[#F3F2EE]'
+                                            : 'border-[#D4D1C9] bg-[#FAF9F6] text-[#6B6965] hover:text-[#181817]'
+                                        }`}
+                                      >
+                                        {isVisible ? 'Visible' : 'Filtered out'}
+                                      </button>
+                                      <InfoTooltipButton
+                                        label={`Visibility info for ${o.domain}`}
+                                        text={visReason}
+                                      />
+                                    </div>
                                   </td>
                                 </tr>
                               );
@@ -1734,6 +1904,16 @@ export default function AdminDashboardPage() {
                                                   ? 'Hide trace'
                                                   : 'Error trace'}
                                               </button>
+                                            )}
+                                            {run.kibana_dashboard_url && (
+                                              <a
+                                                href={run.kibana_dashboard_url}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="text-[#6B6965] hover:text-[#181817] hover:underline"
+                                              >
+                                                Run dashboard
+                                              </a>
                                             )}
                                             {run.kibana_logs_url && (
                                               <a

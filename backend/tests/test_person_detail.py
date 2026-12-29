@@ -3,8 +3,10 @@ from datetime import datetime
 
 import pytest
 from httpx import AsyncClient
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.models.connection import Connection
 from app.models.source import SourceReference
 
 
@@ -51,6 +53,13 @@ async def test_person_detail_endpoint_returns_enriched_connections_and_sources(
         },
     )
     assert conn_resp.status_code == 200
+
+    # Simulate batch-computed weight written by caatch-graph-maintenance
+    for conn_row in (await db_session.exec(select(Connection))).all():
+        conn_row.weight = 1.65
+        conn_row.freshness = 0.82
+        conn_row.weight_updated_at = datetime(2026, 12, 28, 12, 0)
+        db_session.add(conn_row)
 
     db_session.add(
         SourceReference(

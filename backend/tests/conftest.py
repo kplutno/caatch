@@ -10,10 +10,11 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.database import get_session
 from app.main import app
+from app.models.user import User, UserRole
 from app.services.security import (
-    INTERNAL_TOKEN_HEADER,
-    _internal_service_token,
-    reset_rate_limits,
+    create_access_token,
+    hash_password,
+    rate_limiter,
 )
 
 # Use in-memory SQLite for tests
@@ -41,10 +42,10 @@ async def db_session() -> AsyncGenerator[AsyncSession, None]:
         class_=AsyncSession,
         expire_on_commit=False,  # type: ignore[call-overload]
     )
-    reset_rate_limits()
+    rate_limiter.clear()
     async with async_session() as session:
         yield session
-    reset_rate_limits()
+    rate_limiter.clear()
 
     # Drop tables
     async with engine.begin() as conn:
@@ -53,17 +54,30 @@ async def db_session() -> AsyncGenerator[AsyncSession, None]:
 
 @pytest_asyncio.fixture(scope="function")
 async def client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
-    """Authenticated internal/admin test client used by functional pipeline/CRUD tests."""
+    """Authenticated admin test client backed by a real admin account and signed JWT."""
 
     async def override_get_session():
         yield db_session
 
     app.dependency_overrides[get_session] = override_get_session
 
+    admin_user = User(
+        name="Test Admin",
+        email="admin@caatch.app",
+        password_hash=hash_password("TestAdminPass123"),
+        role=UserRole.ADMIN,
+        is_active=True,
+        token_version=1,
+    )
+    db_session.add(admin_user)
+    await db_session.commit()
+    await db_session.refresh(admin_user)
+    token = create_access_token(admin_user)
+
     async with AsyncClient(
         transport=ASGITransport(app=app),
         base_url="http://test",
-        headers={INTERNAL_TOKEN_HEADER: _internal_service_token()},
+        headers={"Authorization": f"Bearer {token}"},
     ) as ac:
         yield ac
 

@@ -35,7 +35,7 @@ router = APIRouter(prefix="/api/events", tags=["events"])
 async def create_event(
     event: EventCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
 ):
     return await create_typed_entity(session, EntityType.event, event)
 
@@ -215,7 +215,7 @@ async def update_event(
     event_id: uuid.UUID,
     event_data: EventCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
 ):
     return await update_typed_entity(
         session, EntityType.event, event_id, event_data, "Event"
@@ -226,6 +226,6 @@ async def update_event(
 async def delete_event(
     event_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
-    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    _actor: Annotated[User, Depends(require_moderator_or_admin)],
 ):
     return await delete_typed_entity(session, EntityType.event, event_id, "Event")

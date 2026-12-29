@@ -1,0 +1,362 @@
+{{- if .Values.pipelines.enabled }}
+{{- $fullName := include "caatch.fullname" . -}}
+{{- $secretName := include "caatch.secretName" . -}}
+{{- $saName := include "caatch.serviceAccountName" . -}}
+
+# 1. Nearline Projections CronJob (every 2 min): drains dirty_work_queue & refreshes homepage/event projections
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullName }}-projections
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: pipelines
+    job: projections
+spec:
+  schedule: {{ .Values.pipelines.schedules.projections | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 120
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 180
+      ttlSecondsAfterFinished: 3600
+      template:
+        metadata:
+          labels:
+            {{- include "caatch.selectorLabels" . | nindent 12 }}
+            app: pipelines
+            job: projections
+        spec:
+          serviceAccountName: {{ $saName }}
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          restartPolicy: OnFailure
+          containers:
+          - name: projections
+            image: "{{ .Values.pipelines.image.repository }}:{{ .Values.pipelines.image.tag }}"
+            imagePullPolicy: {{ .Values.pipelines.image.pullPolicy }}
+            args:
+              - run
+              - projections
+            env:
+              - name: DATABASE_URL
+                valueFrom:
+                  secretKeyRef:
+                    name: {{ $secretName }}
+                    key: database-url
+              - name: ENVIRONMENT
+                value: {{ .Values.environment | quote }}
+              - name: IMAGE_TAG
+                value: {{ .Values.pipelines.image.tag | quote }}
+              - name: LOG_FORMAT
+                value: {{ .Values.observability.logging.format | quote }}
+              - name: CAATCH_EMBEDDING_BACKEND
+                value: {{ .Values.pipelines.embeddings.backend | quote }}
+              - name: CAATCH_EMBEDDING_MODEL
+                value: {{ .Values.pipelines.embeddings.model | quote }}
+              - name: CAATCH_EMBEDDING_THREADS
+                value: {{ .Values.pipelines.embeddings.threads | quote }}
+              - name: CAATCH_STORYLINE_LLM_PROVIDER
+                value: {{ .Values.pipelines.storylineLlm.provider | quote }}
+              - name: CAATCH_STORYLINE_LANGUAGE
+                value: {{ .Values.pipelines.storylineLlm.language | default "en" | quote }}
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                cpu: 2000m
+                memory: 1536Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+---
+# 2. Live News & Storyline Sync CronJob (every 15 min): GDELT + EU/PL RSS -> DB + Parquet + Storylines + Feed
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullName }}-live-sync
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: pipelines
+    job: live-sync
+spec:
+  schedule: {{ .Values.pipelines.schedules.liveSync | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: {{ .Values.pipelines.startingDeadlineSeconds }}
+  successfulJobsHistoryLimit: {{ .Values.pipelines.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.pipelines.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: {{ .Values.pipelines.backoffLimit }}
+      activeDeadlineSeconds: {{ .Values.pipelines.activeDeadlineSeconds }}
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            {{- include "caatch.selectorLabels" . | nindent 12 }}
+            app: pipelines
+            job: live-sync
+        spec:
+          serviceAccountName: {{ $saName }}
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          restartPolicy: OnFailure
+          containers:
+          - name: live-sync
+            image: "{{ .Values.pipelines.image.repository }}:{{ .Values.pipelines.image.tag }}"
+            imagePullPolicy: {{ .Values.pipelines.image.pullPolicy }}
+            args:
+              - run
+              - live-sync
+              - --config
+              - {{ .Values.pipelines.configPath | quote }}
+              {{- range .Values.pipelines.sinks }}
+              - --sink
+              - {{ . | quote }}
+              {{- end }}
+              {{- if .Values.pipelines.autoLoad }}
+              - --auto-load
+              {{- end }}
+            env:
+              - name: DATABASE_URL
+                valueFrom:
+                  secretKeyRef:
+                    name: {{ $secretName }}
+                    key: database-url
+              - name: POLARS_MAX_THREADS
+                value: {{ .Values.pipelines.polarsMaxThreads | quote }}
+              - name: ENVIRONMENT
+                value: {{ .Values.environment | quote }}
+              - name: IMAGE_TAG
+                value: {{ .Values.pipelines.image.tag | quote }}
+              - name: LOG_FORMAT
+                value: {{ .Values.observability.logging.format | quote }}
+              - name: CAATCH_EMBEDDING_BACKEND
+                value: {{ .Values.pipelines.embeddings.backend | quote }}
+              - name: CAATCH_EMBEDDING_MODEL
+                value: {{ .Values.pipelines.embeddings.model | quote }}
+              - name: CAATCH_EMBEDDING_THREADS
+                value: {{ .Values.pipelines.embeddings.threads | quote }}
+              {{- if .Values.pipelines.embeddings.apiBase }}
+              - name: CAATCH_EMBEDDING_API_BASE
+                value: {{ .Values.pipelines.embeddings.apiBase | quote }}
+              {{- end }}
+              - name: CAATCH_STORYLINE_LLM_PROVIDER
+                value: {{ .Values.pipelines.storylineLlm.provider | quote }}
+              - name: CAATCH_STORYLINE_LANGUAGE
+                value: {{ .Values.pipelines.storylineLlm.language | default "en" | quote }}
+              - name: CAATCH_STORYLINE_LLM_MODEL
+                value: {{ .Values.pipelines.storylineLlm.model | quote }}
+              - name: CAATCH_STORYLINE_LLM_MAX_CALLS
+                value: {{ .Values.pipelines.storylineLlm.maxCallsPerRun | quote }}
+              - name: CAATCH_STORYLINE_LLM_MIN_SUBEVENTS
+                value: {{ .Values.pipelines.storylineLlm.minSubevents | quote }}
+              - name: CAATCH_STORYLINE_LLM_THREADS
+                value: {{ .Values.pipelines.storylineLlm.threads | quote }}
+              {{- if .Values.pipelines.storylineLlm.apiBase }}
+              - name: CAATCH_STORYLINE_LLM_API_BASE
+                value: {{ .Values.pipelines.storylineLlm.apiBase | quote }}
+              {{- end }}
+            resources:
+              {{- toYaml .Values.pipelines.resources | nindent 14 }}
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+            volumeMounts:
+              - name: pipelines-data
+                mountPath: /data
+          volumes:
+            - name: pipelines-data
+              {{- if .Values.pipelines.storage.enabled }}
+              persistentVolumeClaim:
+                claimName: {{ $fullName }}-pipelines-data
+              {{- else }}
+              emptyDir: {}
+              {{- end }}
+---
+# 3. Graph Maintenance CronJob (every 6h): YAML reference sync, weights, dedup, bio enrichment, dup & similarity scan
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullName }}-graph-maintenance
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: pipelines
+    job: graph-maintenance
+spec:
+  schedule: {{ .Values.pipelines.schedules.graphMaintenance | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      backoffLimit: {{ .Values.pipelines.backoffLimit }}
+      activeDeadlineSeconds: 1800
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            {{- include "caatch.selectorLabels" . | nindent 12 }}
+            app: pipelines
+            job: graph-maintenance
+        spec:
+          serviceAccountName: {{ $saName }}
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          restartPolicy: OnFailure
+          containers:
+          - name: graph-maintenance
+            image: "{{ .Values.pipelines.image.repository }}:{{ .Values.pipelines.image.tag }}"
+            imagePullPolicy: {{ .Values.pipelines.image.pullPolicy }}
+            args:
+              - run
+              - graph-maintenance
+              - --stale-weights-hours
+              - {{ .Values.pipelines.weightRefreshStaleAfterHours | quote }}
+              - --weight-batch-size
+              - {{ .Values.pipelines.weightRefreshBatchSize | quote }}
+              - --dedup-max-merges
+              - {{ .Values.pipelines.dedupMaxMerges | quote }}
+              - --enrich-limit
+              - {{ .Values.pipelines.enrichLimit | quote }}
+              - --similarity-top-k
+              - {{ .Values.pipelines.similarityTopK | quote }}
+              - --similarity-min-score
+              - {{ .Values.pipelines.similarityMinScore | quote }}
+            env:
+              - name: DATABASE_URL
+                valueFrom:
+                  secretKeyRef:
+                    name: {{ $secretName }}
+                    key: database-url
+              - name: ENVIRONMENT
+                value: {{ .Values.environment | quote }}
+              - name: IMAGE_TAG
+                value: {{ .Values.pipelines.image.tag | quote }}
+              - name: LOG_FORMAT
+                value: {{ .Values.observability.logging.format | quote }}
+              - name: CAATCH_EMBEDDING_BACKEND
+                value: {{ .Values.pipelines.embeddings.backend | quote }}
+              - name: CAATCH_EMBEDDING_MODEL
+                value: {{ .Values.pipelines.embeddings.model | quote }}
+              - name: CAATCH_EMBEDDING_THREADS
+                value: {{ .Values.pipelines.embeddings.threads | quote }}
+              - name: CAATCH_STORYLINE_LANGUAGE
+                value: {{ .Values.pipelines.storylineLlm.language | default "en" | quote }}
+            resources:
+              {{- toYaml .Values.pipelines.resources | nindent 14 }}
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+---
+# 4. Daily Quality Audit & Parquet Backup CronJob (04:00 UTC): 13 quality checks, Parquet compaction & DB snapshot
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullName }}-quality-backup
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: pipelines
+    job: quality-backup
+spec:
+  schedule: {{ .Values.pipelines.schedules.qualityBackup | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 5
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            {{- include "caatch.selectorLabels" . | nindent 12 }}
+            app: pipelines
+            job: quality-backup
+        spec:
+          serviceAccountName: {{ $saName }}
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          restartPolicy: OnFailure
+          containers:
+          - name: quality-backup
+            image: "{{ .Values.pipelines.image.repository }}:{{ .Values.pipelines.image.tag }}"
+            imagePullPolicy: {{ .Values.pipelines.image.pullPolicy }}
+            args:
+              - run
+              - quality-backup
+              - --quality-min-score
+              - {{ .Values.pipelines.qualityMinScore | quote }}
+              - --fail-on-error
+              - --prune-raw-days
+              - {{ .Values.pipelines.pruneRawDays | quote }}
+              - --snapshot-format
+              - {{ .Values.pipelines.snapshotFormat | quote }}
+              - --snapshot-keep-latest
+              - {{ .Values.pipelines.snapshotKeepLatest | quote }}
+            env:
+              - name: DATABASE_URL
+                valueFrom:
+                  secretKeyRef:
+                    name: {{ $secretName }}
+                    key: database-url
+              - name: POLARS_MAX_THREADS
+                value: {{ .Values.pipelines.polarsMaxThreads | quote }}
+              - name: ENVIRONMENT
+                value: {{ .Values.environment | quote }}
+              - name: IMAGE_TAG
+                value: {{ .Values.pipelines.image.tag | quote }}
+              - name: LOG_FORMAT
+                value: {{ .Values.observability.logging.format | quote }}
+            resources:
+              {{- toYaml .Values.pipelines.resources | nindent 14 }}
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+            volumeMounts:
+              - name: pipelines-data
+                mountPath: /data
+          volumes:
+            - name: pipelines-data
+              {{- if .Values.pipelines.storage.enabled }}
+              persistentVolumeClaim:
+                claimName: {{ $fullName }}-pipelines-data
+              {{- else }}
+              emptyDir: {}
+              {{- end }}
+{{- end }}

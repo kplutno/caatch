@@ -1,13 +1,14 @@
-"""Media outlet reliability & political leaning models for source-aware scoring."""
+"""Media outlet reliability, political leaning, and explicit UI visibility models."""
 
 from datetime import UTC, datetime
-from enum import Enum
+from enum import StrEnum
 
 from pydantic import NaiveDatetime
+from sqlalchemy import Index
 from sqlmodel import AutoString, Field, SQLModel
 
 
-class PoliticalLeaning(str, Enum):
+class PoliticalLeaning(StrEnum):
     LEFT = "left"
     CENTER_LEFT = "center_left"
     CENTER = "center"
@@ -16,7 +17,7 @@ class PoliticalLeaning(str, Enum):
     UNKNOWN = "unknown"
 
 
-class ReliabilityTier(str, Enum):
+class ReliabilityTier(StrEnum):
     HIGH = "high"
     MEDIUM = "medium"
     LOW = "low"
@@ -46,6 +47,7 @@ class MediaOutletBase(SQLModel):
         description="Factual reliability score in [0.0, 1.0]",
     )
     is_state_media: bool = Field(default=False)
+    is_visible: bool = Field(default=True, index=True)
     is_filtered_out: bool = Field(default=False, index=True)
     publication_count: int = Field(default=0)
     human_verified: bool = Field(default=False)
@@ -56,6 +58,15 @@ class MediaOutlet(MediaOutletBase, table=True):
     """Canonical news publisher/domain metadata used by publication & weighting pipelines."""
 
     __tablename__ = "media_outlet"
+    __table_args__ = (
+        Index(
+            "ix_media_outlet_visible_rank",
+            "is_visible",
+            "publication_count",
+            "reliability_score",
+            "domain",
+        ),
+    )
 
     domain: str = Field(primary_key=True, max_length=160)
     updated_at: NaiveDatetime = Field(
@@ -65,3 +76,4 @@ class MediaOutlet(MediaOutletBase, table=True):
 
 class MediaOutletUpsert(MediaOutletBase):
     domain: str
+    is_visible: bool | None = None  # type: ignore[assignment]

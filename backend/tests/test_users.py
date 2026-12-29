@@ -5,12 +5,12 @@ pytestmark = pytest.mark.asyncio
 
 
 async def test_user_crud_and_pagination(client: AsyncClient):
-    # 1. Read empty paginated users list
+    # 1. Read initial paginated users list (contains the authenticated test admin)
     resp = await client.get("/api/users")
     assert resp.status_code == 200
     body = resp.json()
-    assert body["items"] == []
-    assert body["total"] == 0
+    assert body["total"] == 1
+    assert body["items"][0]["email"] == "admin@caatch.app"
     assert body["page"] == 1
     assert body["total_pages"] == 1
 
@@ -46,11 +46,11 @@ async def test_user_crud_and_pagination(client: AsyncClient):
         assert r.status_code == 200
 
     p1 = (await client.get("/api/users?page=1&page_size=2")).json()
-    assert p1["total"] == 5
+    assert p1["total"] == 6
     assert p1["total_pages"] == 3
     assert len(p1["items"]) == 2
     p3 = (await client.get("/api/users?page=3&page_size=2")).json()
-    assert len(p3["items"]) == 1
+    assert len(p3["items"]) == 2
 
     filtered = (await client.get("/api/users?search=member4")).json()
     assert filtered["total"] == 1

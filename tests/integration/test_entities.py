@@ -142,7 +142,9 @@ class TestEntityCRUD:
     def test_delete_entity_cascades_connections(self, admin_headers: dict[str, str]):
         place = _create_entity(admin_headers, "place", "Cascade Place")
         person = _create_entity(admin_headers, "person", "Cascade Person")
-        conn = _create_connection(admin_headers, person["id"], place["id"], "LOCATED_IN")
+        conn = _create_connection(
+            admin_headers, person["id"], place["id"], "LOCATED_IN"
+        )
 
         requests.delete(
             f"{BASE}/api/places/{place['id']}", headers=admin_headers, timeout=10

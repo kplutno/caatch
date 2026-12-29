@@ -135,7 +135,9 @@ const MOCK_MEDIA_P1 = {
       leaning_score: 0.0,
       reliability_tier: 'high',
       reliability_score: 0.96,
+      is_visible: true,
       is_filtered_out: false,
+      visibility_reason: 'Visible: rated high reliability and approved by a moderator.',
       publication_count: 420,
       human_verified: true,
       notes: null,
@@ -148,7 +150,10 @@ const MOCK_MEDIA_P1 = {
       leaning_score: 0.0,
       reliability_tier: 'unrated',
       reliability_score: 0.5,
+      is_visible: false,
       is_filtered_out: true,
+      visibility_reason:
+        'Filtered out: unrated source (hidden by default until enabled or rated). Articles are still ingested and weighted.',
       publication_count: 85,
       human_verified: false,
       notes: null,
@@ -352,21 +357,29 @@ describe('AdminDashboardPage', () => {
 
     render(<AdminDashboardPage />);
 
-    // Tab 1: Data Health
+    // Tab 1: Data Health loads ONLY /api/admin/overview on mount (lazy tabs!)
     await waitFor(() => {
       expect(screen.getByText('Key political connections')).toBeInTheDocument();
     });
+    expect(
+      fetchMock.mock.calls.some(([u]) => String(u).includes('/api/admin/missing-bios'))
+    ).toBe(false);
+    expect(
+      fetchMock.mock.calls.some(([u]) => String(u).includes('/api/system/pipelines/catalog'))
+    ).toBe(false);
     expect(document.querySelectorAll('svg').length).toBe(0);
 
     // Tab 2: Human Feedback (written feedback form & recent feedbacks removed!)
     await user.click(screen.getByRole('tab', { name: 'Human Feedback' }));
+    await waitFor(() => {
+      expect(screen.getByText('Jan Nowak (PL)')).toBeInTheDocument();
+    });
     expect(
       screen.queryByRole('button', { name: 'Submit feedback' })
     ).not.toBeInTheDocument();
     expect(screen.queryByText(/Recent feedback/i)).not.toBeInTheDocument();
 
     // Missing biographies sorted by most linked with pagination
-    expect(screen.getByText('Jan Nowak (PL)')).toBeInTheDocument();
     expect(screen.getByText('240 links')).toBeInTheDocument();
     const biosNav = screen.getByRole('navigation', {
       name: 'Missing biographies pagination',
@@ -387,11 +400,37 @@ describe('AdminDashboardPage', () => {
       screen.getByRole('button', { name: 'Not duplicates' })
     ).toBeInTheDocument();
 
-    // Media filtering & inline rating + pagination
+    // Media filtering & inline rating + simplified filters (Visible / Filtered out / All) + info tooltips
     expect(screen.getByText('Reuters')).toBeInTheDocument();
     expect(screen.getByText('New Blog PL')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Shown in UI' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Filtered out' })).toBeInTheDocument();
+    expect(screen.getByText('Visibility')).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'About Visibility column' })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Visibility info for newblog.pl' })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Toggle visibility for reuters.com' })
+    ).toHaveTextContent('Visible');
+    expect(
+      screen.getByRole('button', { name: 'Toggle visibility for newblog.pl' })
+    ).toHaveTextContent('Filtered out');
+
+    // Toggling Filtered out -> Visible sends `{ is_visible: true }` cleanly
+    await user.click(
+      screen.getByRole('button', { name: 'Toggle visibility for newblog.pl' })
+    );
+    await waitFor(() => {
+      const patchCall = fetchMock.mock.calls.find(
+        ([u, opts]) =>
+          String(u).includes('/api/admin/media-outlets/newblog.pl') &&
+          opts?.method === 'PATCH'
+      );
+      expect(patchCall).toBeTruthy();
+      expect(JSON.parse(patchCall[1].body)).toEqual({ is_visible: true });
+    });
+
     const outletsNav = screen.getByRole('navigation', {
       name: 'Media outlets pagination',
     });
@@ -405,7 +444,9 @@ describe('AdminDashboardPage', () => {
     await user.click(
       screen.getByRole('tab', { name: 'Pipelines & Evaluations' })
     );
-    expect(screen.getByText('Data quality check')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText('Data quality check')).toBeInTheDocument();
+    });
     expect(screen.getByText('Automatic duplicate cleanup')).toBeInTheDocument();
     expect(
       fetchMock.mock.calls.some(([u]) =>
@@ -458,9 +499,11 @@ describe('AdminDashboardPage', () => {
     });
 
     await user.click(screen.getByRole('tab', { name: 'Human Feedback' }));
-    expect(
-      screen.getByRole('button', { name: 'Merge into Radosław Sikorski' })
-    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        screen.getByRole('button', { name: 'Merge into Radosław Sikorski' })
+      ).toBeInTheDocument();
+    });
     expect(
       screen.queryByRole('button', { name: 'Scan now' })
     ).not.toBeInTheDocument();
@@ -468,10 +511,73 @@ describe('AdminDashboardPage', () => {
     await user.click(
       screen.getByRole('tab', { name: 'Pipelines & Evaluations' })
     );
-    expect(screen.getByText('Data quality check')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText('Data quality check')).toBeInTheDocument();
+    });
     expect(screen.getByText(/Scheduled Kubernetes CronJobs/i)).toBeInTheDocument();
     expect(
       screen.queryByRole('button', { name: 'Run' })
     ).not.toBeInTheDocument();
+  });
+
+  it('keeps working sections visible if one Human Feedback endpoint fails', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url) => {
+        const s = String(url);
+        if (s.includes('/api/auth/me')) {
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                user: {
+                  id: 1,
+                  name: 'Admin',
+                  email: 'admin@example.com',
+                  role: 'admin',
+                  is_active: true,
+                  created_at: '2026-12-28T00:00:00',
+                },
+                csrf_token: 'csrf-123',
+              }),
+          });
+        }
+        if (s.includes('/api/admin/overview')) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve(MOCK_OVERVIEW),
+          });
+        }
+        if (s.includes('/api/admin/missing-bios')) {
+          return Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({}) });
+        }
+        if (s.includes('/api/admin/duplicate-people')) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve(MOCK_DUPLICATES),
+          });
+        }
+        if (s.includes('/api/admin/media-outlets')) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve(MOCK_MEDIA_P1),
+          });
+        }
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+      })
+    );
+
+    render(<AdminDashboardPage />);
+    await waitFor(() => {
+      expect(screen.getByText('Key political connections')).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('tab', { name: 'Human Feedback' }));
+    await waitFor(() => {
+      expect(screen.getByText('Reuters')).toBeInTheDocument();
+      expect(screen.getByText('Radosław Sikorski (PL)')).toBeInTheDocument();
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent(/missing biographies/i);
   });
 });

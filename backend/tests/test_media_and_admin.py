@@ -1,41 +1,29 @@
 """Tests for Media Filtering/Rating, Fast Missing Bios, Duplicate People Review/Merge, & Pipeline Kibana Links."""
 
-import logging
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
-from functools import partial
 
 import pytest
 from httpx import AsyncClient
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.models.connection import Connection, ConnectionLabel
+from app.models.duplicate_candidate import PersonDuplicateCandidate
 from app.models.entity import Entity, EntityType
-from app.models.resilience import EntityAlias
-from app.observability import build_kibana_pipeline_logs_url
-from app.services.db_resilience import record_pipeline_run
-from app.services.freshness import compute_provenance_multiplier
-
-
-def test_provenance_multiplier_rewards_reliability_and_cross_spectrum_corroboration() -> (
-    None
-):
-    high_rel = compute_provenance_multiplier(
-        2, avg_reliability=0.95, spectrum_buckets=1
-    )
-    low_rel = compute_provenance_multiplier(2, avg_reliability=0.35, spectrum_buckets=1)
-    assert high_rel > low_rel
-
-    single_pole = compute_provenance_multiplier(
-        3, avg_reliability=0.85, spectrum_buckets=1
-    )
-    two_poles = compute_provenance_multiplier(
-        3, avg_reliability=0.85, spectrum_buckets=2
-    )
-    three_poles = compute_provenance_multiplier(
-        3, avg_reliability=0.85, spectrum_buckets=3
-    )
-    assert three_poles > two_poles > single_pole
+from app.models.media import MediaOutlet, PoliticalLeaning, ReliabilityTier
+from app.models.projections import (
+    AdminOverviewProjection,
+    DirtyWorkQueue,
+    PersonFeedScopeMeta,
+    PersonFeedScopeRank,
+)
+from app.models.resilience import EntityAlias, PipelineRun
+from app.observability import (
+    build_kibana_pipeline_dashboard_url,
+    build_kibana_pipeline_logs_url,
+)
 
 
 @pytest.mark.asyncio
@@ -49,6 +37,9 @@ async def test_media_seed_filtering_and_admin_hitl_workflow(
         name="Reuters: NATO ministers meet",
         url="https://www.reuters.com/world/europe/nato-2026",
         publisher="Reuters",
+        media_leaning="center",
+        media_reliability=0.96,
+        media_hidden=False,
         published_at=now - timedelta(hours=3),
         ingested_at=now,
     )
@@ -57,8 +48,37 @@ async def test_media_seed_filtering_and_admin_hitl_workflow(
         name="LocalBlog: Budget talks",
         url="https://custompolishnews.pl/story/123",
         publisher="custompolishnews.pl",
+        media_hidden=True,
         published_at=now - timedelta(hours=2),
         ingested_at=now,
+    )
+    db_session.add_all(
+        [
+            MediaOutlet(
+                domain="reuters.com",
+                name="Reuters",
+                country_code="GB",
+                political_leaning=PoliticalLeaning.CENTER,
+                leaning_score=0.0,
+                reliability_tier=ReliabilityTier.HIGH,
+                reliability_score=0.96,
+                is_visible=True,
+                is_filtered_out=False,
+                publication_count=1,
+            ),
+            MediaOutlet(
+                domain="custompolishnews.pl",
+                name="Custom Polish News",
+                country_code="PL",
+                political_leaning=PoliticalLeaning.UNKNOWN,
+                leaning_score=0.0,
+                reliability_tier=ReliabilityTier.UNRATED,
+                reliability_score=0.5,
+                is_visible=False,
+                is_filtered_out=True,
+                publication_count=1,
+            ),
+        ]
     )
     ev = Entity(
         type=EntityType.event,
@@ -128,16 +148,7 @@ async def test_media_seed_filtering_and_admin_hitl_workflow(
     )
     await db_session.commit()
 
-    # 1. Batch media_enrichment job seeds starter outlets, discovers unrated domains, & applies UI visibility
-    from app.batch_jobs import run_batch_job
-
-    seed_data = await run_batch_job(db_session, "media_enrichment")
-    assert seed_data["inserted"] >= 40
-    assert seed_data["publications_matched"] == 1
-    assert seed_data["publications_visible"] == 1
-    assert seed_data["publications_hidden"] == 1
-
-    # Unrated source is STILL stored in DB, but filtered out from public UI lists & event mentions
+    # 1. Unrated source is STILL stored in DB, but filtered out from public UI lists & event mentions
     unknown_detail = (await client.get(f"/api/publications/{pub_unknown.id}")).json()
     assert unknown_detail["media_hidden"] is True
     public_pubs = (await client.get("/api/publications")).json()["items"]
@@ -162,7 +173,7 @@ async def test_media_seed_filtering_and_admin_hitl_workflow(
     assert bio_names[0] == "Jan Kowalski"
     assert bio_names.index("Jan Kowalski") < bio_names.index("Adam Nowak")
 
-    # 3. 1-click inline PATCH rates custompolishnews.pl -> auto-unfilters & shows in UI immediately
+    # 3. 1-click inline PATCH rates custompolishnews.pl -> auto-unfilters & enqueues dirty work (zero inline pub scan!)
     patch_media = await client.patch(
         "/api/admin/media-outlets/custompolishnews.pl",
         json={
@@ -173,34 +184,57 @@ async def test_media_seed_filtering_and_admin_hitl_workflow(
     assert patch_media.status_code == 200
     assert patch_media.json()["outlet"]["is_filtered_out"] is False
     assert patch_media.json()["outlet"]["reliability_score"] == pytest.approx(0.90)
-    assert patch_media.json()["publications_updated"] == 1
+    assert patch_media.json()["queued_for_precompute"] is True
 
-    public_pubs_after = (await client.get("/api/publications")).json()["items"]
-    assert {p["id"] for p in public_pubs_after} == {
-        str(pub_reuters.id),
-        str(pub_unknown.id),
-    }
-
-    # Explicitly filtering out a rated outlet hides it from UI while keeping its rating & DB row
+    # Explicitly hiding and re-enabling a media outlet works cleanly in BOTH directions
     hide_reuters = await client.patch(
         "/api/admin/media-outlets/reuters.com",
-        json={"is_filtered_out": True},
+        json={"is_visible": False},
     )
     assert hide_reuters.status_code == 200
+    assert hide_reuters.json()["outlet"]["is_visible"] is False
     assert hide_reuters.json()["outlet"]["is_filtered_out"] is True
-    public_pubs_hidden = (await client.get("/api/publications")).json()["items"]
-    assert [p["id"] for p in public_pubs_hidden] == [str(pub_unknown.id)]
-    reuters_still_stored = (
-        await client.get(f"/api/publications/{pub_reuters.id}")
-    ).json()
-    assert reuters_still_stored["media_hidden"] is True
-    assert reuters_still_stored["media_leaning"] == "center"
+    assert hide_reuters.json()["outlet"]["human_verified"] is True
+    assert (
+        "manually hidden" in hide_reuters.json()["outlet"]["visibility_reason"].lower()
+    )
 
-    # Re-running batch media_enrichment preserves moderator-verified edits
-    reseed = await run_batch_job(db_session, "media_enrichment")
-    assert reseed["preserved_verified"] >= 1
+    # Toggling back from Filtered out -> Visible MUST succeed and appear in `visibility=visible`
+    show_reuters = await client.patch(
+        "/api/admin/media-outlets/reuters.com",
+        json={"is_visible": True},
+    )
+    assert show_reuters.status_code == 200
+    assert show_reuters.json()["outlet"]["is_visible"] is True
+    assert show_reuters.json()["outlet"]["is_filtered_out"] is False
+    vis_list = (await client.get("/api/admin/media-outlets?visibility=visible")).json()
+    assert any(o["domain"] == "reuters.com" for o in vis_list["items"])
 
-    # 4. Moderator edits person bio -> locks origin='manual' & purges junk person
+    dirty_rows = (await db_session.exec(select(DirtyWorkQueue))).all()
+    assert any(d.reason == "media_outlet_updated" for d in dirty_rows)
+
+    # 4. Editable DB reference configs (geo_scope & weight_policy) via /api/admin
+    wp_put = await client.put(
+        "/api/admin/weight-policies",
+        json={
+            "source_type": "person",
+            "label": "ATTENDED",
+            "target_type": "event",
+            "base_weight": 1.8,
+            "decay_scale_hours": 18.0,
+            "secondary_scale_hours": 168.0,
+            "fast_weight": 0.58,
+        },
+    )
+    assert wp_put.status_code == 200
+    assert wp_put.json()["policy"]["human_verified"] is True
+    sys_pols = (await client.get("/api/system/weight-policies")).json()["policies"]
+    assert any(
+        p["policy_key"] == "person:ATTENDED:event" and p["base_weight"] == 1.8
+        for p in sys_pols
+    )
+
+    # 5. Moderator edits person bio -> locks origin='manual' & purges junk person
     patch_resp = await client.patch(
         f"/api/admin/entities/{person_high_links.id}",
         json={
@@ -312,8 +346,6 @@ async def test_duplicate_people_embedding_review_merge_and_dismiss(
     await db_session.commit()
 
     # Candidate rows populated offline by the caatch-find-duplicate-people K8s CronJob
-    from app.models.duplicate_candidate import PersonDuplicateCandidate
-
     cand_sikorski = PersonDuplicateCandidate(
         person_a_id=p_canonical.id,
         person_b_id=p_dup.id,
@@ -382,42 +414,40 @@ async def test_pipeline_catalog_on_demand_last_5_runs_and_kibana_error_logs(
     client: AsyncClient,
     db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     monkeypatch.setenv("KIBANA_PUBLIC_URL", "http://localhost:5601")
     monkeypatch.setenv("KIBANA_DATA_VIEW_ID", "caatch-logs-dev")
 
-    # Record 6 runs (5 succeeded + 1 failed) to verify limit=5 cap & Kibana error deep-link
+    base_ts = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=10)
+    # Persist 6 runs (5 succeeded + 1 newest failed) simulating `caatch-pipelines` CronJob runs
     for idx in range(5):
-        await record_pipeline_run(
-            db_session,
-            "quality_check",
-            partial(_async_ok, {"iteration": idx}),
+        ts = base_ts + timedelta(seconds=idx * 10)
+        db_session.add(
+            PipelineRun(
+                pipeline_name="quality_check",
+                status="succeeded",
+                started_at=ts,
+                finished_at=ts + timedelta(seconds=2),
+                duration_ms=2000.0,
+                summary_json=json.dumps({"iteration": idx}),
+            )
         )
 
-    logger = logging.getLogger("caatch")
-    prev_prop = logger.propagate
-    logger.propagate = True
-    try:
-        with caplog.at_level(logging.ERROR, logger="caatch"):
-            fail_res = await record_pipeline_run(
-                db_session,
-                "quality_check",
-                _async_boom,
-                suppress_errors=True,
-            )
-    finally:
-        logger.propagate = prev_prop
-
-    assert fail_res["status"] == "failed"
-    fail_run_id = fail_res["run_id"]
-    assert any(
-        getattr(r, "pipeline", {}).get("run_id") == fail_run_id
-        and getattr(r, "error", {}).get("type") == "RuntimeError"
-        for r in caplog.records
+    fail_ts = base_ts + timedelta(seconds=90)
+    failed_run = PipelineRun(
+        pipeline_name="quality_check",
+        status="failed",
+        started_at=fail_ts,
+        finished_at=fail_ts + timedelta(seconds=1),
+        duration_ms=1120.0,
+        error_message="RuntimeError: simulated pipeline crash",
+        error_traceback="Traceback (most recent call last):\n  RuntimeError: simulated pipeline crash",
     )
+    db_session.add(failed_run)
+    await db_session.commit()
+    fail_run_id = str(failed_run.id)
 
-    # 1. Pipeline catalog returns tile summary with latest failed run + Kibana link
+    # 1. Pipeline catalog returns tile summary with latest failed run + Kibana Discover & Dashboard links
     cat_resp = await client.get("/api/system/pipelines/catalog")
     assert cat_resp.status_code == 200
     cat_items = {item["pipeline_name"]: item for item in cat_resp.json()["items"]}
@@ -432,6 +462,10 @@ async def test_pipeline_catalog_on_demand_last_5_runs_and_kibana_error_logs(
     assert kibana_url.startswith("http://localhost:5601/app/discover#/")
     assert fail_run_id in kibana_url
     assert "caatch-logs-dev" in kibana_url
+    dash_url = qc["latest_run"]["kibana_dashboard_url"]
+    assert dash_url is not None
+    assert "caatch-pipeline-run-logs-dev" in dash_url
+    assert fail_run_id in dash_url
 
     # 2. On-demand last-5-runs endpoint returns strictly the newest 5 runs
     hist_resp = await client.get("/api/system/pipelines/quality_check/runs?limit=5")
@@ -442,25 +476,70 @@ async def test_pipeline_catalog_on_demand_last_5_runs_and_kibana_error_logs(
     assert runs[0]["status"] == "failed"
     assert runs[0]["kibana_logs_url"] == kibana_url
 
-    # Unit check for URL builder when KIBANA_PUBLIC_URL is cleared outside dev Logstash
+    # 3. Admin overview reads precomputed `AdminOverviewProjection` PK fast-path when present
+    db_session.add(
+        AdminOverviewProjection(
+            id=1,
+            graph_json=json.dumps(
+                {
+                    "total_entities": 234000,
+                    "entities_by_type": {
+                        "person": 62000,
+                        "event": 63000,
+                        "organization": 42000,
+                        "place": 11000,
+                        "publication": 56000,
+                    },
+                    "total_connections": 495000,
+                    "total_media_outlets": 224,
+                }
+            ),
+            media_distribution_json=json.dumps(
+                {
+                    "total_publications": 56000,
+                    "rated_publications": 40000,
+                    "visible_publications": 39500,
+                    "hidden_publications": 16500,
+                    "avg_reliability": 0.84,
+                    "by_leaning": {
+                        "center": 20000,
+                        "center_left": 10000,
+                        "center_right": 10000,
+                    },
+                }
+            ),
+            updated_at=datetime.now(UTC).replace(tzinfo=None),
+        )
+    )
+    await db_session.commit()
+    ov_resp = await client.get("/api/admin/overview")
+    assert ov_resp.status_code == 200
+    ov = ov_resp.json()
+    assert ov["graph"]["total_entities"] == 234000
+    assert ov["graph"]["total_connections"] == 495000
+    assert ov["media_distribution"]["rated_publications"] == 40000
+    assert ov["projection_updated_at"] is not None
+
+    # Unit check for URL builders when KIBANA_PUBLIC_URL is cleared outside dev Logstash
     monkeypatch.delenv("KIBANA_PUBLIC_URL", raising=False)
     monkeypatch.delenv("LOGSTASH_HTTP_URL", raising=False)
+    now_dt = datetime.now(UTC).replace(tzinfo=None)
     assert (
         build_kibana_pipeline_logs_url(
             run_id=str(uuid.uuid4()),
             pipeline_name="deduplicate",
-            started_at=datetime.now(UTC).replace(tzinfo=None),
+            started_at=now_dt,
         )
         is None
     )
-
-
-async def _async_ok(payload: dict[str, object]) -> dict[str, object]:
-    return payload
-
-
-async def _async_boom() -> dict[str, object]:
-    raise RuntimeError("simulated pipeline crash")
+    assert (
+        build_kibana_pipeline_dashboard_url(
+            run_id=str(uuid.uuid4()),
+            pipeline_name="deduplicate",
+            started_at=now_dt,
+        )
+        is None
+    )
 
 
 @pytest.mark.asyncio
@@ -468,8 +547,6 @@ async def test_storyline_i18n_locale_overlay(
     client: AsyncClient,
     db_session: AsyncSession,
 ) -> None:
-    import json
-
     person = Entity(
         type=EntityType.person,
         name="Donald Tusk",
@@ -541,10 +618,6 @@ async def test_homepage_feed_serves_batch_scope_projection_without_runtime_compu
     client: AsyncClient,
     db_session: AsyncSession,
 ) -> None:
-    import json
-
-    from app.models.projections import PersonFeedScopeMeta, PersonFeedScopeRank
-
     pid = uuid.uuid4()
     ev_id = uuid.uuid4()
     conn_id = uuid.uuid4()
