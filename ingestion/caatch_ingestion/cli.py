@@ -191,6 +191,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional backend URL (e.g. http://caatch-backend:8000/api/system/recompute-scores) called after ingest.",
     )
     p_ingest.add_argument(
+        "--cluster-events-url",
+        type=str,
+        default=os.getenv("CLUSTER_EVENTS_URL"),
+        help="Optional backend URL (e.g. http://caatch-backend:8000/api/system/jobs/cluster_events) called after ingest.",
+    )
+    p_ingest.add_argument(
         "--include-wikidata",
         action="store_true",
         help="When using --stream, also run incremental Wikidata discovery.",
@@ -242,6 +248,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--recompute-url",
         type=str,
         default=os.getenv("RECOMPUTE_SCORES_URL"),
+    )
+    p_watch.add_argument(
+        "--cluster-events-url",
+        type=str,
+        default=os.getenv("CLUSTER_EVENTS_URL"),
     )
     p_watch.add_argument("--wikidata-every", type=int, default=24)
     p_watch.add_argument("--compact-every", type=int, default=24)
@@ -321,6 +332,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--recompute-url",
         type=str,
         default=os.getenv("RECOMPUTE_SCORES_URL"),
+    )
+    p_backfill.add_argument(
+        "--cluster-events-url",
+        type=str,
+        default=os.getenv("CLUSTER_EVENTS_URL"),
     )
     p_backfill.add_argument("--max-retries", type=int, default=5)
     p_backfill.add_argument("--backoff-base", type=float, default=1.0)
@@ -731,6 +747,7 @@ def main(argv: list[str] | None = None) -> int:
                     database_url=args.database_url,
                     auto_load=args.auto_load,
                     recompute_url=args.recompute_url,
+                    cluster_events_url=args.cluster_events_url,
                     retry_policy=policy,
                 )
             )
@@ -796,6 +813,7 @@ def main(argv: list[str] | None = None) -> int:
                 database_url=args.database_url,
                 auto_load=args.auto_load,
                 recompute_url=args.recompute_url,
+                cluster_events_url=args.cluster_events_url,
                 retry_policy=policy,
                 max_cycles=args.max_cycles,
             )
@@ -911,6 +929,7 @@ def main(argv: list[str] | None = None) -> int:
                 concurrency=max(1, args.concurrency),
                 retry_policy=policy,
                 recompute_url=args.recompute_url,
+                cluster_events_url=args.cluster_events_url,
             )
         )
         print(f"Backfill filter    : {bf_res.filter_summary}")

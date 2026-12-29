@@ -16,8 +16,8 @@
         </div>
         <nav class="topbar-links" aria-label="Primary links">
           <a href="#overview">Overview</a>
+          <a href="pipelines.html">Pipelines</a>
           <a href="#data-model">Data Model</a>
-          <a href="#ingestion">Ingestion</a>
           <a href="#scoring">Scoring</a>
           <a href="#governance">Governance</a>
           <a href="https://github.com/kplutno/caatch" target="_blank" rel="noopener noreferrer">GitHub</a>
@@ -27,6 +27,12 @@
 
     <div class="layout">
       <aside class="sidebar" aria-label="Table of contents">
+        <p class="nav-heading">Pages</p>
+        <ul class="nav-list" style="margin-bottom: 20px;">
+          <li><a href="index.html" style="color: #181817; font-weight: 600;">How catch works</a></li>
+          <li><a href="pipelines.html">Pipelines Catalog</a></li>
+        </ul>
+
         <p class="nav-heading">Contents</p>
         <ul class="nav-list">
           <li><a href="#overview">1. Overview &amp; User Value</a></li>
@@ -153,8 +159,8 @@
                   <td>Tracks <code>occurred_at</code> separately from <code>published_at</code> so retrospectives keep their historical date.</td>
                 </tr>
                 <tr>
-                  <td><strong>Fictional &amp; Manual Locks</strong></td>
-                  <td><code>is_fictional</code> badges fictional figures; <code>origin = manual</code> protects human edits from overwrites.</td>
+                  <td><strong>Fictional, Journalists &amp; Locks</strong></td>
+                  <td><code>is_fictional</code> badges fictional figures; <code>is_journalist</code> tracks article authors via zero-weight <code>AUTHORED</code> links (excluded from the main feed and ready for leaning/reliability classification); <code>origin = manual</code> protects human edits.</td>
                 </tr>
               </tbody>
             </table>
@@ -253,12 +259,37 @@
             </p>
           </div>
 
-          <h3>4. Event Previews on People Cards</h3>
+          <h3>4. Smart Event Sorting for People</h3>
           <p>
-            People cards rank events by <code>0.65 &middot; F + 0.35 &middot; w<sub>norm</sub></code>, showing active
-            events within the ~7-day window (<var>F</var> &ge; 0.18) or falling back to up to two top historical
-            milestones. Events from today show local time (<code>Today, HH:MM</code>); earlier events show only the date.
+            Pure chronological order lets single-outlet stubs bury major summits from yesterday, while pure raw weight
+            lets multiple records of the same press conference crowd out everything else that week. Both people cards
+            and the Person Details <em>Events</em> tab use a <strong>Smart</strong> utility score with diversity
+            reranking (and users can also switch to strict <em>Recent</em> or <em>Impact</em> order).
           </p>
+          <div class="equation-group">
+            <p class="equation">
+              <var>C</var>(<var>e</var>) &nbsp;=&nbsp;
+              <span class="eq-frac"><span class="eq-num">ln(1 + <var>w</var>)</span><span class="eq-den">ln(1 + <var>w</var>) + 2</span></span>
+            </p>
+            <p class="equation">
+              <var>U</var>(<var>p</var>, <var>e</var>) &nbsp;=&nbsp;
+              ( 0.50 &middot; <var>F</var> + 0.35 &middot; <var>C</var> + 0.15 &middot; <var>F</var> &middot; <var>C</var> )
+              &middot; <var>R</var><sub>role</sub> &middot; <var>Q</var><sub>context</sub>
+            </p>
+            <p class="equation">
+              MMR(<var>e</var>) &nbsp;=&nbsp; <var>U</var>(<var>p</var>, <var>e</var>) &minus; 0.28 &middot;
+              max<sub><var>s</var> &isin; Selected</sub> sim<sub>72h</sub>(<var>e</var>, <var>s</var>)
+            </p>
+            <p class="eq-caption">
+              The synergy term (<var>F</var> &middot; <var>C</var>) rewards events that are both fresh and multi-outlet
+              corroborated. Direct participation (<code>ATTENDED</code>) keeps <var>R</var><sub>role</sub> = 1.0 versus
+              0.85 for indirect mentions, and dated descriptive titles score <var>Q</var><sub>context</sub> = 1.0 versus
+              0.78 for sparse stubs. Maximal Marginal Relevance (MMR) gently demotes near-duplicate headlines within 72
+              hours so each person's timeline stays varied. People cards show up to 10 active events
+              (<var>F</var> &ge; 0.18) or fall back to two top historical milestones, displaying local time
+              (<code>Today, HH:MM</code>) for today's events and date only for earlier ones.
+            </p>
+          </div>
         </section>
 
         <!-- 5. OBJECTIVITY & GOVERNANCE -->
@@ -344,7 +375,9 @@
 
           <p>
             Public reading requires no login. Editorial tools and administration are protected by role-based access
-            (<em>Reader</em>, <em>Moderator</em>, <em>Admin</em>) with audit logging of manual edits.
+            (<em>Reader</em>, <em>Moderator</em>, <em>Admin</em>) with audit logging of manual edits. For a complete
+            reference of every streaming, grouping, scoring, and maintenance job, see the
+            <a href="pipelines.html">Pipelines Catalog</a>.
           </p>
         </section>
 

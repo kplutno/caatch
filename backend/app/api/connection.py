@@ -16,9 +16,10 @@ from app.models.connection import (
     ConnectionRead,
     get_entity_by_id,
 )
+from app.models.entity import EntityType
 from app.models.pagination import PaginatedResponse
 from app.models.source import SourceReference
-from app.services.cache import invalidate_entity_caches
+from app.services.event_clustering_pipeline import cluster_publications_into_events
 from app.services.freshness import recompute_entity_scores
 
 router = APIRouter(prefix="/api/connections")
@@ -93,10 +94,21 @@ async def create_connection(
     session.add(db_connection)
     await session.commit()
     await session.refresh(db_connection)
-    invalidate_entity_caches()
     await recompute_entity_scores(
         session, [db_connection.source_id, db_connection.target_id]
     )
+    # Event-driven clustering: when a Publication gains a new entity/event mention,
+    # re-evaluate ONLY that publication against active ±72h events so sibling stories group cleanly.
+    if (
+        source.type == EntityType.publication
+        and db_connection.label == ConnectionLabel.MENTIONS
+    ):
+        await cluster_publications_into_events(
+            session,
+            publication_ids=[db_connection.source_id],
+            only_unembedded=False,
+            recompute_touched_weights=True,
+        )
     return db_connection
 
 
@@ -140,6 +152,5 @@ async def delete_connection(
     )
     await session.delete(db_connection)
     await session.commit()
-    invalidate_entity_caches()
     await recompute_entity_scores(session, affected_ids)
     return {"message": "Connection deleted successfully"}

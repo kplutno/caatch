@@ -95,6 +95,12 @@ async def read_event_publications(
     event_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
     include_sources: bool = False,
+    group_duplicates: Annotated[
+        bool,
+        Query(
+            description="Group identical or syndicated articles shared across different pages into one entry"
+        ),
+    ] = True,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
 ):
@@ -106,6 +112,7 @@ async def read_event_publications(
         "Event",
         counterpart_type=EntityType.publication,
         include_sources=include_sources,
+        group_duplicate_articles=group_duplicates,
         page=page,
         page_size=page_size,
     )

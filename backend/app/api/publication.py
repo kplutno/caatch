@@ -19,6 +19,7 @@ from app.models.entity import EntityType
 from app.models.pagination import PaginatedResponse
 from app.models.person import WeightedConnectionRead
 from app.models.publication import PublicationCreate, PublicationRead
+from app.services.event_clustering_pipeline import cluster_publications_into_events
 
 router = APIRouter(prefix="/api/publications", tags=["publications"])
 
@@ -28,7 +29,16 @@ async def create_publication(
     publication: PublicationCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
 ):
-    return await create_typed_entity(session, EntityType.publication, publication)
+    created = await create_typed_entity(session, EntityType.publication, publication)
+    # Event-driven grouping: immediately match ONLY this newly created publication
+    # against active candidate events in the ±72h window (old events untouched).
+    await cluster_publications_into_events(
+        session,
+        publication_ids=[created.id],
+        only_unembedded=False,
+        recompute_touched_weights=True,
+    )
+    return created
 
 
 @router.get("", response_model=PaginatedResponse[PublicationRead])

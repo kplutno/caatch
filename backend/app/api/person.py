@@ -19,6 +19,7 @@ from app.models.entity import EntityType
 from app.models.pagination import PaginatedResponse
 from app.models.person import PersonCreate, PersonRead, WeightedConnectionRead
 from app.models.similarity import SimilarPersonRead
+from app.services.event_ranking import PersonEventSort
 from app.services.similarity_pipeline import get_similar_people
 
 router = APIRouter(prefix="/api/persons", tags=["persons"])
@@ -45,6 +46,12 @@ async def read_persons(
         bool | None,
         Query(description="Optional filter for fictional characters (true/false)"),
     ] = None,
+    is_journalist: Annotated[
+        bool | None,
+        Query(
+            description="Filter journalists (default false: journalists are excluded from the main people feed)"
+        ),
+    ] = False,
     sort: Annotated[
         SortOrder, Query(description="Sort order: 'name', 'freshness', or 'relevance'")
     ] = "name",
@@ -93,6 +100,7 @@ async def read_persons(
         occurred_from=occurred_from,
         occurred_to=occurred_to,
         is_fictional=is_fictional,
+        is_journalist=is_journalist,
         sort=sort,
         include_sources=include_sources,
         source_name=source_name,
@@ -145,6 +153,12 @@ async def read_person_connections(
     include_sources: Annotated[
         bool, Query(description="Include clickable provenance source links")
     ] = False,
+    sort: Annotated[
+        PersonEventSort,
+        Query(
+            description="Event sort order when entity_type='event': 'smart' (default), 'recent', or 'impact'"
+        ),
+    ] = "smart",
     page: int = Query(default=1, ge=1, description="1-based page number"),
     page_size: int = Query(default=15, ge=1, le=100, description="Items per page"),
 ):
@@ -155,6 +169,7 @@ async def read_person_connections(
         "Person",
         counterpart_type=entity_type,
         include_sources=include_sources,
+        event_sort=sort if entity_type == EntityType.event else None,
         page=page,
         page_size=page_size,
     )

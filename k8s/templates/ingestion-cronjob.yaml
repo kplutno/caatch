@@ -3,6 +3,7 @@
 {{- $dbUrl := printf "cockroachdb+asyncpg://%s%s@%s:%v/%s" .Values.cockroach.user (ternary (printf ":%s" .Values.cockroach.password) "" (ne .Values.cockroach.password "")) (default (printf "%s-cockroach" $fullName) .Values.cockroach.host) .Values.cockroach.port .Values.cockroach.database -}}
 {{- $recomputeUrl := printf "http://%s-backend:%v/api/system/refresh-weights" $fullName .Values.backend.service.port -}}
 {{- $streamRecomputeUrl := printf "http://%s-backend:%v/api/system/jobs/refresh_weights?stale_after_hours=6" $fullName .Values.backend.service.port -}}
+{{- $streamClusterEventsUrl := printf "http://%s-backend:%v/api/system/jobs/cluster_events?lookback_hours=72" $fullName .Values.backend.service.port -}}
 {{- $dedupUrl := printf "http://%s-backend:%v/api/system/deduplicate" $fullName .Values.backend.service.port -}}
 {{- $similarityUrl := printf "http://%s-backend:%v/api/system/compute-similarities" $fullName .Values.backend.service.port -}}
 {{- $enrichUrl := printf "http://%s-backend:%v/api/system/enrich-descriptions" $fullName .Values.backend.service.port -}}
@@ -67,6 +68,8 @@ spec:
                 value: {{ .Values.backend.auth.internalServiceToken | quote }}
               {{- end }}
               {{- if .Values.ingestion.autoLoad }}
+              - name: CLUSTER_EVENTS_URL
+                value: {{ $streamClusterEventsUrl | quote }}
               - name: RECOMPUTE_SCORES_URL
                 value: {{ $streamRecomputeUrl | quote }}
               {{- end }}
@@ -572,6 +575,8 @@ spec:
           - name: DATABASE_URL
             value: {{ $dbUrl | quote }}
           {{- if .Values.ingestion.autoLoad }}
+          - name: CLUSTER_EVENTS_URL
+            value: {{ $streamClusterEventsUrl | quote }}
           - name: RECOMPUTE_SCORES_URL
             value: {{ $streamRecomputeUrl | quote }}
           {{- end }}

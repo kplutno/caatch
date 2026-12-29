@@ -208,7 +208,7 @@ describe('PersonDetailPage', () => {
     expect(screen.queryByText('Publication')).not.toBeInTheDocument();
   });
 
-  it('prefetches tab connections on hover without duplicate requests', async () => {
+  it('fetches fresh uncached tab connections when switching tabs', async () => {
     const user = userEvent.setup();
     render(<PersonDetailPage />);
 
@@ -219,25 +219,22 @@ describe('PersonDetailPage', () => {
     });
 
     const eventsTab = screen.getByRole('tab', { name: 'Events' });
-    await user.hover(eventsTab);
+    await user.click(eventsTab);
 
     await waitFor(() => {
-      expect(global.fetch).toHaveBeenCalledWith(
-        expect.stringContaining(
-          '/api/persons/p-1/connections?page=1&page_size=15&include_sources=true&entity_type=event'
-        )
-      );
+      expect(mockReplace).toHaveBeenCalledWith('/person?id=p-1&tab=event', {
+        scroll: false,
+      });
     });
 
-    const eventFetchesAfterFirstHover = global.fetch.mock.calls.filter(([u]) =>
-      String(u).includes('entity_type=event')
-    ).length;
-    await user.unhover(eventsTab);
-    await user.hover(eventsTab);
-    const eventFetchesAfterSecondHover = global.fetch.mock.calls.filter(([u]) =>
-      String(u).includes('entity_type=event')
-    ).length;
-    expect(eventFetchesAfterSecondHover).toBe(eventFetchesAfterFirstHover);
+    // Verify all connection fetches explicitly disable browser/client caching
+    const connFetchCalls = global.fetch.mock.calls.filter(([u]) =>
+      String(u).includes('/connections?')
+    );
+    expect(connFetchCalls.length).toBeGreaterThan(0);
+    for (const [, opts] of connFetchCalls) {
+      expect(opts?.cache).toBe('no-store');
+    }
   });
 
   it('links event name and navigates to event details when clicking event tile', async () => {

@@ -102,6 +102,18 @@ async def trigger_score_recompute(
         return False
 
 
+async def trigger_event_clustering(
+    cluster_url: str, *, retry_policy: RetryPolicy
+) -> bool:
+    """POST to backend `/api/system/jobs/cluster_events` (or `/cluster-events`) after ingest."""
+    try:
+        await trigger_backend_pipeline(cluster_url, retry_policy=retry_policy)
+        return True
+    except (httpx.HTTPError, httpx.TimeoutException) as exc:
+        logger.warning("Event clustering trigger failed after retries: %s", exc)
+        return False
+
+
 async def _stream_slice_list(
     slices: list[str],
     *,
@@ -197,6 +209,7 @@ async def run_backfill(
     gdelt_client: GdeltClient | None = None,
     database_url: str | None = None,
     recompute_url: str | None = None,
+    cluster_events_url: str | None = None,
 ) -> StreamCycleResult:
     """Drain failed/missed windows from `pending_backfills` or an explicit [from_ts, to_ts] range."""
     policy = retry_policy or RetryPolicy()
@@ -399,6 +412,9 @@ async def run_backfill(
                     if good_ts:
                         last_ts = good_ts
 
+        if cluster_events_url and (ent_total > 0 or conn_total > 0):
+            await trigger_event_clustering(cluster_events_url, retry_policy=policy)
+
         if recompute_url and (ent_total > 0 or conn_total > 0):
             await trigger_score_recompute(recompute_url, retry_policy=policy)
 
@@ -431,6 +447,7 @@ async def run_stream_cycle(
     database_url: str | None = None,
     auto_load: bool = False,
     recompute_url: str | None = None,
+    cluster_events_url: str | None = None,
     retry_policy: RetryPolicy | None = None,
     gdelt_client: GdeltClient | None = None,
 ) -> StreamCycleResult:
@@ -587,6 +604,9 @@ async def run_stream_cycle(
                 conn_total += rss_metrics.connections_written
                 src_total += rss_metrics.sources_written
 
+        if cluster_events_url and (ent_total > 0 or conn_total > 0):
+            await trigger_event_clustering(cluster_events_url, retry_policy=policy)
+
         if recompute_url and (ent_total > 0 or conn_total > 0):
             await trigger_score_recompute(recompute_url, retry_policy=policy)
 
@@ -630,6 +650,7 @@ async def run_watch_daemon(
     database_url: str | None = None,
     auto_load: bool = False,
     recompute_url: str | None = None,
+    cluster_events_url: str | None = None,
     retry_policy: RetryPolicy | None = None,
     max_cycles: int | None = None,
 ) -> int:
@@ -663,6 +684,7 @@ async def run_watch_daemon(
                 database_url=database_url,
                 auto_load=auto_load,
                 recompute_url=recompute_url,
+                cluster_events_url=cluster_events_url,
                 retry_policy=policy,
             )
             consecutive_errors = 0

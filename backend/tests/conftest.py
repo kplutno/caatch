@@ -10,7 +10,6 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.database import get_session
 from app.main import app
-from app.services.cache import invalidate_entity_caches
 from app.services.security import (
     INTERNAL_TOKEN_HEADER,
     _internal_service_token,
@@ -42,11 +41,9 @@ async def db_session() -> AsyncGenerator[AsyncSession, None]:
         class_=AsyncSession,
         expire_on_commit=False,  # type: ignore[call-overload]
     )
-    invalidate_entity_caches()
     reset_rate_limits()
     async with async_session() as session:
         yield session
-    invalidate_entity_caches()
     reset_rate_limits()
 
     # Drop tables

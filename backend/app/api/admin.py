@@ -27,7 +27,6 @@ from app.models.media import (
 from app.models.source import SourceReference
 from app.models.user import User
 from app.observability import log_pipeline_event
-from app.services.cache import admin_dashboard_cache, invalidate_entity_caches
 from app.services.db_resilience import list_pipeline_runs, record_pipeline_run
 from app.services.dedup_pipeline import _NON_PERSON_EXACT, is_junk_person_name
 from app.services.media_registry import (
@@ -45,6 +44,9 @@ class ModeratorEntityPatch(BaseModel):
     description: str | None = None
     country_code: str | None = None
     country_name: str | None = None
+    is_journalist: bool | None = None
+    media_leaning: str | None = None
+    media_reliability: float | None = None
 
 
 @router.get("/overview")
@@ -53,9 +55,6 @@ async def get_admin_overview(
     _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
 ) -> dict[str, Any]:
     """Return data-quality summary, content counts, media spectrum, and recent runs."""
-    cached = admin_dashboard_cache.get("overview")
-    if cached is not None:
-        return dict(cached)
     entity_rows = (
         await session.exec(
             select(col(Entity.type), func.count()).group_by(col(Entity.type))
@@ -123,7 +122,6 @@ async def get_admin_overview(
         "latest_quality": latest_quality,
         "recent_runs": recent_runs,
     }
-    admin_dashboard_cache.set("overview", result)
     return result
 
 
@@ -134,10 +132,6 @@ async def get_hitl_moderation_queue(
     limit: int = Query(default=15, ge=1, le=50),
 ) -> dict[str, Any]:
     """Return concrete items needing human review (no static filler text)."""
-    cache_key = f"hitl:{limit}"
-    cached = admin_dashboard_cache.get(cache_key)
-    if cached is not None:
-        return dict(cached)
     unclassified_rows = (
         await session.exec(
             select(
@@ -245,7 +239,6 @@ async def get_hitl_moderation_queue(
             "golden_link_gaps": golden_gaps,
         },
     }
-    admin_dashboard_cache.set(cache_key, payload)
     return payload
 
 
@@ -291,7 +284,6 @@ async def seed_and_apply_media_outlets(
         return {**seed_stats, **apply_stats}
 
     payload = await record_pipeline_run(session, "media_enrichment", _run)
-    invalidate_entity_caches()
     log_pipeline_event("media_enrichment", stats=payload)
     return payload
 
@@ -345,7 +337,6 @@ async def upsert_media_outlet(
     await session.refresh(outlet)
 
     apply_stats = await apply_media_ratings_to_publications(session)
-    invalidate_entity_caches()
     return {"outlet": outlet.model_dump(), **apply_stats}
 
 
@@ -368,16 +359,24 @@ async def moderate_entity(
         ent.country_code = patch.country_code.strip().upper() or None
     if patch.country_name is not None:
         ent.country_name = patch.country_name.strip() or None
+    if patch.is_journalist is not None:
+        ent.is_journalist = patch.is_journalist
+    if patch.media_leaning is not None:
+        ent.media_leaning = patch.media_leaning.strip() or None
+    if patch.media_reliability is not None:
+        ent.media_reliability = max(0.0, min(1.0, float(patch.media_reliability)))
     ent.origin = "manual"
     session.add(ent)
     await session.commit()
     await session.refresh(ent)
-    invalidate_entity_caches()
     return {
         "id": str(ent.id),
         "name": ent.name,
         "description": ent.description,
         "country_code": ent.country_code,
+        "is_journalist": ent.is_journalist,
+        "media_leaning": ent.media_leaning,
+        "media_reliability": ent.media_reliability,
         "origin": ent.origin,
     }
 
@@ -405,5 +404,4 @@ async def moderator_purge_entity(
     )
     await session.delete(ent)
     await session.commit()
-    invalidate_entity_caches()
     return {"status": "deleted", "id": str(entity_id)}

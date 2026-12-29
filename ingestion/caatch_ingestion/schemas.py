@@ -11,7 +11,9 @@ ENTITY_TYPES: tuple[str, ...] = (
 )
 
 ENTITY_TYPE_ENUM = pl.Enum(list(ENTITY_TYPES))
-CONNECTION_LABEL_ENUM = pl.Enum(["MEMBER_OF", "LOCATED_IN", "ATTENDED", "MENTIONS"])
+CONNECTION_LABEL_ENUM = pl.Enum(
+    ["MEMBER_OF", "LOCATED_IN", "ATTENDED", "MENTIONS", "AUTHORED"]
+)
 TARGET_TYPE_ENUM = pl.Enum(
     ["person", "event", "place", "organization", "publication", "connection"]
 )
@@ -23,6 +25,7 @@ ALLOWED_CONNECTIONS: dict[str, dict[str, set[str]]] = {
         "LOCATED_IN": {"place"},
         "MEMBER_OF": {"organization"},
         "ATTENDED": {"event"},
+        "AUTHORED": {"publication"},
     },
     "organization": {
         "LOCATED_IN": {"place"},
@@ -62,6 +65,7 @@ ENTITY_SCHEMA: dict[str, pl.DataType] = {
     "published_at": pl.Datetime("us"),
     "source_updated_at": pl.Datetime("us"),
     "ingested_at": pl.Datetime("us"),
+    "is_journalist": pl.Boolean(),
     "updated_at": pl.Datetime("us", time_zone="UTC"),
     "ingest_date": pl.Date(),
 }

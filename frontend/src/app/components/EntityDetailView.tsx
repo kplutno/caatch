@@ -125,9 +125,6 @@ function EntityDetailInner({ kind }: { kind: SupportedDetailKind }) {
   const [connectionsError, setConnectionsError] = useState<string | null>(null);
   const [connectionsReloadTick, setConnectionsReloadTick] = useState(0);
 
-  const cacheRef = useRef<Map<string, PaginatedConnectionsResponse>>(new Map());
-  const prefetchingRef = useRef<Set<string>>(new Set());
-
   const buildConnectionsUrl = useCallback(
     (targetId: string, tab: string, page: number) => {
       const params = new URLSearchParams({
@@ -141,31 +138,6 @@ function EntityDetailInner({ kind }: { kind: SupportedDetailKind }) {
       return `${API_URL}${cfg.apiBase}/${encodeURIComponent(targetId)}/${cfg.connectionsSuffix}?${params.toString()}`;
     },
     [cfg.apiBase, cfg.connectionsSuffix]
-  );
-
-  const prefetchConnections = useCallback(
-    (tab: string, page: number) => {
-      if (!entityId) return;
-      const cacheKey = `${entityId}:${tab}:${page}`;
-      if (cacheRef.current.has(cacheKey) || prefetchingRef.current.has(cacheKey)) {
-        return;
-      }
-      prefetchingRef.current.add(cacheKey);
-      fetch(buildConnectionsUrl(entityId, tab, page))
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data: PaginatedConnectionsResponse | null) => {
-          if (data && Array.isArray(data.items)) {
-            cacheRef.current.set(cacheKey, data);
-          }
-        })
-        .catch(() => {
-          // Best-effort hover prefetch
-        })
-        .finally(() => {
-          prefetchingRef.current.delete(cacheKey);
-        });
-    },
-    [entityId, buildConnectionsUrl]
   );
 
   useEffect(() => {
@@ -219,17 +191,6 @@ function EntityDetailInner({ kind }: { kind: SupportedDetailKind }) {
 
   useEffect(() => {
     if (!entityId) return;
-    const cacheKey = `${entityId}:${activeTab}:${currentPage}`;
-    const cached = cacheRef.current.get(cacheKey);
-    if (cached) {
-      setConnections(cached.items);
-      setTotalConnections(cached.total);
-      setTotalPages(cached.total_pages);
-      setConnectionsError(null);
-      setIsLoadingConnections(false);
-      return;
-    }
-
     const controller = new AbortController();
     let cancelled = false;
 
@@ -237,14 +198,13 @@ function EntityDetailInner({ kind }: { kind: SupportedDetailKind }) {
       try {
         const res = await fetch(
           buildConnectionsUrl(entityId, activeTab, currentPage),
-          { signal: controller.signal }
+          { signal: controller.signal, cache: 'no-store' }
         );
         if (!res.ok) {
           throw new Error('server_error');
         }
         const data: PaginatedConnectionsResponse = await res.json();
         if (cancelled) return;
-        cacheRef.current.set(cacheKey, data);
         setConnections(data.items);
         setTotalConnections(data.total);
         setTotalPages(data.total_pages);
@@ -285,10 +245,7 @@ function EntityDetailInner({ kind }: { kind: SupportedDetailKind }) {
     if (fromPersonId) params.set('from_person', fromPersonId);
     if (nextTab !== 'all') params.set('tab', nextTab);
     if (nextPage > 1) params.set('page', String(nextPage));
-    const nextCacheKey = `${entityId}:${nextTab}:${nextPage}`;
-    if (!cacheRef.current.has(nextCacheKey)) {
-      setIsLoadingConnections(true);
-    }
+    setIsLoadingConnections(true);
     router.replace(`${cfg.routeBase}?${params.toString()}`, { scroll: false });
   };
 
@@ -452,8 +409,6 @@ function EntityDetailInner({ kind }: { kind: SupportedDetailKind }) {
                       type="button"
                       role="tab"
                       aria-selected={isActive}
-                      onMouseEnter={() => prefetchConnections(tab.id, 1)}
-                      onFocus={() => prefetchConnections(tab.id, 1)}
                       onClick={() => navigateWithParams(tab.id, 1)}
                       className={`inline-flex items-center h-7 px-2.5 rounded-md text-xs font-medium leading-none border transition-colors cursor-pointer ${
                         isActive
@@ -476,9 +431,6 @@ function EntityDetailInner({ kind }: { kind: SupportedDetailKind }) {
                   <button
                     type="button"
                     onClick={() => {
-                      cacheRef.current.delete(
-                        `${entityId}:${activeTab}:${currentPage}`
-                      );
                       setIsLoadingConnections(true);
                       setConnectionsError(null);
                       setConnectionsReloadTick((t) => t + 1);
@@ -591,11 +543,6 @@ function EntityDetailInner({ kind }: { kind: SupportedDetailKind }) {
                   <button
                     type="button"
                     disabled={currentPage <= 1}
-                    onMouseEnter={() => {
-                      if (currentPage > 1) {
-                        prefetchConnections(activeTab, currentPage - 1);
-                      }
-                    }}
                     onClick={() =>
                       navigateWithParams(
                         activeTab,
@@ -615,11 +562,6 @@ function EntityDetailInner({ kind }: { kind: SupportedDetailKind }) {
                   <button
                     type="button"
                     disabled={currentPage >= totalPages}
-                    onMouseEnter={() => {
-                      if (currentPage < totalPages) {
-                        prefetchConnections(activeTab, currentPage + 1);
-                      }
-                    }}
                     onClick={() =>
                       navigateWithParams(
                         activeTab,

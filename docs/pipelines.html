@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>catch — Pipelines</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <a href="index.html" style="text-decoration: none; color: inherit;">catch</a>
+          <span class="brand-sep">/</span>
+          <span class="brand-sub">Pipelines</span>
+        </div>
+        <nav class="topbar-links" aria-label="Primary links">
+          <a href="index.html">Overview</a>
+          <a href="pipelines.html" style="color: #181817; font-weight: 600;">Pipelines</a>
+          <a href="index.html#data-model">Data Model</a>
+          <a href="index.html#scoring">Scoring</a>
+          <a href="https://github.com/kplutno/caatch" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </nav>
+      </div>
+    </header>
+
+    <div class="layout">
+      <aside class="sidebar" aria-label="Table of contents">
+        <p class="nav-heading">Pages</p>
+        <ul class="nav-list" style="margin-bottom: 20px;">
+          <li><a href="index.html">How catch works</a></li>
+          <li><a href="pipelines.html" style="color: #181817; font-weight: 600;">Pipelines Catalog</a></li>
+        </ul>
+
+        <p class="nav-heading">On this page</p>
+        <ul class="nav-list">
+          <li><a href="#catalog">1. All Pipelines</a></li>
+          <li><a href="#ingest-stream">2. Live News Streaming</a></li>
+          <li><a href="#cluster-events">3. Event Grouping</a></li>
+          <li><a href="#distributed-scaling">4. Event-Driven Scaling</a></li>
+          <li><a href="#refresh-weights">5. Weight Refresh</a></li>
+          <li><a href="#reference-sync">6. Civic &amp; Reference Sync</a></li>
+          <li><a href="#graph-hygiene">7. Deduplication &amp; Hygiene</a></li>
+          <li><a href="#similarity-enrichment">8. Similarity &amp; Bios</a></li>
+          <li><a href="#quality-storage">9. Quality &amp; Storage</a></li>
+        </ul>
+      </aside>
+
+      <main class="content">
+        <!-- INTRO -->
+        <section id="catalog" class="intro">
+          <h1>Data &amp; Intelligence Pipelines</h1>
+          <p>
+            Every automated job in <strong>catch</strong> has a single responsibility, an explicit freshness boundary,
+            and built-in protection so historical records and manual editorial locks are never needlessly recomputed or
+            overwritten.
+          </p>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Pipeline</th>
+                  <th>Trigger</th>
+                  <th>Core Purpose</th>
+                  <th>Efficiency Guard</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><a href="#ingest-stream"><strong>ingest-stream</strong></a></td>
+                  <td>Every 15 min</td>
+                  <td>Streams live global &amp; European press and RSS feeds into the graph.</td>
+                  <td>Monotonic watermarks &amp; failed-slice backfill queue.</td>
+                </tr>
+                <tr>
+                  <td><a href="#cluster-events"><strong>cluster-events</strong></a></td>
+                  <td>Event-driven + post-stream</td>
+                  <td>Embeds new publications and groups them onto matching Events.</td>
+                  <td>Active &plusmn;72h event window; historical events frozen.</td>
+                </tr>
+                <tr>
+                  <td><a href="#refresh-weights"><strong>refresh-weights</strong></a></td>
+                  <td>Periodic + post-stream</td>
+                  <td>Recomputes link freshness, outlet corroboration, and entity relevance.</td>
+                  <td>Only refreshes stale edges and touched entities.</td>
+                </tr>
+                <tr>
+                  <td><a href="#reference-sync"><strong>ingest-refresh</strong></a></td>
+                  <td>Daily</td>
+                  <td>Refreshes parliamentary (Sejm) and Wikidata biographical metadata.</td>
+                  <td>Per-record TTL skips fresh IDs; honors manual locks.</td>
+                </tr>
+                <tr>
+                  <td><a href="#reference-sync"><strong>promote-publications</strong></a></td>
+                  <td>On-demand</td>
+                  <td>Converts legacy URL references into first-class Publication nodes.</td>
+                  <td>Deterministic URL IDs prevent duplicate creations.</td>
+                </tr>
+                <tr>
+                  <td><a href="#graph-hygiene"><strong>deduplicate</strong></a></td>
+                  <td>Nightly</td>
+                  <td>Merges duplicate people, events, places, and organizations.</td>
+                  <td>Geo/date vetoes + permanent alias tombstones.</td>
+                </tr>
+                <tr>
+                  <td><a href="#similarity-enrichment"><strong>compute-similarities</strong></a></td>
+                  <td>Nightly</td>
+                  <td>Computes Top-K related public figures with explainable overlap.</td>
+                  <td>Shared-neighbor candidate pruning avoids all-pairs scan.</td>
+                </tr>
+                <tr>
+                  <td><a href="#similarity-enrichment"><strong>enrich-descriptions</strong></a></td>
+                  <td>Nightly</td>
+                  <td>Backfills missing or placeholder biographies from Wikipedia.</td>
+                  <td>Skips manually edited bios; blocks non-person articles.</td>
+                </tr>
+                <tr>
+                  <td><a href="#quality-storage"><strong>quality-check</strong></a></td>
+                  <td>Nightly</td>
+                  <td>Verifies graph health, ideological balance, and golden facts.</td>
+                  <td>Read-only aggregated assertions; alerts on regression.</td>
+                </tr>
+                <tr>
+                  <td><a href="#quality-storage"><strong>ingest-compact</strong></a></td>
+                  <td>Nightly</td>
+                  <td>Compacts archival Parquet shards and prunes expired raw snapshots.</td>
+                  <td>Bounded retention window keeps storage flat.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 2. INGEST STREAM -->
+        <section id="ingest-stream" class="section">
+          <h2>2. Live News Streaming (<code>ingest-stream</code>)</h2>
+          <p>
+            Ingests continuous 15-minute slices from GDELT 2.0 (both English and translated European streams),
+            multi-outlet article mentions from GDELT mention logs, and 80+ direct Polish and European newsroom RSS feeds.
+          </p>
+          <ul>
+            <li><strong>Europe-first balancing:</strong> prioritizes native European reporting and caps US syndication share so regional European coverage leads every batch.</li>
+            <li><strong>Text sanitization &amp; journalist bylines:</strong> recursively decodes nested HTML entities before truncation, strips markup tags and CSV quote runs, rejects non-person noise, and extracts clean author bylines (filtering out agencies/desks) as <code>is_journalist</code> records linked via zero-weight <code>AUTHORED</code> edges for future source classification.</li>
+            <li><strong>Resilient watermarks:</strong> processes one time slice at a time in constant memory; any failed slice is queued and automatically replayed on the next cycle.</li>
+            <li><strong>Downstream handoff:</strong> whenever a batch writes new publications or connections, it triggers <code>cluster-events</code> followed by an incremental <code>refresh-weights</code> run.</li>
+          </ul>
+        </section>
+
+        <!-- 3. EVENT GROUPING -->
+        <section id="cluster-events" class="section">
+          <h2>3. Publication Embedding &amp; Event Grouping (<code>cluster-events</code>)</h2>
+          <p>
+            Newsrooms describe the same real-world event with different headlines and languages. Instead of showing
+            every article as an isolated one-mention story, <code>cluster-events</code> computes a lightweight semantic
+            vector for each publication and links related articles onto the same canonical <strong>Event</strong> node
+            (<code>Publication &mdash;MENTIONS&rarr; Event</code>).
+          </p>
+
+          <h3>Lightweight 3-Channel Hybrid Embedding</h3>
+          <p>
+            Each publication and active event is encoded into a deterministic 128-dimensional unit vector split into
+            three non-overlapping subspaces so channels never collide:
+          </p>
+          <ul>
+            <li><strong>Lexical &amp; morphological channel (50%, 64 dims):</strong> title unigrams, adjacent bigrams, 4- and 5-character prefix stems, and 4-character subword n-grams—aligning inflected Polish, Slavic, German, and Romance headlines without heavy neural models.</li>
+            <li><strong>Linked entity channel (35%, 44 dims):</strong> canonical Person, Organization, and Place IDs mentioned in the article, allowing a Polish headline and a French or English report about the same officials to align directly.</li>
+            <li><strong>Geography &amp; time channel (15%, 20 dims):</strong> country code plus overlapping 3-day temporal buckets that smooth midnight boundaries while separating recurring annual summits.</li>
+          </ul>
+
+          <h3>Candidate Blocking &amp; Match Score</h3>
+          <p>
+            To avoid comparing every article against every event, an inverted index filters candidates to only active
+            events sharing at least one linked entity or at least two informative title tokens within a 96-hour window.
+            Each candidate pair is scored by:
+          </p>
+          <div class="equation-group">
+            <p class="equation">
+              <var>S</var>(<var>p</var>, <var>e</var>) &nbsp;=&nbsp;
+              0.55 &middot; cos(<var>v</var><sub>p</sub>, <var>v</var><sub>e</sub>) &nbsp;+&nbsp;
+              0.30 &middot; <var>J</var>(<var>E</var><sub>p</sub>, <var>E</var><sub>e</sub>) &nbsp;+&nbsp;
+              0.15 &middot; <var>e</var><sup>&minus;&Delta;t / 36h</sup>
+            </p>
+            <p class="eq-caption">
+              Here cos(<var>v</var><sub>p</sub>, <var>v</var><sub>e</sub>) is the 128-dim hybrid cosine similarity,
+              <var>J</var>(<var>E</var><sub>p</sub>, <var>E</var><sub>e</sub>) is Jaccard overlap over linked people,
+              organizations, and places, and &Delta;<var>t</var> is elapsed hours between article publication and event
+              date. Pairs with <var>S</var> &ge; 0.62 (up to 3 events per publication) receive a deterministic
+              <code>MENTIONS</code> edge, and only touched events and people have their scores recalculated.
+            </p>
+          </div>
+
+          <h3>Cross-Page Identical Article Grouping</h3>
+          <p>
+            News wires (PAP, Reuters, AFP, AP, DPA) frequently syndicate the exact same article onto many portals with
+            outlet suffixes (<code>- Onet</code>, <code>| Reuters</code>), wire tags (<code>PILNE:</code>,
+            <code>BREAKING:</code>), or tracking parameters. When listing an event's mentions, identical and
+            near-duplicate articles across pages are folded into one canonical entry—selected by highest outlet
+            reliability and earliest publish time—while listing clickable links to every other page that carried the
+            same story (<em>Also shared on: ...</em>).
+          </p>
+
+          <h3>Freezing Old Events</h3>
+          <p>
+            Historical events do not change once their news cycle passes. Two mechanisms guarantee zero wasted work on
+            old data:
+          </p>
+          <ul>
+            <li><strong>Active event window (&plusmn;72 hours):</strong> candidate matching only loads events around the new publication's timestamp. Events older than 72 hours are frozen unless explicitly backfilled.</li>
+            <li><strong>Embedding checkpoint:</strong> once a publication's vector is stored, incremental catch-up runs skip it automatically. When no new publications arrive, catch-up completes with zero scans.</li>
+          </ul>
+        </section>
+
+        <!-- 4. EVENT-DRIVEN & DISTRIBUTED SCALING -->
+        <section id="distributed-scaling" class="section">
+          <h2>4. Event-Driven Execution &amp; Distributed Scaling</h2>
+          <p>
+            Grouping runs only when new information enters the graph: immediately when a publication or mention link is
+            created through the API, and incrementally at the end of each 15-minute streaming ingestion batch.
+          </p>
+
+          <div class="diagram-wrap">
+            <svg viewBox="0 0 720 152" role="img" aria-label="Event-driven distributed clustering flow from Publication creation through partitioned topic and stateless workers to the Knowledge Graph">
+              <defs>
+                <marker id="parr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#6b6965" />
+                </marker>
+              </defs>
+
+              <rect x="10" y="14" width="150" height="50" rx="6" fill="#ffffff" stroke="#181817" stroke-width="1.2" />
+              <text x="85" y="35" text-anchor="middle" font-size="11.5" font-weight="600" fill="#181817">New Publication</text>
+              <text x="85" y="51" text-anchor="middle" font-size="10" fill="#7c7a74">API write or stream batch</text>
+
+              <line x1="160" y1="39" x2="196" y2="39" stroke="#6b6965" stroke-width="1.2" marker-end="url(#parr)" />
+
+              <rect x="200" y="14" width="160" height="50" rx="6" fill="#ffffff" stroke="#9b9891" stroke-width="1.2" />
+              <text x="280" y="35" text-anchor="middle" font-size="11.5" font-weight="600" fill="#181817">Partitioned Queue</text>
+              <text x="280" y="51" text-anchor="middle" font-size="10" fill="#7c7a74">key: (country, day_bucket)</text>
+
+              <line x1="360" y1="39" x2="396" y2="39" stroke="#6b6965" stroke-width="1.2" marker-end="url(#parr)" />
+
+              <rect x="400" y="14" width="155" height="50" rx="6" fill="#ffffff" stroke="#181817" stroke-width="1.2" />
+              <text x="477" y="35" text-anchor="middle" font-size="11.5" font-weight="600" fill="#181817">Shard Workers</text>
+              <text x="477" y="51" text-anchor="middle" font-size="10" fill="#7c7a74">72h event centroid cache</text>
+
+              <line x1="555" y1="39" x2="588" y2="39" stroke="#6b6965" stroke-width="1.2" marker-end="url(#parr)" />
+
+              <rect x="592" y="14" width="118" height="50" rx="6" fill="#ffffff" stroke="#9b9891" stroke-width="1.2" />
+              <text x="651" y="35" text-anchor="middle" font-size="11.5" font-weight="600" fill="#181817">Graph &amp; Scores</text>
+              <text x="651" y="51" text-anchor="middle" font-size="10" fill="#7c7a74">link + delta score</text>
+
+              <!-- Historical freeze note bar -->
+              <rect x="200" y="92" width="355" height="44" rx="6" fill="#ffffff" stroke="#d4d2cb" stroke-width="1" stroke-dasharray="4 3" />
+              <text x="377" y="111" text-anchor="middle" font-size="11" font-weight="600" fill="#575652">Historical Freeze Boundary (&gt; 72h old)</text>
+              <text x="377" y="126" text-anchor="middle" font-size="10" fill="#7c7a74">Evicted from worker memory &middot; never re-embedded or re-scored</text>
+            </svg>
+          </div>
+
+          <p>
+            Because embeddings are pure-CPU deterministic projections and candidate events are bounded to a rolling
+            72-hour horizon, the pipeline scales horizontally without GPUs or cross-shard coordination:
+          </p>
+          <ul>
+            <li><strong>Natural shard key:</strong> routing publication events by <code>(country_code, 3-day bucket)</code> keeps regional stories local to a single worker; international stories with a linked canonical Person ID fan out to a compact global-VIP shard.</li>
+            <li><strong>Tiny per-worker footprint:</strong> each worker caches only active 72-hour event centroids in memory, evicting frozen events on a rolling TTL.</li>
+            <li><strong>Idempotent writes:</strong> deterministic edge IDs mean duplicate queue deliveries or worker retries safely converge to the exact same graph links.</li>
+            <li><strong>Upgradable encoder:</strong> storing a version tag alongside each vector allows swapping in multilingual neural embeddings later without changing the clustering or serving contracts.</li>
+          </ul>
+        </section>
+
+        <!-- 5. WEIGHT REFRESH -->
+        <section id="refresh-weights" class="section">
+          <h2>5. Link Weight &amp; Relevance Refresh (<code>refresh-weights</code>)</h2>
+          <p>
+            Computes the freshness decay, outlet reliability, cross-spectrum corroboration, category-saturated rollups,
+            and 24-hour trending velocity described in <a href="index.html#scoring">Freshness &amp; Ranking</a>.
+          </p>
+          <ul>
+            <li><strong>Two-tier cadence:</strong> after each streaming ingest, only newly created or recently stale links are recomputed; a periodic sweep gently decays older active edges so rankings stay current even during quiet hours.</li>
+            <li><strong>Targeted entity recomputation:</strong> when an event receives a new publication link via <code>cluster-events</code>, only that event and its connected people have their relevance refreshed immediately.</li>
+          </ul>
+        </section>
+
+        <!-- 6. CIVIC & REFERENCE SYNC -->
+        <section id="reference-sync" class="section">
+          <h2>6. Civic Sync &amp; Publication Promotion</h2>
+          <ul>
+            <li><strong>Daily reference refresh (<code>ingest-refresh</code>):</strong> checks Wikidata revisions and Poland's Sejm parliamentary records on a per-entity TTL so unchanged biographies are skipped. Any entity locked by a moderator (<code>origin = manual</code>) is strictly preserved.</li>
+            <li><strong>Legacy publication promotion (<code>promote-publications</code>):</strong> upgrades historical URL source references into first-class <code>Publication</code> nodes linked via <code>MENTIONS</code>, enabling consistent article detail pages and clustering across both new and older data.</li>
+          </ul>
+        </section>
+
+        <!-- 7. DEDUPLICATION & GRAPH HYGIENE -->
+        <section id="graph-hygiene" class="section">
+          <h2>7. Context-Aware Deduplication (<code>deduplicate</code>)</h2>
+          <p>
+            Runs nightly across all five entity types to merge duplicate names while preventing false merges between
+            unrelated namesakes.
+          </p>
+          <ul>
+            <li><strong>Multi-signal scoring:</strong> combines normalized name similarity, shared graph neighbors, country alignment, and timestamp proximity.</li>
+            <li><strong>Strict vetoes:</strong> blocks merges when two people have conflicting birth dates or locations, or when two events occur far apart in time.</li>
+            <li><strong>Permanent tombstones:</strong> every merged duplicate writes an <code>EntityAlias</code> redirect so future news imports resolve directly to the canonical entity instead of recreating the duplicate.</li>
+          </ul>
+        </section>
+
+        <!-- 8. SIMILARITY & BIO ENRICHMENT -->
+        <section id="similarity-enrichment" class="section">
+          <h2>8. People Similarity &amp; Biography Enrichment</h2>
+          <ul>
+            <li><strong>Hybrid people similarity (<code>compute-similarities</code>):</strong> nightly computes 128-dimensional person embeddings combining shared events, shared organizations, geographic overlap, and bio keywords, persisting Top-K neighbors with human-readable shared-context explanations.</li>
+            <li><strong>Wikipedia biography backfill (<code>enrich-descriptions</code>):</strong> nightly fills empty or generic biographies for top-ranked people using Wikipedia summaries, while validating personhood so places, organizations, or fictional characters are never mislabeled.</li>
+          </ul>
+        </section>
+
+        <!-- 9. QUALITY & STORAGE -->
+        <section id="quality-storage" class="section">
+          <h2>9. Data Quality &amp; Storage Maintenance</h2>
+          <ul>
+            <li><strong>Automated quality audit (<code>quality-check</code>):</strong> nightly runs read-only health checks covering duplicate rates, missing biographies, broken links, ideological source balance across Left/Center/Right outlets, and curated golden truth assertions.</li>
+            <li><strong>Archive compaction (<code>ingest-compact</code>):</strong> nightly compacts small incremental Parquet files into larger analytical partitions and prunes expired raw snapshots past the retention window.</li>
+          </ul>
+        </section>
+
+        <footer class="footer">
+          catch · Open Public-Affairs Knowledge Graph ·
+          <a href="index.html">Overview</a> ·
+          <a href="https://github.com/kplutno/caatch" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </footer>
+      </main>
+    </div>
+  </body>
+</html>

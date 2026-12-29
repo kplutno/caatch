@@ -3,16 +3,15 @@
 import base64
 import json
 import math
-import os
 import re
 import uuid
 from datetime import datetime
-from typing import Any, Literal, TypeVar, cast
+from typing import Any, Literal, TypeVar
 
 from fastapi import HTTPException
-from sqlalchemy import and_, case, delete, func, or_, text, tuple_, union_all
+from sqlalchemy import and_, case, delete, func, or_, tuple_, union_all
 from sqlalchemy import select as sa_select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import aliased
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -21,15 +20,9 @@ from app.models.entity import Entity, EntityBase, EntityType
 from app.models.pagination import PaginatedResponse
 from app.models.person import WeightedConnectionRead
 from app.models.source import SourceReference, SourceReferenceRead
-from app.services.cache import (
-    can_use_bounded_staleness_read,
-    connection_count_cache,
-    connection_page_cache,
-    denorm_status_cache,
-    entity_count_cache,
-    invalidate_entity_caches,
-)
+from app.services.article_grouping import group_article_mentions
 from app.services.db_resilience import run_with_db_retry
+from app.services.event_ranking import PersonEventSort, rank_person_events_smart
 from app.services.freshness import (
     evaluate_connection_freshness,
     recompute_entity_scores,
@@ -65,30 +58,6 @@ def _allowed_edge_directions(
         for targets in ALLOWED_CONNECTIONS.get(counterpart_type, {}).values()
     )
     return can_out, can_in
-
-
-async def _apply_nonblocking_read_snapshot(session: AsyncSession) -> None:
-    """Use CockroachDB bounded-staleness MVCC reads (`AS OF SYSTEM TIME '-1s'`) for read-only queries.
-
-    Prevents interactive feed & detail-page SELECTs from blocking on active background
-    write intents (ingestion CronJobs / weight refresh pipeline), while staying strictly
-    consistent immediately after any local API write.
-    """
-    interval = os.getenv("READ_STALENESS_INTERVAL", "-1s").strip()
-    if not interval or not _STALENESS_INTERVAL_RE.match(interval):
-        return
-    if not can_use_bounded_staleness_read():
-        return
-    try:
-        dialect_name = session.get_bind().dialect.name
-    except (AttributeError, SQLAlchemyError):
-        return
-    if dialect_name != "cockroachdb" or session.in_transaction():
-        return
-    try:
-        await session.execute(text(f"SET TRANSACTION AS OF SYSTEM TIME '{interval}'"))
-    except SQLAlchemyError:
-        await session.rollback()
 
 
 def encode_cursor(name: str, entity_id: uuid.UUID) -> str:
@@ -131,12 +100,12 @@ async def create_typed_entity(
         source_updated_at=data.source_updated_at,
         external_id=data.external_id,
         is_fictional=data.is_fictional,
+        is_journalist=data.is_journalist,
         origin="manual",
     )
     session.add(db_obj)
     await session.commit()
     await session.refresh(db_obj)
-    invalidate_entity_caches()
     return db_obj
 
 
@@ -153,6 +122,7 @@ async def list_typed_entities(
     occurred_from: datetime | None = None,
     occurred_to: datetime | None = None,
     is_fictional: bool | None = None,
+    is_journalist: bool | None = None,
     sort: SortOrder = "name",
     include_sources: bool = False,
     source_name: str | None = None,
@@ -180,6 +150,7 @@ async def list_typed_entities(
             occurred_from=occurred_from,
             occurred_to=occurred_to,
             is_fictional=is_fictional,
+            is_journalist=is_journalist,
             sort=sort,
             include_sources=include_sources,
             source_name=source_name,
@@ -210,6 +181,7 @@ async def _list_typed_entities_once(
     occurred_from: datetime | None = None,
     occurred_to: datetime | None = None,
     is_fictional: bool | None = None,
+    is_journalist: bool | None = None,
     sort: SortOrder = "name",
     include_sources: bool = False,
     source_name: str | None = None,
@@ -222,7 +194,6 @@ async def _list_typed_entities_once(
     page_size: int = 20,
     cursor: str | None = None,
 ) -> PaginatedResponse[TRead]:
-    await _apply_nonblocking_read_snapshot(session)
     conditions = [col(Entity.type) == entity_type]
     if search:
         conditions.append(col(Entity.name).ilike(f"%{search}%"))
@@ -239,70 +210,133 @@ async def _list_typed_entities_once(
         conditions.append(col(Entity.occurred_at) <= occurred_to)
     if is_fictional is not None:
         conditions.append(col(Entity.is_fictional) == is_fictional)
+    if is_journalist is not None:
+        conditions.append(col(Entity.is_journalist) == is_journalist)
 
     base_filter = and_(*conditions)
+    search_trimmed = (search or "").strip()
+    use_trigram_cte = len(search_trimmed) >= 3 and not (cursor and sort == "name")
 
-    count_key = (
-        f"ent_cnt:{entity_type.value}:{search or ''}:{scope or ''}:{country or ''}:"
-        f"{region or ''}:{city or ''}:{occurred_from}:{occurred_to}:{is_fictional}"
-    )
-    cached_total = entity_count_cache.get(count_key)
-    if cached_total is not None:
-        total = int(cached_total)
-    else:
-        total = int(
-            (
-                await session.exec(
-                    select(func.count()).select_from(Entity).where(base_filter)
-                )
-            ).one()
-        )
-        entity_count_cache.set(count_key, total)
-    total_pages = max(1, math.ceil(total / page_size))
+    if use_trigram_cte:
+        # Force CockroachDB/PostgreSQL to resolve the trigram GIN inverted index
+        # (`ix_entity_type_name_trgm`) BEFORE sorting by relevance/freshness, and
+        # return total count in the SAME query via `count(*) OVER ()` (2-17 ms vs 6.9s).
+        dialect_name = session.get_bind().dialect.name
+        matched_cte = sa_select(Entity).where(base_filter).cte("matched_entities")
+        if dialect_name in {"cockroachdb", "postgresql"}:
+            matched_cte = matched_cte.prefix_with("MATERIALIZED")
+        matched_ent = aliased(Entity, matched_cte)
 
-    stmt = select(Entity).where(base_filter)
-    if cursor and sort == "name":
-        after_name, after_id = decode_cursor(cursor)
-        stmt = stmt.where(
-            tuple_(col(Entity.name), col(Entity.id)) > (after_name, after_id)
+        search_stmt = sa_select(
+            matched_ent,
+            func.count().over().label("total_cnt"),
         )
-        stmt = stmt.order_by(col(Entity.name), col(Entity.id)).limit(page_size + 1)
-        rows = list((await session.exec(stmt)).all())
-        has_more = len(rows) > page_size
-        sliced = rows[:page_size]
-        next_cursor = (
-            encode_cursor(sliced[-1].name, sliced[-1].id)
-            if has_more and sliced
-            else None
-        )
-    else:
         if sort == "freshness":
-            stmt = stmt.order_by(
-                func.coalesce(col(Entity.published_at), col(Entity.occurred_at))
+            search_stmt = search_stmt.order_by(
+                func.coalesce(
+                    col(matched_ent.published_at), col(matched_ent.occurred_at)
+                )
                 .desc()
                 .nulls_last(),
-                col(Entity.ingested_at).desc().nulls_last(),
-                col(Entity.id).asc(),
+                col(matched_ent.ingested_at).desc().nulls_last(),
+                col(matched_ent.id).asc(),
             )
         elif sort == "relevance":
-            # All-DESC ordering matches reverse index scan of ix_entity_type_score /
-            # ix_entity_type_country_score_cc (30 index keys vs 134k full-table scan!)
-            stmt = stmt.order_by(
-                col(Entity.relevance_score).desc(),
-                col(Entity.connection_count).desc(),
-                col(Entity.id).desc(),
+            search_stmt = search_stmt.order_by(
+                col(matched_ent.relevance_score).desc(),
+                col(matched_ent.connection_count).desc(),
+                col(matched_ent.id).desc(),
             )
         else:
-            stmt = stmt.order_by(col(Entity.name).asc(), col(Entity.id).asc())
-
-        stmt = stmt.offset((page - 1) * page_size).limit(page_size)
-        sliced = list((await session.exec(stmt)).all())
+            search_stmt = search_stmt.order_by(
+                col(matched_ent.name).asc(), col(matched_ent.id).asc()
+            )
+        search_stmt = search_stmt.offset((page - 1) * page_size).limit(page_size)
+        raw_rows = (await session.execute(search_stmt)).all()
+        sliced = [row[0] for row in raw_rows]
+        if raw_rows:
+            total = int(raw_rows[0][1])
+        elif page == 1:
+            total = 0
+        else:
+            total = int(
+                (
+                    await session.exec(
+                        select(func.count()).select_from(Entity).where(base_filter)
+                    )
+                ).one()
+            )
+        total_pages = max(1, math.ceil(total / page_size))
         has_more = page * page_size < total
         next_cursor = (
             encode_cursor(sliced[-1].name, sliced[-1].id)
             if sort == "name" and has_more and sliced
             else None
         )
+    else:
+        stmt = select(Entity).where(base_filter)
+        if cursor and sort == "name":
+            after_name, after_id = decode_cursor(cursor)
+            stmt = stmt.where(
+                tuple_(col(Entity.name), col(Entity.id)) > (after_name, after_id)
+            )
+            stmt = stmt.order_by(col(Entity.name), col(Entity.id)).limit(page_size + 1)
+            rows = list((await session.exec(stmt)).all())
+            has_more = len(rows) > page_size
+            sliced = rows[:page_size]
+            total = int(
+                (
+                    await session.exec(
+                        select(func.count()).select_from(Entity).where(base_filter)
+                    )
+                ).one()
+            )
+            total_pages = max(1, math.ceil(total / page_size))
+            next_cursor = (
+                encode_cursor(sliced[-1].name, sliced[-1].id)
+                if has_more and sliced
+                else None
+            )
+        else:
+            if sort == "freshness":
+                stmt = stmt.order_by(
+                    func.coalesce(col(Entity.published_at), col(Entity.occurred_at))
+                    .desc()
+                    .nulls_last(),
+                    col(Entity.ingested_at).desc().nulls_last(),
+                    col(Entity.id).asc(),
+                )
+            elif sort == "relevance":
+                # All-DESC ordering matches reverse index scan of ix_entity_type_score /
+                # ix_entity_type_country_score_cc (30 index keys vs 134k full-table scan!)
+                stmt = stmt.order_by(
+                    col(Entity.relevance_score).desc(),
+                    col(Entity.connection_count).desc(),
+                    col(Entity.id).desc(),
+                )
+            else:
+                stmt = stmt.order_by(col(Entity.name).asc(), col(Entity.id).asc())
+
+            stmt = stmt.offset((page - 1) * page_size).limit(page_size)
+            sliced = list((await session.exec(stmt)).all())
+            if page == 1 and len(sliced) < page_size:
+                # Short first page => exact total known with ZERO COUNT(*) query!
+                total = len(sliced)
+            else:
+                total = int(
+                    (
+                        await session.exec(
+                            select(func.count()).select_from(Entity).where(base_filter)
+                        )
+                    ).one()
+                )
+            total_pages = max(1, math.ceil(total / page_size))
+            has_more = page * page_size < total
+            next_cursor = (
+                encode_cursor(sliced[-1].name, sliced[-1].id)
+                if sort == "name" and has_more and sliced
+                else None
+            )
 
     sources_by_id: dict[uuid.UUID, list[SourceReferenceRead]] = {}
     if include_sources and sliced:
@@ -580,27 +614,22 @@ async def _list_typed_entities_once(
 
         for eid, items_list in scored_by_anchor.items():
             if dynamic_connections:
-                items_list.sort(
-                    key=lambda x: (
-                        round(
-                            0.65 * x.freshness + 0.35 * min(1.0, x.weight / 2.0),
-                            4,
-                        ),
-                        x.freshness,
-                        x.weight,
-                        x.effective_at or datetime.min,
-                        x.counterpart_name,
-                    ),
-                    reverse=True,
-                )
                 # Under the dual-horizon curve, freshness >= 0.18 cleanly covers ~7 days
                 # of recent news while filtering out archival/historical items to the fallback cap.
                 fresh_items = [x for x in items_list if x.freshness >= 0.18]
                 if fresh_items:
-                    top_conns_by_id[eid] = fresh_items[:max_connections_per_entity]
+                    top_conns_by_id[eid] = rank_person_events_smart(
+                        fresh_items,
+                        sort_mode="smart",
+                        limit=max_connections_per_entity,
+                    )
                 else:
                     fallback_cap = min(2, max_connections_per_entity, len(items_list))
-                    top_conns_by_id[eid] = items_list[:fallback_cap]
+                    top_conns_by_id[eid] = rank_person_events_smart(
+                        items_list,
+                        sort_mode="smart",
+                        limit=fallback_cap,
+                    )
             else:
                 items_list.sort(
                     key=lambda x: (x.weight, x.freshness, x.counterpart_name),
@@ -653,7 +682,6 @@ async def get_typed_entity_detail(
     max_connections: int = 100,
 ) -> TRead:
     """Return a single entity enriched with optional provenance sources and weighted links."""
-    await _apply_nonblocking_read_snapshot(session)
     db_obj = await get_typed_entity(session, entity_type, entity_id, label)
     item = read_cls.model_validate(db_obj)
 
@@ -781,6 +809,8 @@ async def list_entity_connections_paginated(
     *,
     counterpart_type: EntityType | None = None,
     include_sources: bool = False,
+    group_duplicate_articles: bool = False,
+    event_sort: PersonEventSort | None = None,
     page: int = 1,
     page_size: int = 20,
 ) -> PaginatedResponse[WeightedConnectionRead]:
@@ -794,6 +824,8 @@ async def list_entity_connections_paginated(
             label,
             counterpart_type=counterpart_type,
             include_sources=include_sources,
+            group_duplicate_articles=group_duplicate_articles,
+            event_sort=event_sort,
             page=page,
             page_size=page_size,
         ),
@@ -810,77 +842,86 @@ async def _list_entity_connections_paginated_once(
     *,
     counterpart_type: EntityType | None = None,
     include_sources: bool = False,
+    group_duplicate_articles: bool = False,
+    event_sort: PersonEventSort | None = None,
     page: int = 1,
     page_size: int = 20,
 ) -> PaginatedResponse[WeightedConnectionRead]:
-    page_cache_key = (
-        f"conn_pg:{entity_type.value}:{entity_id}:"
-        f"{counterpart_type.value if counterpart_type else 'all'}:"
-        f"{int(include_sources)}:{page}:{page_size}"
-    )
-    cached_page = connection_page_cache.get(page_cache_key)
-    if cached_page is not None:
-        return cast(PaginatedResponse[WeightedConnectionRead], cached_page)
-
-    await _apply_nonblocking_read_snapshot(session)
     db_obj = await get_typed_entity(session, entity_type, entity_id, label)
 
     can_out, can_in = _allowed_edge_directions(entity_type, counterpart_type)
     if not can_out and not can_in:
-        empty_resp: PaginatedResponse[WeightedConnectionRead] = PaginatedResponse(
+        return PaginatedResponse(
             items=[],
             total=0,
             page=page,
             page_size=page_size,
             total_pages=1,
         )
-        connection_page_cache.set(page_cache_key, empty_resp)
-        return empty_resp
 
-    # Cached check for whether this entity's connections have denormalized
-    # source_type/target_type populated (avoids 2 KV round-trips on repeat loads).
-    denorm_key = f"denorm:{entity_id}"
-    cached_denorm = denorm_status_cache.get(denorm_key)
-    if cached_denorm is not None:
-        use_denorm_fast_path = bool(cached_denorm)
+    # Check whether this entity's connections have denormalized source_type/target_type populated.
+    null_checks: list[Any] = []
+    if can_out:
+        null_checks.append(
+            sa_select(col(Connection.id)).where(
+                and_(
+                    col(Connection.source_id) == entity_id,
+                    col(Connection.target_type).is_(None),
+                )
+            )
+        )
+    if can_in:
+        null_checks.append(
+            sa_select(col(Connection.id)).where(
+                and_(
+                    col(Connection.target_id) == entity_id,
+                    col(Connection.source_type).is_(None),
+                )
+            )
+        )
+    if len(null_checks) == 2:
+        null_stmt: Any = union_all(*null_checks).limit(1)
     else:
-        null_checks: list[Any] = []
-        if can_out:
-            null_checks.append(
-                sa_select(col(Connection.id)).where(
-                    and_(
-                        col(Connection.source_id) == entity_id,
-                        col(Connection.target_type).is_(None),
-                    )
-                )
-            )
-        if can_in:
-            null_checks.append(
-                sa_select(col(Connection.id)).where(
-                    and_(
-                        col(Connection.target_id) == entity_id,
-                        col(Connection.source_type).is_(None),
-                    )
-                )
-            )
-        if len(null_checks) == 2:
-            null_stmt: Any = union_all(*null_checks).limit(1)
-        else:
-            null_stmt = null_checks[0].limit(1)
-        unbackfilled = (await session.execute(null_stmt)).first()
-        use_denorm_fast_path = unbackfilled is None
-        denorm_status_cache.set(denorm_key, use_denorm_fast_path)
+        null_stmt = null_checks[0].limit(1)
+    unbackfilled = (await session.execute(null_stmt)).first()
+    use_denorm_fast_path = unbackfilled is None
 
     offset = (page - 1) * page_size
     top_cap = offset + page_size
 
+    use_article_grouping = (
+        group_duplicate_articles and counterpart_type == EntityType.publication
+    )
+    use_smart_event_sort = (
+        entity_type == EntityType.person
+        and counterpart_type == EntityType.event
+        and event_sort == "smart"
+        and offset < 180
+    )
+    use_recent_event_sort = (
+        entity_type == EntityType.person
+        and counterpart_type == EntityType.event
+        and event_sort == "recent"
+    )
+
+    if use_article_grouping:
+        fetch_offset = 0
+        fetch_limit = min(max(top_cap * 3, 80), 250)
+    elif use_smart_event_sort:
+        fetch_offset = 0
+        fetch_limit = min(max(top_cap * 2, 45), 180)
+    else:
+        fetch_offset = offset
+        fetch_limit = page_size
+    fetch_top_cap = fetch_offset + fetch_limit
+
     if use_denorm_fast_path:
         # Ultra-fast all-DESC revscan path:
         # - Single-direction tabs (e.g. person->event via ix_conn_src_fast,
-        #   person<-publication via ix_conn_dst_fast) read ONLY `page_size` KV rows!
+        #   person<-publication via ix_conn_dst_fast) read ONLY `fetch_limit` KV rows!
         # - Bidirectional tabs (e.g. All tab via ix_conn_src_all / ix_conn_dst_all)
-        #   push `ORDER BY ... LIMIT (offset + page_size)` into EACH branch before
-        #   UNION ALL, reading at most `2 * (offset + page_size)` KV rows instead of
+        #   push `ORDER BY ... LIMIT (fetch_offset + fetch_limit)` into EACH branch before
+        #   UNION ALL, reading at most `2 * fetch_top_cap` KV rows instead of
         #   scanning all 5,000+ edges!
         # - Hydrates (Connection, Entity) in a SINGLE CTE round trip!
         out_conds: list[Any] = [col(Connection.source_id) == entity_id]
@@ -889,12 +930,20 @@ async def _list_entity_connections_paginated_once(
             out_conds.append(col(Connection.target_type) == counterpart_type.value)
             in_conds.append(col(Connection.source_type) == counterpart_type.value)
 
-        rev_order: list[Any] = [
-            col(Connection.weight).desc(),
-            col(Connection.freshness).desc(),
-            col(Connection.effective_at).desc().nulls_last(),
-            col(Connection.id).desc(),
-        ]
+        if use_recent_event_sort:
+            rev_order: list[Any] = [
+                col(Connection.effective_at).desc().nulls_last(),
+                col(Connection.weight).desc(),
+                col(Connection.freshness).desc(),
+                col(Connection.id).desc(),
+            ]
+        else:
+            rev_order = [
+                col(Connection.weight).desc(),
+                col(Connection.freshness).desc(),
+                col(Connection.effective_at).desc().nulls_last(),
+                col(Connection.id).desc(),
+            ]
 
         if can_out and not can_in:
             page_cte = (
@@ -906,8 +955,8 @@ async def _list_entity_connections_paginated_once(
                 )
                 .where(and_(*out_conds))
                 .order_by(*rev_order)
-                .offset(offset)
-                .limit(page_size)
+                .offset(fetch_offset)
+                .limit(fetch_limit)
                 .cte("page_conns")
             )
             cp_join_expr: Any = col(Connection.target_id)
@@ -921,8 +970,8 @@ async def _list_entity_connections_paginated_once(
                 )
                 .where(and_(*in_conds))
                 .order_by(*rev_order)
-                .offset(offset)
-                .limit(page_size)
+                .offset(fetch_offset)
+                .limit(fetch_limit)
                 .cte("page_conns")
             )
             cp_join_expr = col(Connection.source_id)
@@ -936,7 +985,7 @@ async def _list_entity_connections_paginated_once(
                 )
                 .where(and_(*out_conds))
                 .order_by(*rev_order)
-                .limit(top_cap)
+                .limit(fetch_top_cap)
                 .subquery("out_top")
             )
             in_top = (
@@ -948,7 +997,7 @@ async def _list_entity_connections_paginated_once(
                 )
                 .where(and_(*in_conds))
                 .order_by(*rev_order)
-                .limit(top_cap)
+                .limit(fetch_top_cap)
                 .subquery("in_top")
             )
             merged_top = union_all(sa_select(out_top), sa_select(in_top)).subquery(
@@ -962,13 +1011,24 @@ async def _list_entity_connections_paginated_once(
                     merged_top.c.eff_at,
                 )
                 .order_by(
-                    merged_top.c.weight.desc(),
-                    merged_top.c.freshness.desc(),
-                    merged_top.c.eff_at.desc().nulls_last(),
-                    merged_top.c.conn_id.desc(),
+                    *(
+                        [
+                            merged_top.c.eff_at.desc().nulls_last(),
+                            merged_top.c.weight.desc(),
+                            merged_top.c.freshness.desc(),
+                            merged_top.c.conn_id.desc(),
+                        ]
+                        if use_recent_event_sort
+                        else [
+                            merged_top.c.weight.desc(),
+                            merged_top.c.freshness.desc(),
+                            merged_top.c.eff_at.desc().nulls_last(),
+                            merged_top.c.conn_id.desc(),
+                        ]
+                    )
                 )
-                .offset(offset)
-                .limit(page_size)
+                .offset(fetch_offset)
+                .limit(fetch_limit)
                 .cte("page_conns")
             )
             cp_join_expr = case(
@@ -982,24 +1042,30 @@ async def _list_entity_connections_paginated_once(
             .join(Connection, col(Connection.id) == page_cte.c.conn_id)
             .join(Entity, col(Entity.id) == cp_join_expr)
             .order_by(
-                page_cte.c.weight.desc(),
-                page_cte.c.freshness.desc(),
-                page_cte.c.eff_at.desc().nulls_last(),
-                page_cte.c.conn_id.desc(),
+                *(
+                    [
+                        page_cte.c.eff_at.desc().nulls_last(),
+                        page_cte.c.weight.desc(),
+                        page_cte.c.freshness.desc(),
+                        page_cte.c.conn_id.desc(),
+                    ]
+                    if use_recent_event_sort
+                    else [
+                        page_cte.c.weight.desc(),
+                        page_cte.c.freshness.desc(),
+                        page_cte.c.eff_at.desc().nulls_last(),
+                        page_cte.c.conn_id.desc(),
+                    ]
+                )
             )
         )
         page_rows: list[tuple[Connection, Entity]] = [
             (row[0], row[1]) for row in (await session.execute(hydrated_stmt)).all()
         ]
 
-        count_key = f"conn_cnt:{entity_id}:{counterpart_type.value if counterpart_type else 'all'}"
-        cached_total = connection_count_cache.get(count_key)
-        if page == 1 and len(page_rows) < page_size:
+        if fetch_offset == 0 and len(page_rows) < fetch_limit:
             # Short first page => exact total known with ZERO COUNT(*) query!
             total = len(page_rows)
-            connection_count_cache.set(count_key, total)
-        elif cached_total is not None:
-            total = int(cached_total)
         else:
             count_branches: list[Any] = []
             if can_out:
@@ -1030,7 +1096,6 @@ async def _list_entity_connections_paginated_once(
                         )
                     ).scalar_one()
                 )
-            connection_count_cache.set(count_key, total)
         total_pages = max(1, math.ceil(total / page_size))
     else:
         outgoing: Any = sa_select(
@@ -1053,22 +1118,16 @@ async def _list_entity_connections_paginated_once(
 
         edge_subq = union_all(outgoing, incoming).subquery()
 
-        count_key = f"conn_cnt:{entity_id}:{counterpart_type.value if counterpart_type else 'all'}"
-        cached_total = connection_count_cache.get(count_key)
-        if cached_total is not None:
-            total = int(cached_total)
+        if counterpart_type is None:
+            count_stmt = sa_select(func.count()).select_from(edge_subq)
         else:
-            if counterpart_type is None:
-                count_stmt = sa_select(func.count()).select_from(edge_subq)
-            else:
-                count_stmt = (
-                    sa_select(func.count())
-                    .select_from(edge_subq)
-                    .join(Entity, col(Entity.id) == edge_subq.c.cp_id)
-                    .where(col(Entity.type) == counterpart_type)
-                )
-            total = int((await session.execute(count_stmt)).scalar_one())
-            connection_count_cache.set(count_key, total)
+            count_stmt = (
+                sa_select(func.count())
+                .select_from(edge_subq)
+                .join(Entity, col(Entity.id) == edge_subq.c.cp_id)
+                .where(col(Entity.type) == counterpart_type)
+            )
+        total = int((await session.execute(count_stmt)).scalar_one())
         total_pages = max(1, math.ceil(total / page_size))
 
         recency_expr = func.coalesce(
@@ -1087,14 +1146,26 @@ async def _list_entity_connections_paginated_once(
             id_page_stmt = id_page_stmt.where(col(Entity.type) == counterpart_type)
         id_page_stmt = (
             id_page_stmt.order_by(
-                edge_subq.c.weight.desc(),
-                edge_subq.c.freshness.desc(),
-                recency_expr.desc().nulls_last(),
-                col(Entity.name).asc(),
-                edge_subq.c.conn_id.desc(),
+                *(
+                    [
+                        recency_expr.desc().nulls_last(),
+                        edge_subq.c.weight.desc(),
+                        edge_subq.c.freshness.desc(),
+                        col(Entity.name).asc(),
+                        edge_subq.c.conn_id.desc(),
+                    ]
+                    if use_recent_event_sort
+                    else [
+                        edge_subq.c.weight.desc(),
+                        edge_subq.c.freshness.desc(),
+                        recency_expr.desc().nulls_last(),
+                        col(Entity.name).asc(),
+                        edge_subq.c.conn_id.desc(),
+                    ]
+                )
             )
-            .offset(offset)
-            .limit(page_size)
+            .offset(fetch_offset)
+            .limit(fetch_limit)
         )
 
         ranked_rows = list((await session.execute(id_page_stmt)).all())
@@ -1178,15 +1249,29 @@ async def _list_entity_connections_paginated_once(
             )
         )
 
-    response = PaginatedResponse(
+    if use_article_grouping:
+        raw_count = len(items)
+        grouped = group_article_mentions(items)
+        folded_dupes = raw_count - len(grouped)
+        if total <= fetch_limit:
+            total = len(grouped)
+        else:
+            total = max(len(grouped), total - folded_dupes)
+        total_pages = max(1, math.ceil(total / page_size))
+        items = grouped[offset : offset + page_size]
+    elif use_smart_event_sort:
+        ranked = rank_person_events_smart(items, sort_mode="smart")
+        items = ranked[offset : offset + page_size]
+    elif use_recent_event_sort:
+        items = rank_person_events_smart(items, sort_mode="recent")
+
+    return PaginatedResponse(
         items=items,
         total=total,
         page=page,
         page_size=page_size,
         total_pages=total_pages,
     )
-    connection_page_cache.set(page_cache_key, response)
-    return response
 
 
 async def update_typed_entity(
@@ -1228,13 +1313,13 @@ async def update_typed_entity(
     if data.external_id is not None:
         db_obj.external_id = data.external_id
     db_obj.is_fictional = data.is_fictional
+    db_obj.is_journalist = data.is_journalist
     # Mark as manual so future automated ingestion refreshes preserve user edits
     db_obj.origin = "manual"
 
     session.add(db_obj)
     await session.commit()
     await session.refresh(db_obj)
-    invalidate_entity_caches()
     return db_obj
 
 
@@ -1279,7 +1364,6 @@ async def delete_typed_entity(
     )
     await session.delete(db_obj)
     await session.commit()
-    invalidate_entity_caches()
     if affected_neighbors:
         await recompute_entity_scores(session, affected_neighbors)
     return {"message": f"{label} and associated connections deleted successfully"}

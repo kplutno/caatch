@@ -47,11 +47,6 @@ function EventDetailContent() {
   const [mentionsError, setMentionsError] = useState<string | null>(null);
   const [mentionsReloadTick, setMentionsReloadTick] = useState(0);
 
-  const mentionsCacheRef = useRef<Map<string, PaginatedConnectionsResponse>>(
-    new Map()
-  );
-  const prefetchingKeysRef = useRef<Set<string>>(new Set());
-
   const buildMentionsUrl = useCallback(
     (targetEventId: string, page: number) => {
       const params = new URLSearchParams({
@@ -62,34 +57,6 @@ function EventDetailContent() {
       return `${API_URL}/api/events/${encodeURIComponent(targetEventId)}/publications?${params.toString()}`;
     },
     []
-  );
-
-  const prefetchMentionsPage = useCallback(
-    (page: number) => {
-      if (!eventId) return;
-      const cacheKey = `${eventId}:${page}`;
-      if (
-        mentionsCacheRef.current.has(cacheKey) ||
-        prefetchingKeysRef.current.has(cacheKey)
-      ) {
-        return;
-      }
-      prefetchingKeysRef.current.add(cacheKey);
-      fetch(buildMentionsUrl(eventId, page))
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data: PaginatedConnectionsResponse | null) => {
-          if (data && Array.isArray(data.items)) {
-            mentionsCacheRef.current.set(cacheKey, data);
-          }
-        })
-        .catch(() => {
-          // Best-effort hover prefetch
-        })
-        .finally(() => {
-          prefetchingKeysRef.current.delete(cacheKey);
-        });
-    },
-    [eventId, buildMentionsUrl]
   );
 
   useEffect(() => {
@@ -143,17 +110,6 @@ function EventDetailContent() {
 
   useEffect(() => {
     if (!eventId) return;
-    const cacheKey = `${eventId}:${currentPage}`;
-    const cached = mentionsCacheRef.current.get(cacheKey);
-    if (cached) {
-      setMentions(cached.items);
-      setTotalMentions(cached.total);
-      setTotalPages(cached.total_pages);
-      setMentionsError(null);
-      setIsLoadingMentions(false);
-      return;
-    }
-
     const controller = new AbortController();
     let cancelled = false;
 
@@ -161,13 +117,13 @@ function EventDetailContent() {
       try {
         const res = await fetch(buildMentionsUrl(eventId, currentPage), {
           signal: controller.signal,
+          cache: 'no-store',
         });
         if (!res.ok) {
           throw new Error('server_error');
         }
         const data: PaginatedConnectionsResponse = await res.json();
         if (cancelled) return;
-        mentionsCacheRef.current.set(cacheKey, data);
         setMentions(data.items);
         setTotalMentions(data.total);
         setTotalPages(data.total_pages);
@@ -201,10 +157,7 @@ function EventDetailContent() {
     if (eventId) params.set('id', eventId);
     if (fromPersonId) params.set('from_person', fromPersonId);
     if (nextPage > 1) params.set('page', String(nextPage));
-    const nextCacheKey = `${eventId}:${nextPage}`;
-    if (!mentionsCacheRef.current.has(nextCacheKey)) {
-      setIsLoadingMentions(true);
-    }
+    setIsLoadingMentions(true);
     router.replace(`/event?${params.toString()}`, { scroll: false });
   };
 
@@ -339,9 +292,6 @@ function EventDetailContent() {
                   <button
                     type="button"
                     onClick={() => {
-                      mentionsCacheRef.current.delete(
-                        `${eventId}:${currentPage}`
-                      );
                       setIsLoadingMentions(true);
                       setMentionsError(null);
                       setMentionsReloadTick((t) => t + 1);
@@ -379,11 +329,12 @@ function EventDetailContent() {
                     );
                     const mentionUrl =
                       mention.counterpart_url || mention.sources?.[0]?.url;
+                    const alsoOn = mention.also_published_on || [];
                     const meta = [mention.counterpart_publisher, mentionDate]
                       .filter(Boolean)
                       .join(' · ');
 
-                    const content = (
+                    const headerContent = (
                       <div className="min-w-0 space-y-0.5">
                         <div className="text-[13.5px] font-semibold text-[#141413] group-hover:text-[#E54D2E] leading-snug transition-colors">
                           {decodeDisplayText(mention.counterpart_name)}
@@ -403,12 +354,41 @@ function EventDetailContent() {
                             href={mentionUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="group block px-4 py-3 hover:bg-[#FAF9F7] focus:outline-none focus:bg-[#FAF9F7] transition-colors cursor-pointer"
+                            className="group block px-4 pt-3 pb-2.5 hover:bg-[#FAF9F7] focus:outline-none focus:bg-[#FAF9F7] transition-colors cursor-pointer"
                           >
-                            {content}
+                            {headerContent}
                           </a>
                         ) : (
-                          <div className="px-4 py-3">{content}</div>
+                          <div className="px-4 pt-3 pb-2.5">
+                            {headerContent}
+                          </div>
+                        )}
+                        {alsoOn.length > 0 && (
+                          <div className="px-4 pb-3 -mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[#6B6965]">
+                            <span className="text-[#8A8780]">
+                              Also shared on:
+                            </span>
+                            {alsoOn.map((copy) =>
+                              copy.url ? (
+                                <a
+                                  key={copy.publication_id}
+                                  href={copy.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="font-medium text-[#3F3E3B] hover:text-[#E54D2E] underline decoration-[#D4D1C9] underline-offset-2 transition-colors"
+                                >
+                                  {copy.publisher || 'Source'}
+                                </a>
+                              ) : (
+                                <span
+                                  key={copy.publication_id}
+                                  className="font-medium text-[#3F3E3B]"
+                                >
+                                  {copy.publisher || 'Source'}
+                                </span>
+                              )
+                            )}
+                          </div>
                         )}
                       </li>
                     );
@@ -464,11 +444,6 @@ function EventDetailContent() {
                   <button
                     type="button"
                     disabled={currentPage <= 1}
-                    onMouseEnter={() => {
-                      if (currentPage > 1) {
-                        prefetchMentionsPage(currentPage - 1);
-                      }
-                    }}
                     onClick={() => navigateToPage(Math.max(1, currentPage - 1))}
                     className="inline-flex items-center h-8 px-3 gap-1.5 rounded-md bg-white hover:bg-[#F3F2EE] disabled:opacity-40 disabled:cursor-not-allowed border border-[#D8D5CD] text-[#141413] text-xs font-medium leading-none cursor-pointer transition-colors"
                   >
@@ -483,11 +458,6 @@ function EventDetailContent() {
                   <button
                     type="button"
                     disabled={currentPage >= totalPages}
-                    onMouseEnter={() => {
-                      if (currentPage < totalPages) {
-                        prefetchMentionsPage(currentPage + 1);
-                      }
-                    }}
                     onClick={() =>
                       navigateToPage(Math.min(totalPages, currentPage + 1))
                     }

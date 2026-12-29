@@ -238,6 +238,20 @@ PAIR_WEIGHT_POLICIES: dict[
         EntityType.place,
     ): FRESHNESS_POLICIES[(ConnectionLabel.LOCATED_IN, EntityType.place)],
     (
+        EntityType.person,
+        ConnectionLabel.AUTHORED,
+        EntityType.publication,
+    ): ConnectionFreshnessPolicy(
+        base_weight=0.0,
+        decay_scale_hours=18.0,
+        secondary_scale_hours=168.0,
+        fast_weight=0.58,
+        decay_shift=2.0,
+        min_freshness=0.04,
+        unknown_freshness=0.08,
+        resolve_effective_time=_resolve_publication_mention,
+    ),
+    (
         EntityType.event,
         ConnectionLabel.LOCATED_IN,
         EntityType.place,
@@ -638,6 +652,24 @@ def evaluate_connection_freshness(
         distinct_countries=distinct_countries,
         apply_neutral_prior=apply_neutral_prior,
     )
+    # Journalists linked to articles/publications (via AUTHORED or MENTIONS) are tracked
+    # for attribution and source classification, and are never counted in link weights.
+    lbl_val = str(getattr(conn.label, "value", conn.label))
+    involves_publication = (
+        anchor.type == EntityType.publication
+        or counterpart.type == EntityType.publication
+    )
+    involves_journalist = bool(anchor.is_journalist or counterpart.is_journalist)
+    if lbl_val == ConnectionLabel.AUTHORED.value or (
+        involves_publication and involves_journalist
+    ):
+        return ConnectionScore(
+            freshness=adjusted_freshness,
+            weight=0.0,
+            effective_at=effective_at,
+            is_ongoing=is_ongoing,
+        )
+
     weight = policy.base_weight * adjusted_freshness * provenance_boost
 
     # Dampen post-mortem historical references (e.g. a deceased leader mentioned in 2026 news)

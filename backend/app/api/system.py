@@ -14,7 +14,6 @@ from app.models.connection import ConnectionLabel
 from app.models.entity import EntityType
 from app.models.user import User
 from app.observability import log_pipeline_event, log_quality_metrics
-from app.services.cache import invalidate_entity_caches
 from app.services.db_resilience import (
     create_pipeline_run,
     get_pipeline_run,
@@ -23,6 +22,7 @@ from app.services.db_resilience import (
 )
 from app.services.dedup_pipeline import run_deduplication_pipeline
 from app.services.enrichment_pipeline import run_description_enrichment_pipeline
+from app.services.event_clustering_pipeline import cluster_publications_into_events
 from app.services.freshness import list_weight_policies
 from app.services.publication_engine import promote_sources_to_publications
 from app.services.quality_pipeline import run_quality_evaluation_pipeline
@@ -41,6 +41,7 @@ AsyncPipelineName = Literal[
     "promote_publications",
     "enrich_descriptions",
     "quality_check",
+    "cluster_events",
 ]
 
 
@@ -146,7 +147,6 @@ async def deduplicate_entities(
         return asdict(stats)
 
     payload = await record_pipeline_run(session, "deduplicate", _run)
-    invalidate_entity_caches()
     log_pipeline_event("deduplicate", stats=payload)
     return payload
 
@@ -186,8 +186,33 @@ async def promote_publications(
         return asdict(stats)
 
     payload = await record_pipeline_run(session, "promote_publications", _run)
-    invalidate_entity_caches()
     log_pipeline_event("promote_publications", stats=payload)
+    return payload
+
+
+@router.post("/system/cluster-events")
+async def cluster_events(
+    session: Annotated[AsyncSession, Depends(get_session)],
+    _admin: Annotated[User | None, Depends(require_admin)],
+    lookback_hours: float = Query(default=72.0, gt=0.0, le=720.0),
+    min_similarity: float = Query(default=0.62, ge=0.35, le=0.98),
+    max_publications: int = Query(default=2000, ge=1, le=20000),
+    only_unembedded: bool = Query(default=True),
+):
+    """Embed active/new publications and group related articles onto matching Events."""
+
+    async def _run() -> dict[str, object]:
+        stats = await cluster_publications_into_events(
+            session,
+            lookback_hours=lookback_hours,
+            min_similarity=min_similarity,
+            max_publications=max_publications,
+            only_unembedded=only_unembedded,
+        )
+        return asdict(stats)
+
+    payload = await record_pipeline_run(session, "cluster_events", _run)
+    log_pipeline_event("cluster_events", stats=payload)
     return payload
 
 
@@ -335,6 +360,13 @@ async def launch_async_pipeline_job(
                     return (
                         await run_quality_evaluation_pipeline(job_session)
                     ).to_dict()
+                if pipeline_name == "cluster_events":
+                    return asdict(
+                        await cluster_publications_into_events(
+                            job_session,
+                            max_publications=limit,
+                        )
+                    )
                 return asdict(
                     await run_description_enrichment_pipeline(job_session, limit=limit)
                 )

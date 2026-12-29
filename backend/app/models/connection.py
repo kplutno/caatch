@@ -14,6 +14,7 @@ class ConnectionLabel(str, Enum):
     LOCATED_IN = "LOCATED_IN"
     ATTENDED = "ATTENDED"
     MENTIONS = "MENTIONS"
+    AUTHORED = "AUTHORED"
 
 
 ALLOWED_CONNECTIONS = {
@@ -21,6 +22,7 @@ ALLOWED_CONNECTIONS = {
         ConnectionLabel.LOCATED_IN: [EntityType.place],
         ConnectionLabel.MEMBER_OF: [EntityType.organization],
         ConnectionLabel.ATTENDED: [EntityType.event],
+        ConnectionLabel.AUTHORED: [EntityType.publication],
     },
     EntityType.organization: {
         ConnectionLabel.LOCATED_IN: [EntityType.place],

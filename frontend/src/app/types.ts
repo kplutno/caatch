@@ -12,6 +12,14 @@ export interface SourceLink {
   fetched_at: string;
 }
 
+export interface ArticleCopy {
+  publication_id: string;
+  title: string;
+  publisher?: string | null;
+  url?: string | null;
+  published_at?: string | null;
+}
+
 export interface WeightedConnection {
   id: string;
   label: string;
@@ -36,6 +44,8 @@ export interface WeightedConnection {
   weight: number;
   is_ongoing: boolean;
   sources?: SourceLink[];
+  also_published_on?: ArticleCopy[];
+  article_copies_count?: number;
 }
 
 export interface FeedPerson {
@@ -56,6 +66,9 @@ export interface FeedPerson {
   source_updated_at?: string | null;
   external_id?: string | null;
   is_fictional?: boolean;
+  is_journalist?: boolean;
+  media_leaning?: string | null;
+  media_reliability?: number | null;
   origin?: string;
   connection_count: number;
   relevance_score: number;
@@ -102,9 +115,10 @@ export interface EventDetail {
   source_updated_at?: string | null;
   external_id?: string | null;
   is_fictional?: boolean;
-  origin?: string;
+  is_journalist?: boolean;
   media_leaning?: string | null;
   media_reliability?: number | null;
+  origin?: string;
   connection_count?: number;
   sources?: SourceLink[];
 }

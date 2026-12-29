@@ -1,0 +1,124 @@
+"""Tests for Journalist modeling: main-feed exclusion, zero weight on article links, and classification."""
+
+from datetime import UTC, datetime
+
+import pytest
+from httpx import AsyncClient
+
+
+@pytest.mark.asyncio
+async def test_journalist_excluded_from_main_feed_and_zero_weight_on_articles(
+    client: AsyncClient,
+) -> None:
+    now = datetime.now(UTC).replace(tzinfo=None)
+
+    politician = (
+        await client.post(
+            "/api/persons",
+            json={"name": "Donald Tusk", "country_code": "PL"},
+        )
+    ).json()
+    journalist = (
+        await client.post(
+            "/api/persons",
+            json={
+                "name": "Kamil Dziubka",
+                "description": "Journalist at Onet.",
+                "publisher": "Onet",
+                "country_code": "PL",
+                "is_journalist": True,
+            },
+        )
+    ).json()
+    assert journalist["is_journalist"] is True
+
+    article = (
+        await client.post(
+            "/api/publications",
+            json={
+                "name": "Rząd omawia budżet na przyszły rok",
+                "publisher": "Onet",
+                "url": "https://onet.pl/wiadomosci/rzad-budzet-2027",
+                "published_at": now.isoformat(),
+                "country_code": "PL",
+            },
+        )
+    ).json()
+
+    # Link journalist as AUTHORED -> publication AND also link politician as MENTIONS
+    author_conn = await client.post(
+        "/api/connections",
+        json={
+            "source_id": journalist["id"],
+            "target_id": article["id"],
+            "label": "AUTHORED",
+            "description": "Author at Onet",
+        },
+    )
+    assert author_conn.status_code == 200
+
+    mention_conn = await client.post(
+        "/api/connections",
+        json={
+            "source_id": article["id"],
+            "target_id": politician["id"],
+            "label": "MENTIONS",
+        },
+    )
+    assert mention_conn.status_code == 200
+
+    # Also verify that even if a publication MENTIONS a journalist, weight stays 0.0
+    j_mention = await client.post(
+        "/api/connections",
+        json={
+            "source_id": article["id"],
+            "target_id": journalist["id"],
+            "label": "MENTIONS",
+        },
+    )
+    assert j_mention.status_code == 200
+
+    # Run full link weight pipeline
+    wr = await client.post("/api/system/refresh-weights")
+    assert wr.status_code == 200
+
+    # 1. Main feed (/api/persons default) MUST exclude journalists
+    main_feed = (await client.get("/api/persons")).json()
+    main_ids = {item["id"] for item in main_feed["items"]}
+    assert politician["id"] in main_ids
+    assert journalist["id"] not in main_ids
+
+    # 2. Explicit is_journalist=true query returns journalists cleanly
+    j_feed = (await client.get("/api/persons", params={"is_journalist": "true"})).json()
+    assert j_feed["total"] == 1
+    assert j_feed["items"][0]["id"] == journalist["id"]
+    # Journalist gets zero relevance weight from authored/article links
+    assert j_feed["items"][0]["relevance_score"] == 0.0
+
+    # 3. Author link and journalist-article mention link both carry 0.0 weight
+    pub_conns = (
+        await client.get(
+            f"/api/publications/{article['id']}/mentions",
+            params={"entity_type": "person"},
+        )
+    ).json()["items"]
+    for edge in pub_conns:
+        if edge["counterpart_id"] == journalist["id"]:
+            assert edge["weight"] == 0.0
+        elif edge["counterpart_id"] == politician["id"]:
+            assert edge["weight"] > 0.0
+
+    # 4. Moderators can classify journalist leaning & reliability just like media outlets
+    patch_resp = await client.patch(
+        f"/api/admin/entities/{journalist['id']}",
+        json={
+            "is_journalist": True,
+            "media_leaning": "center",
+            "media_reliability": 0.86,
+        },
+    )
+    assert patch_resp.status_code == 200
+    patched = patch_resp.json()
+    assert patched["is_journalist"] is True
+    assert patched["media_leaning"] == "center"
+    assert patched["media_reliability"] == pytest.approx(0.86)

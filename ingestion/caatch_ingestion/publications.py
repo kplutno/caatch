@@ -406,6 +406,137 @@ def _strip_html(raw: str | None, max_len: int = 320) -> str | None:
     return cleaned or None
 
 
+_BYLINE_PREFIX_RE = re.compile(
+    r"^(?:by|autor(?:zy)?|oprac(?:owanie)?|tekst|redakcja|fot\.?|foto|"
+    r"source|[zź]r[oó]d[lł]o|von|par|por|di|door|af|av)\s*[:\-–—]?\s+",
+    re.IGNORECASE,
+)
+_EMAIL_WITH_PAREN_NAME_RE = re.compile(r"[^\s@]+@[^\s@]+\s*\(([^()]{3,80})\)")
+_EMAIL_RE = re.compile(r"\b[^\s@]+@[^\s@]+\.[^\s@]+\b")
+_PAREN_NOISE_RE = re.compile(r"\([^)]{1,60}\)")
+_BYLINE_SPLIT_RE = re.compile(
+    r"\s*(?:,|;|/|&|\band\b|\bi\b|\boraz\b|\bund\b|\bet\b|\by\b|\be\b)\s*",
+    re.IGNORECASE,
+)
+_NON_JOURNALIST_NAMES: frozenset[str] = frozenset(
+    {
+        "redakcja",
+        "zespol",
+        "pap",
+        "reuters",
+        "afp",
+        "ap",
+        "dpa",
+        "efe",
+        "ansa",
+        "associated press",
+        "staff",
+        "editorial",
+        "newsroom",
+        "admin",
+        "administrator",
+        "correspondent",
+        "desk",
+        "editor",
+        "editors",
+        "team",
+        "press",
+        "news",
+        "web",
+        "online",
+        "bbc",
+        "cnn",
+        "tvn24",
+        "onet",
+        "interia",
+        "polsat news",
+        "rmf24",
+        "gazeta wyborcza",
+        "rzeczpospolita",
+        "wirtualna polska",
+        "deutsche welle",
+        "euronews",
+        "france 24",
+        "le monde",
+        "the guardian",
+        "politico",
+        "euractiv",
+        "tagesschau",
+        "der spiegel",
+        "die zeit",
+        "el pais",
+        "la repubblica",
+        "corriere della sera",
+        "ukrinform",
+    }
+)
+
+
+def extract_journalist_names(
+    raw_author: str | None, *, publisher: str | None = None
+) -> list[str]:
+    """Extract clean human journalist names from RSS/Atom bylines, filtering desks/agencies."""
+    cleaned = clean_display_text(raw_author, max_len=240)
+    if not cleaned:
+        return []
+
+    # RSS <author> often uses RFC-2822 format: `email@example.com (Jan Kowalski)`
+    paren_match = _EMAIL_WITH_PAREN_NAME_RE.search(cleaned)
+    if paren_match:
+        cleaned = paren_match.group(1).strip()
+    else:
+        cleaned = _EMAIL_RE.sub("", cleaned)
+        cleaned = _PAREN_NOISE_RE.sub("", cleaned)
+
+    cleaned = _BYLINE_PREFIX_RE.sub("", cleaned).strip(" ,;|-–—")
+    if not cleaned or "http://" in cleaned.lower() or "https://" in cleaned.lower():
+        return []
+
+    pub_folded = _fold_latin_text(publisher) if publisher else ""
+    results: list[str] = []
+    seen: set[str] = set()
+    for part in _BYLINE_SPLIT_RE.split(cleaned):
+        candidate = _BYLINE_PREFIX_RE.sub("", part).strip(" .,:;|-–—\"'")
+        if not candidate or len(candidate) < 5 or len(candidate) > 64:
+            continue
+        if any(ch.isdigit() for ch in candidate):
+            continue
+        words = candidate.split()
+        if not (2 <= len(words) <= 4):
+            continue
+        if any(len(w.strip(".-'")) < 2 for w in words):
+            continue
+        folded = _fold_latin_text(candidate)
+        if not folded or folded in _NON_JOURNALIST_NAMES:
+            continue
+        if pub_folded and (folded == pub_folded or pub_folded in folded):
+            continue
+        if any(
+            bad in folded.split()
+            for bad in (
+                "redakcja",
+                "newsroom",
+                "editorial",
+                "staff",
+                "desk",
+                "agency",
+                "press",
+                "team",
+                "service",
+                "bureau",
+                "polska",
+                "poland",
+                "news",
+                "media",
+            )
+        ):
+            continue
+        if folded not in seen:
+            seen.add(folded)
+            results.append(candidate)
+    return results
+
+
 class PublicationEngine:
     """In-memory batch builder turning article/post URLs into `publication` entities + MENTIONS."""
 
@@ -415,6 +546,7 @@ class PublicationEngine:
         self._ingest_date = self._now.date()
         self._pub_ids_by_url: dict[str, str] = {}
         self._event_ids_by_url: dict[str, str] = {}
+        self._journalist_ids_by_key: dict[str, str] = {}
         self.entity_records: list[dict[str, Any]] = []
         self.connection_records: list[dict[str, Any]] = []
         self.source_records: list[dict[str, Any]] = []
@@ -723,6 +855,132 @@ class PublicationEngine:
             )
         return cid
 
+    def register_journalist(
+        self,
+        *,
+        name: str,
+        publisher: str | None = None,
+        country_code: str | None = None,
+        country_name: str | None = None,
+        source_url: str | None = None,
+        source_name: str = "rss_feed",
+        published_at: datetime | None = None,
+        existing_person_id: str | None = None,
+    ) -> str | None:
+        """Register a journalist as a `person` entity (`is_journalist=True`) ready for classification."""
+        clean_name = clean_display_text(name, max_len=80)
+        if not clean_name:
+            return None
+        key = _fold_latin_text(clean_name)
+        if not key:
+            return None
+
+        if key in self._journalist_ids_by_key:
+            return self._journalist_ids_by_key[key]
+
+        ext_id = f"journalist:{key.replace(' ', '_')[:64]}"
+        jid = existing_person_id or entity_uuid("person", ext_id)
+        self._journalist_ids_by_key[key] = jid
+
+        outlet = publisher.strip() if publisher else None
+        desc = f"Journalist at {outlet}." if outlet else "Journalist."
+        self.entity_records.append(
+            {
+                "id": jid,
+                "entity_type": "person",
+                "external_id": ext_id,
+                "name": clean_name,
+                "description": desc,
+                "url": None,
+                "publisher": outlet,
+                "country_code": country_code,
+                "country_name": country_name,
+                "region": None,
+                "city": None,
+                "latitude": None,
+                "longitude": None,
+                "place_kind": None,
+                "occurred_at": None,
+                "ended_at": None,
+                "published_at": None,
+                "source_updated_at": None,
+                "ingested_at": self._now_naive,
+                "is_journalist": True,
+                "updated_at": self._now,
+                "ingest_date": self._ingest_date,
+            }
+        )
+        if source_url:
+            canon = canonicalize_url(source_url)
+            pub_dt = published_at.replace(tzinfo=None) if published_at else None
+            self.source_records.append(
+                {
+                    "id": source_uuid("person", jid, source_name, canon),
+                    "target_type": "person",
+                    "target_id": jid,
+                    "source_name": source_name,
+                    "external_id": ext_id,
+                    "url": canon,
+                    "title": f"{outlet or 'Byline'}: {clean_name}",
+                    "revision_id": None,
+                    "published_at": pub_dt,
+                    "source_updated_at": None,
+                    "fetched_at": self._now,
+                    "ingest_date": self._ingest_date,
+                }
+            )
+        return jid
+
+    def link_author(
+        self,
+        *,
+        journalist_id: str,
+        publication_id: str,
+        description: str = "Author",
+        source_url: str | None = None,
+        source_name: str = "rss_feed",
+        published_at: datetime | None = None,
+    ) -> str | None:
+        """Create a zero-weight `Person (journalist) —AUTHORED→ Publication` attribution edge."""
+        if not is_allowed_connection("person", "AUTHORED", "publication"):
+            return None
+        if journalist_id == publication_id:
+            return None
+        cid = connection_uuid(journalist_id, publication_id, "AUTHORED", None, None)
+        self.connection_records.append(
+            {
+                "id": cid,
+                "source_id": journalist_id,
+                "target_id": publication_id,
+                "label": "AUTHORED",
+                "description": description,
+                "start_time": None,
+                "end_time": None,
+                "updated_at": self._now,
+                "ingest_date": self._ingest_date,
+            }
+        )
+        if source_url:
+            canon = canonicalize_url(source_url)
+            pub_dt = published_at.replace(tzinfo=None) if published_at else None
+            self.source_records.append(
+                {
+                    "id": source_uuid("connection", cid, source_name, canon),
+                    "target_type": "connection",
+                    "target_id": cid,
+                    "source_name": source_name,
+                    "external_id": canon[:80],
+                    "url": canon,
+                    "title": f"{resolve_publisher(canon)}: {description}",
+                    "revision_id": None,
+                    "published_at": pub_dt,
+                    "source_updated_at": None,
+                    "fetched_at": self._now,
+                    "ingest_date": self._ingest_date,
+                }
+            )
+        return cid
+
     def to_dataset(self) -> TransformedDataset:
         """Materialize accumulated publications, MENTIONS connections, and sources as Polars tables."""
         entities_df = (
@@ -769,6 +1027,7 @@ class RssItem:
     published_at: datetime | None
     publisher: str
     updated_at: datetime | None = None
+    authors: tuple[str, ...] = ()
 
 
 def _parse_rss_datetime(raw: str | None) -> datetime | None:
@@ -828,20 +1087,41 @@ def parse_feed_xml(
             )
             if upd_dt is not None and pub_dt is not None and upd_dt == pub_dt:
                 upd_dt = None
+            item_publisher = resolve_publisher(link) or pub_label
+            raw_authors = [
+                el.text
+                for el in (
+                    *node.findall("dc:creator", namespaces=ns_rss),
+                    *node.findall("author"),
+                    *node.findall("atom:author/atom:name", namespaces=ns_rss),
+                )
+                if el.text
+            ]
+            parsed_authors: list[str] = []
+            for raw_a in raw_authors:
+                for clean_a in extract_journalist_names(
+                    raw_a, publisher=item_publisher
+                ):
+                    if clean_a not in parsed_authors:
+                        parsed_authors.append(clean_a)
             items.append(
                 RssItem(
                     title=title,
                     url=link,
                     description=desc,
                     published_at=pub_dt,
-                    publisher=resolve_publisher(link) or pub_label,
+                    publisher=item_publisher,
                     updated_at=upd_dt,
+                    authors=tuple(parsed_authors[:4]),
                 )
             )
         return items
 
     # Atom: <feed xmlns="..."><entry>
-    ns = {"atom": "http://www.w3.org/2005/Atom"}
+    ns = {
+        "atom": "http://www.w3.org/2005/Atom",
+        "dc": "http://purl.org/dc/elements/1.1/",
+    }
     entries = root.findall("atom:entry", ns) or root.findall("entry")
     for entry in entries[:max_items]:
         title = (
@@ -872,14 +1152,30 @@ def parse_feed_xml(
         upd_dt = _parse_rss_datetime(updated_str)
         if upd_dt is not None and pub_dt is not None and upd_dt <= pub_dt:
             upd_dt = None
+        entry_publisher = resolve_publisher(link) or default_publisher
+        raw_entry_authors = [
+            el.text
+            for el in (
+                *entry.findall("atom:author/atom:name", ns),
+                *entry.findall("author/name"),
+                *entry.findall("dc:creator", ns),
+            )
+            if el.text
+        ]
+        parsed_entry_authors: list[str] = []
+        for raw_a in raw_entry_authors:
+            for clean_a in extract_journalist_names(raw_a, publisher=entry_publisher):
+                if clean_a not in parsed_entry_authors:
+                    parsed_entry_authors.append(clean_a)
         items.append(
             RssItem(
                 title=title,
                 url=link,
                 description=summary,
                 published_at=pub_dt,
-                publisher=resolve_publisher(link) or default_publisher,
+                publisher=entry_publisher,
                 updated_at=upd_dt,
+                authors=tuple(parsed_entry_authors[:4]),
             )
         )
     return items
@@ -1006,6 +1302,29 @@ async def fetch_rss_publications(
                 )
                 if not pub_id:
                     continue
+
+                # Register article journalists (byline authors) and link via zero-weight AUTHORED
+                for author_name in item.authors:
+                    folded_author = _fold_latin_text(author_name)
+                    jid = engine.register_journalist(
+                        name=author_name,
+                        publisher=item.publisher,
+                        country_code=pub_geo[0] if pub_geo else None,
+                        country_name=pub_geo[1] if pub_geo else None,
+                        source_url=item.url,
+                        source_name="rss_feed",
+                        published_at=item.published_at,
+                        existing_person_id=folded_person_ids.get(folded_author),
+                    )
+                    if jid:
+                        engine.link_author(
+                            journalist_id=jid,
+                            publication_id=pub_id,
+                            description=f"Author at {item.publisher}",
+                            source_url=item.url,
+                            source_name="rss_feed",
+                            published_at=item.published_at,
+                        )
 
                 raw_text = f"{item.title} {item.description or ''}"
                 haystack = _fold_latin_text(raw_text)

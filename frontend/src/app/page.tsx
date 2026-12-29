@@ -110,6 +110,7 @@ function PeopleFeedContent() {
       try {
         const res = await fetch(buildUrl(1, debouncedSearch, activeScope), {
           signal: controller.signal,
+          cache: 'no-store',
         });
         if (!res.ok) {
           throw new Error('Unable to load people right now. Please try again.');
@@ -147,7 +148,9 @@ function PeopleFeedContent() {
     setIsLoadingMore(true);
     setError(null);
     try {
-      const res = await fetch(buildUrl(page + 1, debouncedSearch, activeScope));
+      const res = await fetch(buildUrl(page + 1, debouncedSearch, activeScope), {
+        cache: 'no-store',
+      });
       if (!res.ok) {
         throw new Error('Unable to load more people right now. Please try again.');
       }

@@ -29,7 +29,6 @@ from app.models.connection import Connection, ConnectionLabel
 from app.models.entity import Entity
 from app.models.media import MediaOutlet
 from app.models.source import SourceReference
-from app.services.cache import invalidate_entity_caches
 from app.services.db_resilience import run_with_db_retry
 from app.services.freshness import (
     compute_entity_relevance_score,
@@ -626,8 +625,6 @@ async def run_link_weight_pipeline(
 
     if commit:
         await session.commit()
-    if links_updated > 0 or entities_updated > 0:
-        invalidate_entity_caches()
 
     duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return WeightPipelineStats(

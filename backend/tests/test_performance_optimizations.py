@@ -8,21 +8,6 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.models.entity import EntityType
 from app.models.source import SourceReference
-from app.services.cache import TTLCache, entity_count_cache
-
-
-def test_ttl_cache_eviction_and_expiration() -> None:
-    cache = TTLCache(max_size=16, default_ttl_seconds=60.0)
-    for i in range(20):
-        cache.set(f"k-{i}", i)
-    assert len(cache) == 16
-    assert cache.get("k-0") is None
-    assert cache.get("k-19") == 19
-
-    cache.set("short", "val", ttl_seconds=0.5)
-    assert cache.get("short") == "val"
-    cache.clear()
-    assert len(cache) == 0
 
 
 @pytest.mark.asyncio
@@ -124,8 +109,7 @@ async def test_source_name_pushdown_and_sql_windowed_top_connections(
     assert len(person_row["top_connections"]) == 10
     assert all(c["counterpart_type"] == "event" for c in person_row["top_connections"])
 
-    # TTL count cache populated and invalidated on write
-    assert len(entity_count_cache) >= 1
+    # Live uncached counts reflect new writes immediately
     await client.post(
         "/api/persons", json={"name": "Radosław Sikorski", "country_code": "PL"}
     )
@@ -143,14 +127,12 @@ async def test_source_name_pushdown_and_sql_windowed_top_connections(
     assert len(cp_data["items"]) == 5
     assert all(i["counterpart_type"] == "event" for i in cp_data["items"])
 
-    # Admin overview cache hit and invalidation on entity update
-    from app.services.cache import admin_dashboard_cache
-
+    # Admin overview reflects live database state directly (no caching)
     ov1 = await client.get("/api/admin/overview")
     assert ov1.status_code == 200
-    assert admin_dashboard_cache.get("overview") is not None
     await client.patch(
         f"/api/admin/entities/{p['id']}",
         json={"description": "Prime Minister of Poland."},
     )
-    assert admin_dashboard_cache.get("overview") is None
+    ov2 = await client.get("/api/admin/overview")
+    assert ov2.status_code == 200

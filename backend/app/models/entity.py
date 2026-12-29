@@ -34,6 +34,7 @@ class EntityBase(SQLModel):
     source_updated_at: NaiveDatetime | None = Field(default=None, nullable=True)
     external_id: str | None = Field(default=None, nullable=True)
     is_fictional: bool = Field(default=False)
+    is_journalist: bool = Field(default=False)
 
 
 class EntityCreate(EntityBase):

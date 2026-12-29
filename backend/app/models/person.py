@@ -6,6 +6,14 @@ from app.models.entity import EntityBase, EntityType
 from app.models.source import SourceReferenceRead
 
 
+class ArticleCopyRead(BaseModel):
+    publication_id: uuid.UUID
+    title: str
+    publisher: str | None = None
+    url: str | None = None
+    published_at: NaiveDatetime | None = None
+
+
 class WeightedConnectionRead(BaseModel):
     id: uuid.UUID
     label: str
@@ -30,6 +38,8 @@ class WeightedConnectionRead(BaseModel):
     weight: float
     is_ongoing: bool = False
     sources: list[SourceReferenceRead] = Field(default_factory=list)
+    also_published_on: list[ArticleCopyRead] = Field(default_factory=list)
+    article_copies_count: int = 1
 
 
 class PersonCreate(EntityBase):

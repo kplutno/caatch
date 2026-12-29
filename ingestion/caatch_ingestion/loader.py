@@ -106,6 +106,16 @@ async def _load_postgres_or_cockroach(
             if alias_table_exists
             else ""
         )
+        has_is_journalist_col = bool(
+            await conn.fetchval(
+                """
+                SELECT COUNT(*) = 1
+                FROM information_schema.columns
+                WHERE table_name = 'entity'
+                  AND column_name = 'is_journalist'
+                """
+            )
+        )
         for chunk in _iter_slices(entities_df, batch_size):
             ids = [uuid.UUID(v) for v in chunk["id"].to_list()]
             types = [str(v) for v in chunk["entity_type"].to_list()]
@@ -142,90 +152,182 @@ async def _load_postgres_or_cockroach(
                 else [None] * chunk.height
             )
             ingested = [_to_naive_utc(v) for v in chunk["ingested_at"].to_list()]
-
-            await _execute_with_retry(
-                conn,
-                f"""
-                INSERT INTO entity (
-                    id, type, external_id, name, description, url, publisher,
-                    country_code, country_name, region, city,
-                    latitude, longitude, place_kind,
-                    occurred_at, ended_at, published_at, source_updated_at,
-                    ingested_at, origin
-                )
-                SELECT
-                    u.id, u.type, u.external_id, u.name, u.description, u.url, u.publisher,
-                    u.country_code, u.country_name, u.region, u.city,
-                    u.latitude, u.longitude, u.place_kind,
-                    u.occurred_at, u.ended_at, u.published_at, u.source_updated_at,
-                    u.ingested_at, 'ingested'
-                FROM unnest(
-                    $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[],
-                    $6::text[], $7::text[],
-                    $8::text[], $9::text[], $10::text[], $11::text[],
-                    $12::float8[], $13::float8[], $14::text[],
-                    $15::timestamp[], $16::timestamp[], $17::timestamp[],
-                    $18::timestamp[], $19::timestamp[]
-                ) AS u(
-                    id, type, external_id, name, description, url, publisher,
-                    country_code, country_name, region, city,
-                    latitude, longitude, place_kind,
-                    occurred_at, ended_at, published_at, source_updated_at,
-                    ingested_at
-                )
-                {entity_alias_guard}
-                ON CONFLICT (id) DO UPDATE SET
-                    external_id = EXCLUDED.external_id,
-                    name = EXCLUDED.name,
-                    description = COALESCE(EXCLUDED.description, entity.description),
-                    url = COALESCE(EXCLUDED.url, entity.url),
-                    publisher = COALESCE(EXCLUDED.publisher, entity.publisher),
-                    country_code = COALESCE(entity.country_code, EXCLUDED.country_code),
-                    country_name = COALESCE(entity.country_name, EXCLUDED.country_name),
-                    region = COALESCE(entity.region, EXCLUDED.region),
-                    city = COALESCE(entity.city, EXCLUDED.city),
-                    latitude = COALESCE(entity.latitude, EXCLUDED.latitude),
-                    longitude = COALESCE(entity.longitude, EXCLUDED.longitude),
-                    place_kind = COALESCE(entity.place_kind, EXCLUDED.place_kind),
-                    occurred_at = COALESCE(EXCLUDED.occurred_at, entity.occurred_at),
-                    ended_at = COALESCE(EXCLUDED.ended_at, entity.ended_at),
-                    published_at = COALESCE(EXCLUDED.published_at, entity.published_at),
-                    source_updated_at = CASE
-                        WHEN EXCLUDED.source_updated_at IS NOT NULL
-                            AND (
-                                entity.source_updated_at IS NULL
-                                OR EXCLUDED.source_updated_at > entity.source_updated_at
-                            )
-                        THEN EXCLUDED.source_updated_at
-                        WHEN EXCLUDED.ingested_at IS NOT NULL
-                            AND entity.ingested_at IS NOT NULL
-                            AND EXCLUDED.ingested_at > entity.ingested_at
-                        THEN EXCLUDED.ingested_at
-                        ELSE entity.source_updated_at
-                    END,
-                    ingested_at = COALESCE(entity.ingested_at, EXCLUDED.ingested_at)
-                WHERE entity.origin != 'manual'
-                """,
-                ids,
-                types,
-                ext_ids,
-                names,
-                descs,
-                urls,
-                publishers,
-                country_codes,
-                country_names,
-                regions,
-                cities,
-                latitudes,
-                longitudes,
-                place_kinds,
-                occurred,
-                ended,
-                published,
-                source_updated,
-                ingested,
+            is_journalists = (
+                [bool(v) for v in chunk["is_journalist"].to_list()]
+                if "is_journalist" in chunk.columns
+                else [False] * chunk.height
             )
+
+            if has_is_journalist_col:
+                await _execute_with_retry(
+                    conn,
+                    f"""
+                    INSERT INTO entity (
+                        id, type, external_id, name, description, url, publisher,
+                        country_code, country_name, region, city,
+                        latitude, longitude, place_kind,
+                        occurred_at, ended_at, published_at, source_updated_at,
+                        ingested_at, is_journalist, origin
+                    )
+                    SELECT
+                        u.id, u.type, u.external_id, u.name, u.description, u.url, u.publisher,
+                        u.country_code, u.country_name, u.region, u.city,
+                        u.latitude, u.longitude, u.place_kind,
+                        u.occurred_at, u.ended_at, u.published_at, u.source_updated_at,
+                        u.ingested_at, u.is_journalist, 'ingested'
+                    FROM unnest(
+                        $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[],
+                        $6::text[], $7::text[],
+                        $8::text[], $9::text[], $10::text[], $11::text[],
+                        $12::float8[], $13::float8[], $14::text[],
+                        $15::timestamp[], $16::timestamp[], $17::timestamp[],
+                        $18::timestamp[], $19::timestamp[], $20::bool[]
+                    ) AS u(
+                        id, type, external_id, name, description, url, publisher,
+                        country_code, country_name, region, city,
+                        latitude, longitude, place_kind,
+                        occurred_at, ended_at, published_at, source_updated_at,
+                        ingested_at, is_journalist
+                    )
+                    {entity_alias_guard}
+                    ON CONFLICT (id) DO UPDATE SET
+                        external_id = EXCLUDED.external_id,
+                        name = EXCLUDED.name,
+                        description = COALESCE(EXCLUDED.description, entity.description),
+                        url = COALESCE(EXCLUDED.url, entity.url),
+                        publisher = COALESCE(EXCLUDED.publisher, entity.publisher),
+                        country_code = COALESCE(entity.country_code, EXCLUDED.country_code),
+                        country_name = COALESCE(entity.country_name, EXCLUDED.country_name),
+                        region = COALESCE(entity.region, EXCLUDED.region),
+                        city = COALESCE(entity.city, EXCLUDED.city),
+                        latitude = COALESCE(entity.latitude, EXCLUDED.latitude),
+                        longitude = COALESCE(entity.longitude, EXCLUDED.longitude),
+                        place_kind = COALESCE(entity.place_kind, EXCLUDED.place_kind),
+                        occurred_at = COALESCE(EXCLUDED.occurred_at, entity.occurred_at),
+                        ended_at = COALESCE(EXCLUDED.ended_at, entity.ended_at),
+                        published_at = COALESCE(EXCLUDED.published_at, entity.published_at),
+                        source_updated_at = CASE
+                            WHEN EXCLUDED.source_updated_at IS NOT NULL
+                                AND (
+                                    entity.source_updated_at IS NULL
+                                    OR EXCLUDED.source_updated_at > entity.source_updated_at
+                                )
+                            THEN EXCLUDED.source_updated_at
+                            WHEN EXCLUDED.ingested_at IS NOT NULL
+                                AND entity.ingested_at IS NOT NULL
+                                AND EXCLUDED.ingested_at > entity.ingested_at
+                            THEN EXCLUDED.ingested_at
+                            ELSE entity.source_updated_at
+                        END,
+                        ingested_at = COALESCE(entity.ingested_at, EXCLUDED.ingested_at),
+                        is_journalist = (entity.is_journalist OR EXCLUDED.is_journalist)
+                    WHERE entity.origin != 'manual'
+                    """,
+                    ids,
+                    types,
+                    ext_ids,
+                    names,
+                    descs,
+                    urls,
+                    publishers,
+                    country_codes,
+                    country_names,
+                    regions,
+                    cities,
+                    latitudes,
+                    longitudes,
+                    place_kinds,
+                    occurred,
+                    ended,
+                    published,
+                    source_updated,
+                    ingested,
+                    is_journalists,
+                )
+            else:
+                await _execute_with_retry(
+                    conn,
+                    f"""
+                    INSERT INTO entity (
+                        id, type, external_id, name, description, url, publisher,
+                        country_code, country_name, region, city,
+                        latitude, longitude, place_kind,
+                        occurred_at, ended_at, published_at, source_updated_at,
+                        ingested_at, origin
+                    )
+                    SELECT
+                        u.id, u.type, u.external_id, u.name, u.description, u.url, u.publisher,
+                        u.country_code, u.country_name, u.region, u.city,
+                        u.latitude, u.longitude, u.place_kind,
+                        u.occurred_at, u.ended_at, u.published_at, u.source_updated_at,
+                        u.ingested_at, 'ingested'
+                    FROM unnest(
+                        $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[],
+                        $6::text[], $7::text[],
+                        $8::text[], $9::text[], $10::text[], $11::text[],
+                        $12::float8[], $13::float8[], $14::text[],
+                        $15::timestamp[], $16::timestamp[], $17::timestamp[],
+                        $18::timestamp[], $19::timestamp[]
+                    ) AS u(
+                        id, type, external_id, name, description, url, publisher,
+                        country_code, country_name, region, city,
+                        latitude, longitude, place_kind,
+                        occurred_at, ended_at, published_at, source_updated_at,
+                        ingested_at
+                    )
+                    {entity_alias_guard}
+                    ON CONFLICT (id) DO UPDATE SET
+                        external_id = EXCLUDED.external_id,
+                        name = EXCLUDED.name,
+                        description = COALESCE(EXCLUDED.description, entity.description),
+                        url = COALESCE(EXCLUDED.url, entity.url),
+                        publisher = COALESCE(EXCLUDED.publisher, entity.publisher),
+                        country_code = COALESCE(entity.country_code, EXCLUDED.country_code),
+                        country_name = COALESCE(entity.country_name, EXCLUDED.country_name),
+                        region = COALESCE(entity.region, EXCLUDED.region),
+                        city = COALESCE(entity.city, EXCLUDED.city),
+                        latitude = COALESCE(entity.latitude, EXCLUDED.latitude),
+                        longitude = COALESCE(entity.longitude, EXCLUDED.longitude),
+                        place_kind = COALESCE(entity.place_kind, EXCLUDED.place_kind),
+                        occurred_at = COALESCE(EXCLUDED.occurred_at, entity.occurred_at),
+                        ended_at = COALESCE(EXCLUDED.ended_at, entity.ended_at),
+                        published_at = COALESCE(EXCLUDED.published_at, entity.published_at),
+                        source_updated_at = CASE
+                            WHEN EXCLUDED.source_updated_at IS NOT NULL
+                                AND (
+                                    entity.source_updated_at IS NULL
+                                    OR EXCLUDED.source_updated_at > entity.source_updated_at
+                                )
+                            THEN EXCLUDED.source_updated_at
+                            WHEN EXCLUDED.ingested_at IS NOT NULL
+                                AND entity.ingested_at IS NOT NULL
+                                AND EXCLUDED.ingested_at > entity.ingested_at
+                            THEN EXCLUDED.ingested_at
+                            ELSE entity.source_updated_at
+                        END,
+                        ingested_at = COALESCE(entity.ingested_at, EXCLUDED.ingested_at)
+                    WHERE entity.origin != 'manual'
+                    """,
+                    ids,
+                    types,
+                    ext_ids,
+                    names,
+                    descs,
+                    urls,
+                    publishers,
+                    country_codes,
+                    country_names,
+                    regions,
+                    cities,
+                    latitudes,
+                    longitudes,
+                    place_kinds,
+                    occurred,
+                    ended,
+                    published,
+                    source_updated,
+                    ingested,
+                )
 
         # 2. Connections — redirect endpoints through entity_alias when present,
         # and populate denormalized source_type/target_type/effective_at if present.

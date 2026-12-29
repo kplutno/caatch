@@ -43,6 +43,9 @@ function PersonDetailContent() {
   const personId = searchParams.get('id')?.trim() || '';
   const tabRaw = (searchParams.get('tab') || 'all').toLowerCase();
   const activeTab = VALID_TABS.has(tabRaw) ? tabRaw : 'all';
+  const sortRaw = (searchParams.get('sort') || 'smart').toLowerCase();
+  const activeSort: 'smart' | 'recent' | 'impact' =
+    sortRaw === 'recent' || sortRaw === 'impact' ? sortRaw : 'smart';
   const pageRaw = Number.parseInt(searchParams.get('page') || '1', 10);
   const currentPage = Number.isFinite(pageRaw) && pageRaw >= 1 ? pageRaw : 1;
 
@@ -62,13 +65,14 @@ function PersonDetailContent() {
   );
   const [connectionsError, setConnectionsError] = useState<string | null>(null);
   const [connectionsReloadTick, setConnectionsReloadTick] = useState(0);
-  const connectionsCacheRef = useRef<Map<string, PaginatedConnectionsResponse>>(
-    new Map()
-  );
-  const prefetchingKeysRef = useRef<Set<string>>(new Set());
 
   const buildConnectionsUrl = useCallback(
-    (targetPersonId: string, tab: string, page: number) => {
+    (
+      targetPersonId: string,
+      tab: string,
+      page: number,
+      sortMode: 'smart' | 'recent' | 'impact'
+    ) => {
       const params = new URLSearchParams({
         page: String(page),
         page_size: String(CONNECTIONS_PAGE_SIZE),
@@ -77,37 +81,12 @@ function PersonDetailContent() {
       if (tab !== 'all') {
         params.set('entity_type', tab);
       }
+      if (tab === 'event' && sortMode !== 'smart') {
+        params.set('sort', sortMode);
+      }
       return `${API_URL}/api/persons/${encodeURIComponent(targetPersonId)}/connections?${params.toString()}`;
     },
     []
-  );
-
-  const prefetchConnections = useCallback(
-    (tab: string, page: number) => {
-      if (!personId) return;
-      const cacheKey = `${personId}:${tab}:${page}`;
-      if (
-        connectionsCacheRef.current.has(cacheKey) ||
-        prefetchingKeysRef.current.has(cacheKey)
-      ) {
-        return;
-      }
-      prefetchingKeysRef.current.add(cacheKey);
-      fetch(buildConnectionsUrl(personId, tab, page))
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data: PaginatedConnectionsResponse | null) => {
-          if (data && Array.isArray(data.items)) {
-            connectionsCacheRef.current.set(cacheKey, data);
-          }
-        })
-        .catch(() => {
-          // Best-effort hover prefetch; ignore transient errors
-        })
-        .finally(() => {
-          prefetchingKeysRef.current.delete(cacheKey);
-        });
-    },
-    [personId, buildConnectionsUrl]
   );
 
   useEffect(() => {
@@ -161,31 +140,20 @@ function PersonDetailContent() {
 
   useEffect(() => {
     if (!personId) return;
-    const cacheKey = `${personId}:${activeTab}:${currentPage}`;
-    const cached = connectionsCacheRef.current.get(cacheKey);
-    if (cached) {
-      setConnections(cached.items);
-      setTotalPages(cached.total_pages);
-      setConnectionsError(null);
-      setIsLoadingConnections(false);
-      return;
-    }
-
     const controller = new AbortController();
     let cancelled = false;
 
     const loadConnections = async () => {
       try {
         const res = await fetch(
-          buildConnectionsUrl(personId, activeTab, currentPage),
-          { signal: controller.signal }
+          buildConnectionsUrl(personId, activeTab, currentPage, activeSort),
+          { signal: controller.signal, cache: 'no-store' }
         );
         if (!res.ok) {
           throw new Error('server_error');
         }
         const data: PaginatedConnectionsResponse = await res.json();
         if (cancelled) return;
-        connectionsCacheRef.current.set(cacheKey, data);
         setConnections(data.items);
         setTotalPages(data.total_pages);
         setConnectionsError(null);
@@ -214,20 +182,25 @@ function PersonDetailContent() {
   }, [
     personId,
     activeTab,
+    activeSort,
     currentPage,
     connectionsReloadTick,
     buildConnectionsUrl,
   ]);
 
-  const navigateWithParams = (nextTab: string, nextPage: number) => {
+  const navigateWithParams = (
+    nextTab: string,
+    nextPage: number,
+    nextSort: 'smart' | 'recent' | 'impact' = activeSort
+  ) => {
     const params = new URLSearchParams();
     if (personId) params.set('id', personId);
     if (nextTab !== 'all') params.set('tab', nextTab);
-    if (nextPage > 1) params.set('page', String(nextPage));
-    const nextCacheKey = `${personId}:${nextTab}:${nextPage}`;
-    if (!connectionsCacheRef.current.has(nextCacheKey)) {
-      setIsLoadingConnections(true);
+    if (nextTab === 'event' && nextSort !== 'smart') {
+      params.set('sort', nextSort);
     }
+    if (nextPage > 1) params.set('page', String(nextPage));
+    setIsLoadingConnections(true);
     router.replace(`/person?${params.toString()}`, { scroll: false });
   };
 
@@ -304,6 +277,11 @@ function PersonDetailContent() {
                     Fiction
                   </span>
                 )}
+                {person.is_journalist && (
+                  <span className="inline-flex items-center h-5 px-2 rounded text-[10px] uppercase tracking-wider font-semibold leading-none bg-[#F5F4F0] text-[#5E5C57] border border-[#E5E3DD]">
+                    Journalist
+                  </span>
+                )}
               </div>
               {person.description && (
                 <p className="text-[13.5px] text-[#3F3E3B] leading-relaxed">
@@ -314,32 +292,62 @@ function PersonDetailContent() {
 
             {/* Database-Paginated Linked Items */}
             <section className="space-y-2.5">
-              <div
-                role="tablist"
-                aria-label="Linked item categories"
-                className="flex flex-wrap items-center gap-1.5"
-              >
-                {TAB_OPTIONS.map((tab) => {
-                  const isActive = activeTab === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={isActive}
-                      onMouseEnter={() => prefetchConnections(tab.id, 1)}
-                      onFocus={() => prefetchConnections(tab.id, 1)}
-                      onClick={() => navigateWithParams(tab.id, 1)}
-                      className={`inline-flex items-center h-7 px-2.5 rounded-md text-xs font-medium leading-none border transition-colors cursor-pointer ${
-                        isActive
-                          ? 'bg-[#141413] text-white border-[#141413]'
-                          : 'bg-white text-[#5E5C57] border-[#E5E3DD] hover:border-[#CFCBC2] hover:text-[#141413]'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  );
-                })}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div
+                  role="tablist"
+                  aria-label="Linked item categories"
+                  className="flex flex-wrap items-center gap-1.5"
+                >
+                  {TAB_OPTIONS.map((tab) => {
+                    const isActive = activeTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={isActive}
+                        onClick={() => navigateWithParams(tab.id, 1)}
+                        className={`inline-flex items-center h-7 px-2.5 rounded-md text-xs font-medium leading-none border transition-colors cursor-pointer ${
+                          isActive
+                            ? 'bg-[#141413] text-white border-[#141413]'
+                            : 'bg-white text-[#5E5C57] border-[#E5E3DD] hover:border-[#CFCBC2] hover:text-[#141413]'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {activeTab === 'event' && (
+                  <div
+                    role="group"
+                    aria-label="Sort events"
+                    className="inline-flex items-center rounded-md border border-[#E5E3DD] bg-white p-0.5 text-[11px]"
+                  >
+                    {(
+                      [
+                        { id: 'smart', label: 'Smart' },
+                        { id: 'recent', label: 'Recent' },
+                        { id: 'impact', label: 'Impact' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={activeSort === opt.id}
+                        onClick={() => navigateWithParams('event', 1, opt.id)}
+                        className={`h-6 px-2 rounded text-[11px] font-medium leading-none transition-colors cursor-pointer ${
+                          activeSort === opt.id
+                            ? 'bg-[#141413] text-white'
+                            : 'text-[#5E5C57] hover:text-[#141413]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {connectionsError && (
@@ -351,9 +359,6 @@ function PersonDetailContent() {
                   <button
                     type="button"
                     onClick={() => {
-                      connectionsCacheRef.current.delete(
-                        `${personId}:${activeTab}:${currentPage}`
-                      );
                       setIsLoadingConnections(true);
                       setConnectionsError(null);
                       setConnectionsReloadTick((t) => t + 1);
@@ -549,11 +554,6 @@ function PersonDetailContent() {
                   <button
                     type="button"
                     disabled={currentPage <= 1}
-                    onMouseEnter={() => {
-                      if (currentPage > 1) {
-                        prefetchConnections(activeTab, currentPage - 1);
-                      }
-                    }}
                     onClick={() =>
                       navigateWithParams(
                         activeTab,
@@ -573,11 +573,6 @@ function PersonDetailContent() {
                   <button
                     type="button"
                     disabled={currentPage >= totalPages}
-                    onMouseEnter={() => {
-                      if (currentPage < totalPages) {
-                        prefetchConnections(activeTab, currentPage + 1);
-                      }
-                    }}
                     onClick={() =>
                       navigateWithParams(
                         activeTab,
