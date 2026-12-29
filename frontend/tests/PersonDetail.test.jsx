@@ -104,10 +104,10 @@ describe('PersonDetailPage', () => {
       screen.queryByRole('button', { name: /share/i })
     ).not.toBeInTheDocument();
 
-    // Verify backend DB-paginated connections endpoint defaults to Events with smart sorting
+    // Verify backend DB-paginated connections endpoint defaults to big Events with smart sorting
     expect(global.fetch).toHaveBeenCalledWith(
       expect.stringContaining(
-        '/api/persons/p-1/connections?page=1&page_size=15&include_sources=true&entity_type=event&sort=smart'
+        '/api/persons/p-1/connections?page=1&page_size=15&entity_type=event&sort=smart&major_only=true&include_sources=false'
       ),
       expect.any(Object)
     );
@@ -287,5 +287,120 @@ describe('PersonDetailPage', () => {
       ).toBeInTheDocument();
       expect(screen.getByText('Fiction')).toBeInTheDocument();
     });
+  });
+
+  it('shows Storyline badge and dynamically unwraps sub-events when clicking the right-hand expand button', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((url) => {
+        const s = String(url);
+        if (s.includes('/connections')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () =>
+              Promise.resolve({
+                items: [
+                  {
+                    id: 'c-story-1',
+                    label: 'ATTENDED',
+                    counterpart_id: 'story-1',
+                    counterpart_name: 'US Military Strikes on Cuba',
+                    counterpart_type: 'event',
+                    counterpart_description:
+                      'Major global event grouping 12 related developments.',
+                    counterpart_is_parent_event: true,
+                    counterpart_event_size: 'major',
+                    counterpart_event_scope: 'global',
+                    counterpart_subevent_count: 12,
+                    counterpart_occurred_at: '2026-12-29T09:00:00',
+                    freshness: 0.95,
+                    weight: 1.9,
+                    is_ongoing: false,
+                    sources: [],
+                  },
+                ],
+                total: 1,
+                page: 1,
+                page_size: 15,
+                total_pages: 1,
+              }),
+          });
+        }
+        if (s.includes('/api/events/story-1/subevents')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () =>
+              Promise.resolve({
+                items: [
+                  {
+                    id: 'sub-1',
+                    name: 'World leaders condemn US strike on Cuba',
+                    type: 'event',
+                    country_code: 'GB',
+                    occurred_at: '2026-12-29T10:00:00',
+                  },
+                ],
+                total: 12,
+                page: 1,
+                page_size: 8,
+                total_pages: 2,
+              }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve(PERSON_DETAIL),
+        });
+      })
+    );
+
+    render(<PersonDetailPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Storyline')).toBeInTheDocument();
+      expect(screen.getByText('Major · Global · 12 events')).toBeInTheDocument();
+    });
+
+    // Sub-events are NOT fetched until user clicks the expand button
+    expect(
+      global.fetch.mock.calls.some(([u]) => String(u).includes('/subevents'))
+    ).toBe(false);
+
+    const expandBtn = screen.getByRole('button', {
+      name: /Expand US Military Strikes on Cuba/i,
+    });
+    expect(expandBtn).toHaveAttribute('aria-expanded', 'false');
+    await user.click(expandBtn);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('link', {
+          name: 'World leaders condemn US strike on Cuba',
+        })
+      ).toHaveAttribute('href', '/event?id=sub-1&from_person=p-1');
+    });
+    expect(global.fetch).toHaveBeenCalledWith(
+      expect.stringContaining(
+        '/api/events/story-1/subevents?page=1&page_size=8&person_id=p-1'
+      ),
+      expect.any(Object)
+    );
+    expect(mockPush).not.toHaveBeenCalled();
+
+    // Collapsing hides the drawer
+    await user.click(
+      screen.getByRole('button', {
+        name: /Collapse US Military Strikes on Cuba/i,
+      })
+    );
+    expect(
+      screen.queryByRole('link', {
+        name: 'World leaders condemn US strike on Cuba',
+      })
+    ).not.toBeInTheDocument();
   });
 });

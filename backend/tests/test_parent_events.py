@@ -66,7 +66,7 @@ async def test_parent_event_subevents_mention_rollup_and_person_collapse(
         name="Federal Reserve rate briefing in Washington",
         country_code="US",
         occurred_at=now - timedelta(hours=6),
-        event_size="minor",
+        event_size="medium",
         event_scope="national",
         relevance_score=18.0,
     )
@@ -218,3 +218,50 @@ async def test_parent_event_subevents_mention_rollup_and_person_collapse(
     assert str(other_ev.id) in returned_ids
     assert str(sub1.id) not in returned_ids
     assert str(sub2.id) not in returned_ids
+
+    # 6. major_only=true returns ONLY storylines and big (major/medium) events (hiding minor noise & sub-events)
+    minor_ev = Entity(
+        type=EntityType.event,
+        name="Minor local photo-op",
+        event_size="minor",
+        event_scope="local",
+        connection_count=1,
+        occurred_at=now - timedelta(hours=2),
+    )
+    session.add(minor_ev)
+    await session.flush()
+    session.add(
+        Connection(
+            source_id=person.id,
+            target_id=minor_ev.id,
+            source_type="person",
+            target_type="event",
+            label=ConnectionLabel.ATTENDED,
+            weight=0.5,
+            freshness=0.9,
+            effective_at=now - timedelta(hours=2),
+            weight_updated_at=now,
+        )
+    )
+    await session.commit()
+
+    r_major = await client.get(
+        f"/api/persons/{person.id}/connections?entity_type=event&sort=smart&major_only=true"
+    )
+    assert r_major.status_code == 200
+    major_ids = [item["counterpart_id"] for item in r_major.json()["items"]]
+    assert str(parent.id) in major_ids
+    assert str(other_ev.id) in major_ids
+    assert str(minor_ev.id) not in major_ids
+    assert str(sub1.id) not in major_ids
+
+    # 7. Dynamic unwrap /subevents?person_id=... returns that person's sub-events for the storyline
+    r_subs_person = await client.get(
+        f"/api/events/{parent.id}/subevents?person_id={person.id}"
+    )
+    assert r_subs_person.status_code == 200
+    assert r_subs_person.json()["total"] == 2
+    assert {item["id"] for item in r_subs_person.json()["items"]} == {
+        str(sub1.id),
+        str(sub2.id),
+    }

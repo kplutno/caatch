@@ -1,0 +1,9 @@
+# Copy to `k8s/values-dev.local.yaml` (gitignored) to override local dev secrets.
+# If omitted, Helm automatically generates and persists random secrets in K8s Secret `caatch-secrets`.
+backend:
+  auth:
+    jwtSecret: ""
+    internalServiceToken: ""
+    bootstrapAdminEmail: "admin@caatch.app"
+    bootstrapAdminPassword: ""
+    bootstrapAdminName: "Caatch Admin"

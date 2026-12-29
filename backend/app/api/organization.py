@@ -18,6 +18,8 @@ from app.models.entity import EntityType
 from app.models.organization import OrganizationCreate, OrganizationRead
 from app.models.pagination import PaginatedResponse
 from app.models.person import WeightedConnectionRead
+from app.models.user import User
+from app.services.security import require_moderator_or_admin
 
 router = APIRouter(prefix="/api/organizations", tags=["organizations"])
 
@@ -26,6 +28,7 @@ router = APIRouter(prefix="/api/organizations", tags=["organizations"])
 async def create_organization(
     organization: OrganizationCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
 ):
     return await create_typed_entity(session, EntityType.organization, organization)
 
@@ -109,6 +112,7 @@ async def update_organization(
     organization_id: uuid.UUID,
     organization_data: OrganizationCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
 ):
     return await update_typed_entity(
         session,
@@ -121,7 +125,9 @@ async def update_organization(
 
 @router.delete("/{organization_id}")
 async def delete_organization(
-    organization_id: uuid.UUID, session: Annotated[AsyncSession, Depends(get_session)]
+    organization_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
 ):
     return await delete_typed_entity(
         session, EntityType.organization, organization_id, "Organization"

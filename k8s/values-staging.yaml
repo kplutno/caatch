@@ -1,9 +1,17 @@
 environment: staging
 
+networkPolicy:
+  enabled: true
+
 backend:
   replicas: 2
   image:
     tag: staging-stable
+  auth:
+    # Supply a pre-created Kubernetes Secret (e.g. via External Secrets Operator / Vault)
+    existingSecret: "caatch-staging-secrets"
+    allowedOrigins: "https://staging.caatch.app"
+    cookieSecure: "true"
 
 frontend:
   replicas: 2
@@ -25,8 +33,6 @@ ingestion:
   image:
     tag: staging-stable
 
-# Staging: self-hosted ELK disabled; emit structured JSON stdout for managed cloud observability
-# (see docs/OBSERVABILITY.md for Elastic Cloud / GCP Cloud Logging / AWS OpenSearch setup)
 observability:
   enabled: false
   provider: cloud-managed

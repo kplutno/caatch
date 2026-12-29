@@ -1,6 +1,7 @@
 {{- if .Values.ingestion.enabled }}
 {{- $fullName := include "caatch.fullname" . -}}
-{{- $dbUrl := printf "cockroachdb+asyncpg://%s%s@%s:%v/%s" .Values.cockroach.user (ternary (printf ":%s" .Values.cockroach.password) "" (ne .Values.cockroach.password "")) (default (printf "%s-cockroach" $fullName) .Values.cockroach.host) .Values.cockroach.port .Values.cockroach.database -}}
+{{- $secretName := include "caatch.secretName" . -}}
+{{- $saName := include "caatch.serviceAccountName" . -}}
 {{- $recomputeUrl := printf "http://%s-backend:%v/api/system/refresh-weights" $fullName .Values.backend.service.port -}}
 {{- $streamRecomputeUrl := printf "http://%s-backend:%v/api/system/jobs/refresh_weights?stale_after_hours=6" $fullName .Values.backend.service.port -}}
 {{- $dedupUrl := printf "http://%s-backend:%v/api/system/deduplicate" $fullName .Values.backend.service.port -}}
@@ -36,6 +37,12 @@ spec:
             app: ingestion
             job: stream
         spec:
+          serviceAccountName: {{ $saName }}
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
           restartPolicy: OnFailure
           containers:
           - name: ingest-stream
@@ -61,11 +68,15 @@ spec:
               {{- end }}
             env:
               - name: DATABASE_URL
-                value: {{ $dbUrl | quote }}
-              {{- if .Values.backend.auth.internalServiceToken }}
+                valueFrom:
+                  secretKeyRef:
+                    name: {{ $secretName }}
+                    key: database-url
               - name: INTERNAL_SERVICE_TOKEN
-                value: {{ .Values.backend.auth.internalServiceToken | quote }}
-              {{- end }}
+                valueFrom:
+                  secretKeyRef:
+                    name: {{ $secretName }}
+                    key: internal-service-token
               {{- if .Values.ingestion.autoLoad }}
               - name: RECOMPUTE_SCORES_URL
                 value: {{ $streamRecomputeUrl | quote }}
@@ -133,6 +144,12 @@ spec:
             app: ingestion
             job: refresh
         spec:
+          serviceAccountName: {{ $saName }}
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
           restartPolicy: OnFailure
           containers:
           - name: ingest-refresh
@@ -208,6 +225,12 @@ spec:
             app: ingestion
             job: compact
         spec:
+          serviceAccountName: {{ $saName }}
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
           restartPolicy: OnFailure
           containers:
           - name: ingest-compact
@@ -254,7 +277,7 @@ spec:
               emptyDir: {}
               {{- end }}
 ---
-# 4. Periodic Link Weight Calculation Pipeline CronJob (refreshes decayed link weights & entity scores)
+# 4. Periodic Link Weight Calculation Pipeline CronJob
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -281,6 +304,12 @@ spec:
             app: ingestion
             job: weight-refresh
         spec:
+          serviceAccountName: {{ $saName }}
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
           restartPolicy: OnFailure
           containers:
           - name: weight-refresh
@@ -307,11 +336,12 @@ spec:
               limits:
                 cpu: 250m
                 memory: 256Mi
-            {{- if .Values.backend.auth.internalServiceToken }}
             env:
               - name: INTERNAL_SERVICE_TOKEN
-                value: {{ .Values.backend.auth.internalServiceToken | quote }}
-            {{- end }}
+                valueFrom:
+                  secretKeyRef:
+                    name: {{ $secretName }}
+                    key: internal-service-token
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:
@@ -344,6 +374,12 @@ spec:
             app: ingestion
             job: dedup
         spec:
+          serviceAccountName: {{ $saName }}
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
           restartPolicy: OnFailure
           containers:
           - name: dedup
@@ -370,11 +406,12 @@ spec:
               limits:
                 cpu: 250m
                 memory: 256Mi
-            {{- if .Values.backend.auth.internalServiceToken }}
             env:
               - name: INTERNAL_SERVICE_TOKEN
-                value: {{ .Values.backend.auth.internalServiceToken | quote }}
-            {{- end }}
+                valueFrom:
+                  secretKeyRef:
+                    name: {{ $secretName }}
+                    key: internal-service-token
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:
@@ -407,6 +444,12 @@ spec:
             app: ingestion
             job: similarity
         spec:
+          serviceAccountName: {{ $saName }}
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
           restartPolicy: OnFailure
           containers:
           - name: similarity
@@ -433,17 +476,18 @@ spec:
               limits:
                 cpu: 250m
                 memory: 256Mi
-            {{- if .Values.backend.auth.internalServiceToken }}
             env:
               - name: INTERNAL_SERVICE_TOKEN
-                value: {{ .Values.backend.auth.internalServiceToken | quote }}
-            {{- end }}
+                valueFrom:
+                  secretKeyRef:
+                    name: {{ $secretName }}
+                    key: internal-service-token
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:
                 drop: ["ALL"]
 ---
-# 7. Nightly Wikipedia Bio Enrichment Pipeline CronJob (replaces missing/placeholder descriptions)
+# 7. Nightly Wikipedia Bio Enrichment Pipeline CronJob
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -470,6 +514,12 @@ spec:
             app: ingestion
             job: enrich
         spec:
+          serviceAccountName: {{ $saName }}
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
           restartPolicy: OnFailure
           containers:
           - name: enrich
@@ -494,11 +544,12 @@ spec:
               limits:
                 cpu: 250m
                 memory: 256Mi
-            {{- if .Values.backend.auth.internalServiceToken }}
             env:
               - name: INTERNAL_SERVICE_TOKEN
-                value: {{ .Values.backend.auth.internalServiceToken | quote }}
-            {{- end }}
+                valueFrom:
+                  secretKeyRef:
+                    name: {{ $secretName }}
+                    key: internal-service-token
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:
@@ -531,6 +582,12 @@ spec:
             app: ingestion
             job: quality-check
         spec:
+          serviceAccountName: {{ $saName }}
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
           restartPolicy: OnFailure
           containers:
           - name: quality-check
@@ -556,11 +613,12 @@ spec:
               limits:
                 cpu: 250m
                 memory: 256Mi
-            {{- if .Values.backend.auth.internalServiceToken }}
             env:
               - name: INTERNAL_SERVICE_TOKEN
-                value: {{ .Values.backend.auth.internalServiceToken | quote }}
-            {{- end }}
+                valueFrom:
+                  secretKeyRef:
+                    name: {{ $secretName }}
+                    key: internal-service-token
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:
@@ -593,6 +651,12 @@ spec:
             app: ingestion
             job: precompute-worker
         spec:
+          serviceAccountName: {{ $saName }}
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
           restartPolicy: OnFailure
           containers:
           - name: precompute-worker
@@ -603,7 +667,10 @@ spec:
               - --dirty-only
             env:
               - name: DATABASE_URL
-                value: {{ $dbUrl | quote }}
+                valueFrom:
+                  secretKeyRef:
+                    name: {{ $secretName }}
+                    key: database-url
               - name: ENVIRONMENT
                 value: {{ .Values.environment | quote }}
               - name: IMAGE_TAG
@@ -657,6 +724,12 @@ spec:
         app: ingestion
         job: watch
     spec:
+      serviceAccountName: {{ $saName }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       containers:
       - name: ingest-watch
         image: "{{ .Values.ingestion.image.repository }}:{{ .Values.ingestion.image.tag }}"
@@ -684,7 +757,15 @@ spec:
           {{- end }}
         env:
           - name: DATABASE_URL
-            value: {{ $dbUrl | quote }}
+            valueFrom:
+              secretKeyRef:
+                name: {{ $secretName }}
+                key: database-url
+          - name: INTERNAL_SERVICE_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: {{ $secretName }}
+                key: internal-service-token
           {{- if .Values.ingestion.autoLoad }}
           - name: RECOMPUTE_SCORES_URL
             value: {{ $streamRecomputeUrl | quote }}

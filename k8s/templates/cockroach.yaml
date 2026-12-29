@@ -33,6 +33,8 @@ spec:
         {{- include "caatch.selectorLabels" . | nindent 8 }}
         app: cockroach
     spec:
+      serviceAccountName: {{ include "caatch.serviceAccountName" . }}
+      automountServiceAccountToken: false
       containers:
       - name: cockroach
         image: "{{ .Values.cockroach.image.repository }}:{{ .Values.cockroach.image.tag }}"
@@ -49,6 +51,20 @@ spec:
         - --insecure
         - --http-addr=0.0.0.0:8080
         - --listen-addr=0.0.0.0:26257
+        resources:
+          {{- toYaml .Values.cockroach.resources | nindent 10 }}
+        readinessProbe:
+          httpGet:
+            path: /health?ready=1
+            port: 8080
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 15
+          periodSeconds: 10
         volumeMounts:
         - name: cockroach-data
           mountPath: /cockroach/cockroach-data

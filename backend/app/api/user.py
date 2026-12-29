@@ -1,13 +1,16 @@
 """Admin-only user directory and role/status management endpoints."""
 
+import math
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.database import get_session
+from app.models.pagination import PaginatedResponse
 from app.models.user import (
     AdminUserUpdateRequest,
     User,
@@ -33,9 +36,15 @@ async def create_user(
     _admin: Annotated[User | None, Depends(require_admin)],
 ):
     """Admin-only user creation with explicit role assignment."""
+    clean_name = user_in.name.strip()
+    if not clean_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Display name cannot be empty.",
+        )
     validate_password_strength(user_in.password)
     db_user = User(
-        name=user_in.name.strip(),
+        name=clean_name,
         email=normalize_email(str(user_in.email)),
         password_hash=hash_password(user_in.password),
         role=user_in.role,
@@ -52,14 +61,51 @@ async def create_user(
         raise HTTPException(status_code=400, detail="Email already exists") from err
 
 
-@router.get("", response_model=list[UserRead])
+@router.get("", response_model=PaginatedResponse[UserRead])
 async def read_users(
     session: Annotated[AsyncSession, Depends(get_session)],
     _admin: Annotated[User | None, Depends(require_admin)],
+    search: Annotated[
+        str | None,
+        Query(max_length=120, description="Optional search filter by name or email"),
+    ] = None,
+    role: UserRole | None = None,
+    page: int = Query(default=1, ge=1, description="1-based page number"),
+    page_size: int = Query(default=10, ge=1, le=100, description="Users per page"),
 ):
-    """Admin-only listing of registered users (never returns password hashes)."""
-    users = await session.exec(select(User).order_by(col(User.id).asc()))
-    return list(users.all())
+    """Admin-only SQL-paginated listing of registered users (never returns password hashes)."""
+    conditions = []
+    if search and search.strip():
+        pattern = f"%{search.strip()}%"
+        conditions.append(
+            or_(col(User.name).ilike(pattern), col(User.email).ilike(pattern))
+        )
+    if role is not None:
+        conditions.append(col(User.role) == role.value)
+
+    stmt_count = select(func.count()).select_from(User)
+    stmt_rows = select(User)
+    if conditions:
+        clause = and_(*conditions)
+        stmt_count = stmt_count.where(clause)
+        stmt_rows = stmt_rows.where(clause)
+
+    total = int((await session.exec(stmt_count)).one())
+    total_pages = max(1, math.ceil(total / page_size))
+    rows = (
+        await session.exec(
+            stmt_rows.order_by(col(User.id).asc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+    ).all()
+    return PaginatedResponse(
+        items=[UserRead.model_validate(u) for u in rows],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
 
 
 @router.patch("/{user_id}", response_model=UserRead)

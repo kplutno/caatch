@@ -1,5 +1,11 @@
 environment: dev
 
+serviceAccount:
+  name: ""
+
+networkPolicy:
+  enabled: false
+
 backend:
   replicas: 1
   image:
@@ -7,9 +13,21 @@ backend:
     tag: latest
     pullPolicy: IfNotPresent
   service:
-    type: LoadBalancer
+    type: ClusterIP
     port: 8000
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1024Mi
   auth:
+    # In staging/prod, provide a pre-existing Kubernetes Secret name (e.g. via External Secrets / Vault)
+    # containing keys: jwt-secret, internal-service-token, bootstrap-admin-password, database-url.
+    existingSecret: ""
+    # Never commit real values here; leave empty to auto-generate random secrets on first dev install
+    # or override via gitignored k8s/values-*.local.yaml / --set.
     jwtSecret: ""
     internalServiceToken: ""
     allowedOrigins: "http://localhost:3000,http://127.0.0.1:3000"
@@ -25,8 +43,15 @@ frontend:
     tag: latest
     pullPolicy: IfNotPresent
   service:
-    type: LoadBalancer
+    type: ClusterIP
     port: 3000
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
 
 cockroach:
   enabled: true
@@ -37,6 +62,13 @@ cockroach:
     tag: v23.2.11
   storage:
     size: 1Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1500m
+      memory: 1536Mi
   user: root
   password: ""
   database: caatch
@@ -44,20 +76,22 @@ cockroach:
 ingress:
   enabled: true
   className: nginx
+  host: ""
+  proxyBodySize: "2m"
+  proxyTimeoutSeconds: "60"
+  annotations: {}
+  tls: []
 
 ingestion:
   enabled: true
-  # "cronjob" (3 sturdy CronJobs: stream, refresh, compact) or "watch" (single streaming daemon)
   mode: cronjob
   image:
     repository: caatch-ingestion
     tag: latest
     pullPolicy: IfNotPresent
   configPath: /app/config/eu_nato_us_europe.yaml
-  # Streaming destination sinks: parquet, jsonl://-, https://..., or DB URL
   sinks:
     - parquet
-  # Dev-only auto-load into DB; staging/prod keep false for manual DB loading
   autoLoad: false
   schedules:
     stream: "*/15 * * * *"
@@ -90,7 +124,6 @@ ingestion:
   failedJobsHistoryLimit: 5
   polarsMaxThreads: "2"
   embeddings:
-    # Exchangeable embedding provider: fastembed (local CPU ONNX), openai_compat (remote HTTP API), or hash
     backend: "fastembed"
     model: "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
     threads: "2"
@@ -107,9 +140,6 @@ ingestion:
     size: 2Gi
 
 observability:
-  # Per-environment observability toggle.
-  # Enabled ONLY in dev (values-dev.yaml) for self-hosted ELK; staging/prod default to false
-  # so they can plug into a cloud provider (Elastic Cloud, GCP Cloud Logging, AWS OpenSearch, etc.).
   enabled: false
   provider: self-hosted-elk
   indexPrefix: caatch-logs

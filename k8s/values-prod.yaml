@@ -1,9 +1,17 @@
 environment: prod
 
+networkPolicy:
+  enabled: true
+
 backend:
   replicas: 3
   image:
     tag: prod-stable
+  auth:
+    # Supply a pre-created Kubernetes Secret (e.g. via External Secrets Operator / Vault)
+    existingSecret: "caatch-prod-secrets"
+    allowedOrigins: "https://caatch.app"
+    cookieSecure: "true"
 
 frontend:
   replicas: 3
@@ -28,8 +36,6 @@ ingestion:
     enabled: true
     size: 10Gi
 
-# Prod: self-hosted ELK disabled; emit structured JSON stdout for managed cloud observability
-# (see docs/OBSERVABILITY.md for Elastic Cloud / GCP Cloud Logging / AWS OpenSearch setup)
 observability:
   enabled: false
   provider: cloud-managed

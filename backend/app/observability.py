@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import time
 import uuid
@@ -312,13 +313,21 @@ def log_quality_metrics(report: dict[str, Any]) -> None:
     )
 
 
+_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
 class ObservabilityMiddleware(BaseHTTPMiddleware):
     """Attaches X-Request-ID and emits structured HTTP request telemetry logs."""
 
     async def dispatch(
         self, request: Request, call_next: RequestResponseEndpoint
     ) -> Response:
-        req_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+        raw_req_id = (request.headers.get("x-request-id") or "").strip()
+        req_id = (
+            raw_req_id
+            if raw_req_id and _SAFE_REQUEST_ID_RE.match(raw_req_id)
+            else uuid.uuid4().hex
+        )
         token = request_id_ctx.set(req_id)
         t0 = time.perf_counter()
         status_code = 500

@@ -39,10 +39,15 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     yield
 
 
+_is_production = os.getenv("ENVIRONMENT", "dev").lower() in {"prod", "production"}
+
 app = FastAPI(
     title="Caatch API",
     description="Contact and network relationship management API",
     version=os.getenv("IMAGE_TAG", "local-dev"),
+    docs_url=None if _is_production else "/docs",
+    redoc_url=None if _is_production else "/redoc",
+    openapi_url=None if _is_production else "/openapi.json",
     lifespan=lifespan,
 )
 

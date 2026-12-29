@@ -48,11 +48,17 @@ async def register_user(
 ) -> dict[str, Any]:
     """Create a standard member account (role is always forced to `user`)."""
     check_rate_limit(request, action="register", max_requests=10, window_seconds=300)
+    clean_name = payload.name.strip()
+    if not clean_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Display name cannot be empty.",
+        )
     validate_password_strength(payload.password)
 
     email = normalize_email(str(payload.email))
     user = User(
-        name=payload.name.strip(),
+        name=clean_name,
         email=email,
         password_hash=hash_password(payload.password),
         role=UserRole.USER,
@@ -115,6 +121,7 @@ async def login_user(
         )
 
     if not user.is_active:
+        dummy_password_check(payload.password)
         log_security_event(
             "login_failed",
             outcome="failure",
@@ -226,7 +233,13 @@ async def update_my_profile(
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> dict[str, Any]:
     """Update the authenticated user's own display name."""
-    user.name = payload.name.strip()
+    clean_name = payload.name.strip()
+    if not clean_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Display name cannot be empty.",
+        )
+    user.name = clean_name
     session.add(user)
     await session.commit()
     await session.refresh(user)
@@ -242,6 +255,13 @@ async def change_my_password(
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> dict[str, Any]:
     """Change password, invalidate all existing sessions, and issue a fresh token."""
+    check_rate_limit(
+        request,
+        action="change_password",
+        max_requests=10,
+        window_seconds=900,
+        subject=f"user:{user.id}",
+    )
     if not verify_password(payload.current_password, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

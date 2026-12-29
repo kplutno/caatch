@@ -60,6 +60,28 @@ _DUMMY_DK = hashlib.scrypt(
 
 # Sliding-window IP rate limiter state: key -> deque[monotonic timestamps]
 _RATE_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
+_MAX_RATE_BUCKETS = 10_000
+
+
+class _EphemeralDevSecrets:
+    """Lazily generates high-entropy per-process secrets for local dev/test without globals or hardcoded literals."""
+
+    def __init__(self) -> None:
+        self._jwt_key: bytes | None = None
+        self._internal_token: str | None = None
+
+    def jwt_secret(self) -> bytes:
+        if self._jwt_key is None:
+            self._jwt_key = secrets.token_bytes(32)
+        return self._jwt_key
+
+    def internal_token(self) -> str:
+        if self._internal_token is None:
+            self._internal_token = secrets.token_urlsafe(32)
+        return self._internal_token
+
+
+_EPHEMERAL_DEV_SECRETS = _EphemeralDevSecrets()
 
 
 def reset_rate_limits() -> None:
@@ -76,16 +98,16 @@ def _jwt_secret() -> bytes:
         raise RuntimeError(
             "CAATCH_JWT_SECRET must be explicitly configured in staging/prod"
         )
-    return b"caatch-local-dev-only-jwt-signing-secret-change-in-prod"
+    return _EPHEMERAL_DEV_SECRETS.jwt_secret()
 
 
 def _internal_service_token() -> str:
-    return os.getenv(
-        "INTERNAL_SERVICE_TOKEN",
-        "caatch-dev-internal-cron-token"
-        if os.getenv("ENVIRONMENT", "dev").lower() == "dev"
-        else "",
-    ).strip()
+    env_tok = os.getenv("INTERNAL_SERVICE_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    if os.getenv("ENVIRONMENT", "dev").lower() == "dev":
+        return _EPHEMERAL_DEV_SECRETS.internal_token()
+    return ""
 
 
 def _cookie_secure() -> bool:
@@ -277,13 +299,27 @@ def check_rate_limit(
     action: str,
     max_requests: int = 15,
     window_seconds: int = 300,
+    subject: str | None = None,
 ) -> None:
-    """Enforce per-IP sliding-window rate limits on sensitive authentication endpoints."""
+    """Enforce bounded-memory per-IP/subject sliding-window rate limits on sensitive endpoints."""
     client_ip = request.client.host if request.client else "unknown"
-    key = f"{action}:{client_ip}"
+    key = f"{action}:{subject or client_ip}"
     now = time.monotonic()
-    bucket = _RATE_BUCKETS[key]
     cutoff = now - window_seconds
+
+    # Bound memory against spoofed-IP bucket exhaustion DoS
+    if len(_RATE_BUCKETS) >= _MAX_RATE_BUCKETS and key not in _RATE_BUCKETS:
+        stale_keys = [k for k, dq in _RATE_BUCKETS.items() if not dq or dq[-1] < cutoff]
+        for k in stale_keys:
+            _RATE_BUCKETS.pop(k, None)
+        if len(_RATE_BUCKETS) >= _MAX_RATE_BUCKETS:
+            oldest_key = min(
+                _RATE_BUCKETS,
+                key=lambda k: _RATE_BUCKETS[k][-1] if _RATE_BUCKETS[k] else 0.0,
+            )
+            _RATE_BUCKETS.pop(oldest_key, None)
+
+    bucket = _RATE_BUCKETS[key]
     while bucket and bucket[0] < cutoff:
         bucket.popleft()
     if len(bucket) >= max_requests:
@@ -510,12 +546,22 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("X-Permitted-Cross-Domain-Policies", "none")
         response.headers.setdefault(
             "Referrer-Policy", "strict-origin-when-cross-origin"
         )
         response.headers.setdefault(
             "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
         )
+        if not request.url.path.startswith(("/docs", "/redoc", "/openapi.json")):
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+            )
+        if _cookie_secure():
+            response.headers.setdefault(
+                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+            )
         if request.url.path.startswith(("/api/auth", "/api/admin", "/api/users")):
             response.headers.setdefault("Cache-Control", "no-store")
         return response

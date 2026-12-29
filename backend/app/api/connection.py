@@ -19,7 +19,9 @@ from app.models.connection import (
 from app.models.entity import EntityType
 from app.models.pagination import PaginatedResponse
 from app.models.source import SourceReference
+from app.models.user import User
 from app.services.dirty_queue import enqueue_dirty_work
+from app.services.security import require_moderator_or_admin
 
 router = APIRouter(prefix="/api/connections")
 
@@ -34,6 +36,7 @@ async def get_connection_rules():
 async def create_connection(
     connection: ConnectionCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
 ):
     # Validate entities exist
     source = await get_entity_by_id(session, connection.source_id)
@@ -146,6 +149,7 @@ async def read_connections(
 async def delete_connection(
     connection_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
 ):
     db_connection = await session.get(Connection, connection_id)
     if not db_connection:

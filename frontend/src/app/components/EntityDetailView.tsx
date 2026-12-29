@@ -21,6 +21,7 @@ import {
   formatFullDate,
   formatRelationLabel,
   getEntityDetailHref,
+  safeExternalUrl,
 } from '../lib/format';
 
 export type SupportedDetailKind = 'publication' | 'organization' | 'place';
@@ -369,10 +370,10 @@ function EntityDetailInner({ kind }: { kind: SupportedDetailKind }) {
                 </p>
               )}
 
-              {kind === 'publication' && entity.url && (
+              {kind === 'publication' && safeExternalUrl(entity.url) && (
                 <div className="pt-1">
                   <a
-                    href={entity.url}
+                    href={safeExternalUrl(entity.url) || undefined}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center h-7 px-3 rounded-md bg-[#141413] hover:bg-[#E54D2E] text-white text-xs font-medium leading-none transition-colors"

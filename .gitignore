@@ -22,8 +22,13 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# Next.js local env files
-.env*.local
+# Local env & secret override files (never commit secrets)
+.env
+.env.*
+!.env.example
+k8s/values-*.local.yaml
+k8s/*.secret.yaml
+k8s/secrets*.yaml
 
 # Python / Backend
 __pycache__/

@@ -5,12 +5,13 @@ backend:
   image:
     pullPolicy: IfNotPresent
   auth:
-    jwtSecret: "caatch-local-dev-only-jwt-signing-secret-change-in-prod"
-    internalServiceToken: "caatch-dev-internal-cron-token"
+    # Secrets are NEVER committed in git.
+    # On first install, k8s/templates/secret.yaml auto-generates random high-entropy secrets
+    # in Kubernetes Secret `caatch-secrets` (and preserves them across upgrades).
+    # For local overrides, create a gitignored `k8s/values-dev.local.yaml` (see values-dev.local.yaml.example).
     allowedOrigins: "http://localhost:3000,http://127.0.0.1:3000"
     cookieSecure: "false"
     bootstrapAdminEmail: "admin@caatch.app"
-    bootstrapAdminPassword: "CaatchAdmin2026"
     bootstrapAdminName: "Caatch Admin"
 
 frontend:

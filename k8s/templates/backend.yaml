@@ -1,3 +1,4 @@
+{{- $secretName := include "caatch.secretName" . -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -17,10 +18,23 @@ spec:
         {{- include "caatch.selectorLabels" . | nindent 8 }}
         app: backend
     spec:
+      serviceAccountName: {{ include "caatch.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       initContainers:
       - name: wait-for-db
         image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
         imagePullPolicy: {{ .Values.backend.image.pullPolicy }}
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         command:
         - python
         - -c
@@ -45,11 +59,25 @@ spec:
                   exit(1)
         env:
         - name: DATABASE_URL
-          value: "cockroachdb+asyncpg://{{ .Values.cockroach.user }}{{ if .Values.cockroach.password }}:{{ .Values.cockroach.password }}{{ end }}@{{ default (printf "%s-cockroach" (include "caatch.fullname" .)) .Values.cockroach.host }}:{{ .Values.cockroach.port }}/{{ .Values.cockroach.database }}"
+          valueFrom:
+            secretKeyRef:
+              name: {{ $secretName }}
+              key: database-url
+        resources:
+          requests:
+            cpu: 25m
+            memory: 64Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
       containers:
       - name: backend
         image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
         imagePullPolicy: {{ .Values.backend.image.pullPolicy }}
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         ports:
         - containerPort: {{ .Values.backend.service.port }}
         env:
@@ -65,14 +93,16 @@ spec:
         - name: LOGSTASH_HTTP_URL
           value: {{ printf "http://%s-logstash:8080" (include "caatch.fullname" .) | quote }}
         {{- end }}
-        {{- if .Values.backend.auth.jwtSecret }}
         - name: CAATCH_JWT_SECRET
-          value: {{ .Values.backend.auth.jwtSecret | quote }}
-        {{- end }}
-        {{- if .Values.backend.auth.internalServiceToken }}
+          valueFrom:
+            secretKeyRef:
+              name: {{ $secretName }}
+              key: jwt-secret
         - name: INTERNAL_SERVICE_TOKEN
-          value: {{ .Values.backend.auth.internalServiceToken | quote }}
-        {{- end }}
+          valueFrom:
+            secretKeyRef:
+              name: {{ $secretName }}
+              key: internal-service-token
         {{- if .Values.backend.auth.allowedOrigins }}
         - name: ALLOWED_ORIGINS
           value: {{ .Values.backend.auth.allowedOrigins | quote }}
@@ -85,12 +115,21 @@ spec:
         - name: BOOTSTRAP_ADMIN_EMAIL
           value: {{ .Values.backend.auth.bootstrapAdminEmail | quote }}
         - name: BOOTSTRAP_ADMIN_PASSWORD
-          value: {{ .Values.backend.auth.bootstrapAdminPassword | quote }}
+          valueFrom:
+            secretKeyRef:
+              name: {{ $secretName }}
+              key: bootstrap-admin-password
+              optional: true
         - name: BOOTSTRAP_ADMIN_NAME
           value: {{ .Values.backend.auth.bootstrapAdminName | default "Caatch Admin" | quote }}
         {{- end }}
         - name: DATABASE_URL
-          value: "cockroachdb+asyncpg://{{ .Values.cockroach.user }}{{ if .Values.cockroach.password }}:{{ .Values.cockroach.password }}{{ end }}@{{ default (printf "%s-cockroach" (include "caatch.fullname" .)) .Values.cockroach.host }}:{{ .Values.cockroach.port }}/{{ .Values.cockroach.database }}"
+          valueFrom:
+            secretKeyRef:
+              name: {{ $secretName }}
+              key: database-url
+        resources:
+          {{- toYaml .Values.backend.resources | nindent 10 }}
         readinessProbe:
           httpGet:
             path: /api/health

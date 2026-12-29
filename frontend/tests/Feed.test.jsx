@@ -167,7 +167,7 @@ describe('catch PeopleFeedPage', () => {
 
     expect(screen.getByRole('heading', { name: 'catch' })).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Admin' })).not.toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Account' })).toHaveAttribute(
+    expect(screen.getByRole('link', { name: 'Log in' })).toHaveAttribute(
       'href',
       '/account'
     );

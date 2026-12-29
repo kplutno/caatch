@@ -8,7 +8,7 @@ describe('AccountPage', () => {
     vi.restoreAllMocks();
   });
 
-  it('allows signing in and displays profile with Admin link only for admins', async () => {
+  it('allows signing in and paginates the admin user directory', async () => {
     const user = userEvent.setup();
     vi.stubGlobal(
       'fetch',
@@ -28,7 +28,7 @@ describe('AccountPage', () => {
                 user: {
                   id: 1,
                   name: 'Caatch Admin',
-                  email: 'admin@caatch.app',
+                  email: 'admin@example.com',
                   role: 'admin',
                   is_active: true,
                   created_at: '2026-12-28T00:00:00',
@@ -37,20 +37,56 @@ describe('AccountPage', () => {
               }),
           });
         }
+        if (s.includes('/api/users') && s.includes('page=2')) {
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                items: [
+                  {
+                    id: 11,
+                    name: 'Page Two Member',
+                    email: 'member11@example.com',
+                    role: 'user',
+                    is_active: true,
+                    created_at: '2026-12-28T00:00:00',
+                  },
+                ],
+                total: 11,
+                page: 2,
+                page_size: 10,
+                total_pages: 2,
+              }),
+          });
+        }
         if (s.includes('/api/users')) {
           return Promise.resolve({
             ok: true,
             json: () =>
-              Promise.resolve([
-                {
-                  id: 1,
-                  name: 'Caatch Admin',
-                  email: 'admin@caatch.app',
-                  role: 'admin',
-                  is_active: true,
-                  created_at: '2026-12-28T00:00:00',
-                },
-              ]),
+              Promise.resolve({
+                items: [
+                  {
+                    id: 1,
+                    name: 'Caatch Admin',
+                    email: 'admin@example.com',
+                    role: 'admin',
+                    is_active: true,
+                    created_at: '2026-12-28T00:00:00',
+                  },
+                  {
+                    id: 2,
+                    name: 'Caatch Moderator',
+                    email: 'mod@example.com',
+                    role: 'moderator',
+                    is_active: true,
+                    created_at: '2026-12-28T00:00:00',
+                  },
+                ],
+                total: 11,
+                page: 1,
+                page_size: 10,
+                total_pages: 2,
+              }),
           });
         }
         return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
@@ -63,8 +99,8 @@ describe('AccountPage', () => {
       expect(screen.getByLabelText('Email')).toBeInTheDocument();
     });
 
-    await user.type(screen.getByLabelText('Email'), 'admin@caatch.app');
-    await user.type(screen.getByLabelText('Password'), 'CaatchAdmin2026');
+    await user.type(screen.getByLabelText('Email'), 'admin@example.com');
+    await user.type(screen.getByLabelText('Password'), 'TestOnlyPass999');
     const signInBtns = screen.getAllByRole('button', { name: 'Sign in' });
     await user.click(signInBtns[signInBtns.length - 1]);
 
@@ -76,7 +112,14 @@ describe('AccountPage', () => {
         'href',
         '/admin'
       );
-      expect(screen.getByText(/Users & Roles/i)).toBeInTheDocument();
+      expect(screen.getByText(/Users & Roles \(11\)/i)).toBeInTheDocument();
+      expect(screen.getByText('Page 1 of 2')).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Next' }));
+    await waitFor(() => {
+      expect(screen.getByText('Page Two Member')).toBeInTheDocument();
+      expect(screen.getByText('Page 2 of 2')).toBeInTheDocument();
     });
   });
 

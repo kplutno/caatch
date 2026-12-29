@@ -48,3 +48,27 @@ Selector labels
 app.kubernetes.io/name: {{ include "caatch.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
+
+{{/*
+Dedicated ServiceAccount name
+*/}}
+{{- define "caatch.serviceAccountName" -}}
+{{- if .Values.serviceAccount.name }}
+{{- .Values.serviceAccount.name }}
+{{- else }}
+{{- include "caatch.fullname" . }}
+{{- end }}
+{{- end }}
+
+{{/*
+Name of the Kubernetes Secret supplying auth and database credentials.
+Set backend.auth.existingSecret in staging/prod to use an externally managed Secret
+(e.g. External Secrets Operator, SealedSecrets, or Vault).
+*/}}
+{{- define "caatch.secretName" -}}
+{{- if .Values.backend.auth.existingSecret }}
+{{- .Values.backend.auth.existingSecret }}
+{{- else }}
+{{- printf "%s-secrets" (include "caatch.fullname" .) }}
+{{- end }}
+{{- end }}

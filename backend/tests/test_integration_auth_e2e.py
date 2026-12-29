@@ -24,8 +24,8 @@ async def test_end_to_end_authenticated_moderation_media_weighting_and_public_fe
     # 1. Seed bootstrap admin & sample Polish political entities + two competing news sources
     admin = User(
         name="Caatch Admin",
-        email="admin@caatch.app",
-        password_hash=hash_password("CaatchAdmin2026"),
+        email="admin@example.com",
+        password_hash=hash_password("TestAdminFixture99"),
         role=UserRole.ADMIN,
     )
     db_session.add(admin)
@@ -92,7 +92,7 @@ async def test_end_to_end_authenticated_moderation_media_weighting_and_public_fe
     # 2. Admin signs in via cookie + CSRF
     login = await anon_client.post(
         "/api/auth/login",
-        json={"email": "admin@caatch.app", "password": "CaatchAdmin2026"},
+        json={"email": "admin@example.com", "password": "TestAdminFixture99"},
     )
     assert login.status_code == 200
     csrf_hdr = {CSRF_HEADER_NAME: login.json()["csrf_token"]}

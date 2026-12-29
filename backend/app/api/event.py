@@ -1,11 +1,12 @@
 import math
 import uuid
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import and_, func
-from sqlmodel import col, select
+from sqlalchemy import select as sa_select
+from sqlmodel import col
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api._entity_crud import (
@@ -19,17 +20,22 @@ from app.api._entity_crud import (
     update_typed_entity,
 )
 from app.database import get_session
+from app.models.connection import Connection, ConnectionLabel
 from app.models.entity import Entity, EntityType
 from app.models.event import EventCreate, EventRead
 from app.models.pagination import PaginatedResponse
 from app.models.person import WeightedConnectionRead
+from app.models.user import User
+from app.services.security import require_moderator_or_admin
 
 router = APIRouter(prefix="/api/events", tags=["events"])
 
 
 @router.post("", response_model=EventRead)
 async def create_event(
-    event: EventCreate, session: Annotated[AsyncSession, Depends(get_session)]
+    event: EventCreate,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
 ):
     return await create_typed_entity(session, EntityType.event, event)
 
@@ -98,24 +104,43 @@ async def read_event(
 async def read_event_subevents(
     event_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
+    person_id: Annotated[
+        uuid.UUID | None,
+        Query(
+            description="Optional person UUID to show sub-events directly involving this person"
+        ),
+    ] = None,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=15, ge=1, le=100),
 ):
-    """Return SQL-paginated child sub-events grouped under a Parent Event."""
+    """Return SQL-paginated child sub-events grouped under a Storyline (single-query fast path)."""
     await get_typed_entity(session, EntityType.event, event_id, "Event")
     cond = and_(
         col(Entity.type) == EntityType.event,
         col(Entity.parent_event_id) == event_id,
     )
-    total = int(
-        (await session.exec(select(func.count()).select_from(Entity).where(cond))).one()
-    )
     offset = (page - 1) * page_size
-    rows = (
-        await session.exec(
-            select(Entity)
+    order_cols: list[Any] = [
+        col(Entity.relevance_score).desc(),
+        col(Entity.occurred_at).desc().nulls_last(),
+        col(Entity.id).desc(),
+    ]
+
+    raw_rows: list[Any] = []
+    if person_id is not None:
+        person_stmt = (
+            sa_select(Entity, func.count().over().label("total_cnt"))
+            .join(
+                Connection,
+                and_(
+                    col(Connection.target_id) == col(Entity.id),
+                    col(Connection.source_id) == person_id,
+                    col(Connection.label) == ConnectionLabel.ATTENDED.value,
+                ),
+            )
             .where(cond)
             .order_by(
+                col(Connection.weight).desc(),
                 col(Entity.relevance_score).desc(),
                 col(Entity.occurred_at).desc().nulls_last(),
                 col(Entity.id).desc(),
@@ -123,7 +148,20 @@ async def read_event_subevents(
             .offset(offset)
             .limit(page_size)
         )
-    ).all()
+        raw_rows = list((await session.execute(person_stmt)).all())
+
+    if not raw_rows and (person_id is None or page == 1):
+        all_stmt = (
+            sa_select(Entity, func.count().over().label("total_cnt"))
+            .where(cond)
+            .order_by(*order_cols)
+            .offset(offset)
+            .limit(page_size)
+        )
+        raw_rows = list((await session.execute(all_stmt)).all())
+
+    rows = [r[0] for r in raw_rows]
+    total = int(raw_rows[0][1]) if raw_rows else 0
     return PaginatedResponse(
         items=[EventRead.model_validate(r) for r in rows],
         total=total,
@@ -169,6 +207,7 @@ async def update_event(
     event_id: uuid.UUID,
     event_data: EventCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
 ):
     return await update_typed_entity(
         session, EntityType.event, event_id, event_data, "Event"
@@ -177,6 +216,8 @@ async def update_event(
 
 @router.delete("/{event_id}")
 async def delete_event(
-    event_id: uuid.UUID, session: Annotated[AsyncSession, Depends(get_session)]
+    event_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
 ):
     return await delete_typed_entity(session, EntityType.event, event_id, "Event")

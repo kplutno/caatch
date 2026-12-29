@@ -165,6 +165,15 @@ jobs:
             sleep 1
           done
 
+          echo "Reading ephemeral K8s credentials for integration tests..."
+          ADMIN_PW=$(kubectl get secret caatch-secrets -o jsonpath='{.data.bootstrap-admin-password}' | base64 -d)
+          INTERNAL_TOK=$(kubectl get secret caatch-secrets -o jsonpath='{.data.internal-service-token}' | base64 -d)
+          echo "::add-mask::$ADMIN_PW"
+          echo "::add-mask::$INTERNAL_TOK"
+
+          INTEGRATION_ADMIN_EMAIL="admin@caatch.app" \
+          INTEGRATION_ADMIN_PASSWORD="$ADMIN_PW" \
+          INTERNAL_SERVICE_TOKEN="$INTERNAL_TOK" \
           pytest tests/integration/ -v
 
       - name: Dump Kubernetes debug info on failure

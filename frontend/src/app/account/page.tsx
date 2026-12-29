@@ -1,12 +1,13 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import {
   ArrowLeftIcon,
   ShieldCheckIcon,
   UserCircleIcon,
 } from '@heroicons/react/24/outline';
+import { LoadingSpinner } from '../components/LoadingSpinner';
 import {
   AuthUser,
   UserRole,
@@ -21,6 +22,16 @@ const ROLE_LABELS: Record<UserRole, string> = {
   moderator: 'Moderator',
   admin: 'Admin',
 };
+
+const USERS_PAGE_SIZE = 10;
+
+interface PaginatedUsersResponse {
+  items: AuthUser[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
 
 export default function AccountPage() {
   const [user, setUser] = useState<AuthUser | null>(null);
@@ -37,23 +48,54 @@ export default function AccountPage() {
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
 
-  // Admin-only user management
+  // Admin-only SQL-paginated user directory
   const [directory, setDirectory] = useState<AuthUser[]>([]);
+  const [dirPage, setDirPage] = useState(1);
+  const [dirTotal, setDirTotal] = useState(0);
+  const [dirTotalPages, setDirTotalPages] = useState(1);
+  const [dirSearch, setDirSearch] = useState('');
+  const [dirLoading, setDirLoading] = useState(false);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const loadDirectory = async (u: AuthUser | null) => {
-    if (u?.role !== 'admin') {
-      setDirectory([]);
-      return;
-    }
-    const res = await apiFetch('/api/users');
-    if (res.ok) {
-      setDirectory(await res.json());
-    }
-  };
+  const loadDirectory = useCallback(
+    async (
+      u: AuthUser | null,
+      targetPage: number = 1,
+      searchTerm: string = ''
+    ) => {
+      if (u?.role !== 'admin') {
+        setDirectory([]);
+        setDirTotal(0);
+        setDirPage(1);
+        setDirTotalPages(1);
+        return;
+      }
+      setDirLoading(true);
+      try {
+        const params = new URLSearchParams({
+          page: String(targetPage),
+          page_size: String(USERS_PAGE_SIZE),
+        });
+        if (searchTerm.trim()) {
+          params.set('search', searchTerm.trim());
+        }
+        const res = await apiFetch(`/api/users?${params.toString()}`);
+        if (res.ok) {
+          const data = (await res.json()) as PaginatedUsersResponse;
+          setDirectory(Array.isArray(data.items) ? data.items : []);
+          setDirTotal(Number(data.total || 0));
+          setDirPage(Number(data.page || targetPage));
+          setDirTotalPages(Math.max(1, Number(data.total_pages || 1)));
+        }
+      } finally {
+        setDirLoading(false);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     let active = true;
@@ -63,7 +105,7 @@ export default function AccountPage() {
         setUser(u);
         if (u) {
           setProfileName(u.name);
-          await loadDirectory(u);
+          await loadDirectory(u, 1, '');
         }
       })
       .finally(() => {
@@ -72,7 +114,7 @@ export default function AccountPage() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [loadDirectory]);
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -98,12 +140,13 @@ export default function AccountPage() {
       setUser(signedIn);
       setProfileName(signedIn.name);
       setPassword('');
+      setDirSearch('');
       setNotice(
         mode === 'login'
           ? `Welcome back, ${signedIn.name}.`
           : 'Your account has been created.'
       );
-      await loadDirectory(signedIn);
+      await loadDirectory(signedIn, 1, '');
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Unable to sign in.');
     } finally {
@@ -120,6 +163,10 @@ export default function AccountPage() {
       setCsrfToken(null);
       setUser(null);
       setDirectory([]);
+      setDirTotal(0);
+      setDirPage(1);
+      setDirTotalPages(1);
+      setDirSearch('');
       setNotice('You have been signed out.');
     } finally {
       setBusy(false);
@@ -189,12 +236,22 @@ export default function AccountPage() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Unable to update user.');
       setNotice(`Updated permissions for ${data.email}.`);
-      await loadDirectory(user);
+      await loadDirectory(user, dirPage, dirSearch);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Unable to update user.');
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleDirectorySearch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await loadDirectory(user, 1, dirSearch);
+  };
+
+  const handleDirectoryPageChange = async (nextPage: number) => {
+    if (nextPage < 1 || nextPage > dirTotalPages || dirLoading) return;
+    await loadDirectory(user, nextPage, dirSearch);
   };
 
   return (
@@ -244,8 +301,8 @@ export default function AccountPage() {
         )}
 
         {loading ? (
-          <div className="rounded-lg border border-[#E5E3DD] bg-white p-8 text-center text-xs text-[#6B6965]">
-            Loading account...
+          <div className="rounded-lg border border-[#E5E3DD] bg-white p-8 flex justify-center">
+            <LoadingSpinner label="Loading account…" showLabel />
           </div>
         ) : !user ? (
           <section className="rounded-lg border border-[#E5E3DD] bg-white p-6 space-y-5 shadow-[0_1px_2px_rgba(20,20,19,0.03)]">
@@ -460,60 +517,121 @@ export default function AccountPage() {
               </button>
             </form>
 
-            {/* Admin-Only User & Role Management */}
-            {user.role === 'admin' && directory.length > 0 && (
-              <section className="rounded-lg border border-[#E5E3DD] bg-white overflow-hidden">
-                <div className="px-5 py-3 border-b border-[#EFECE6]">
-                  <h2 className="text-xs font-bold uppercase tracking-wider text-[#6B6965]">
-                    Users & Roles ({directory.length})
-                  </h2>
-                </div>
-                <div className="divide-y divide-[#EFECE6]">
-                  {directory.map((u) => (
-                    <div
-                      key={u.id}
-                      className="px-5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs"
+            {/* Admin-Only Paginated User & Role Management */}
+            {user.role === 'admin' && (
+              <section
+                aria-label="Users and roles"
+                className="rounded-lg border border-[#E5E3DD] bg-white overflow-hidden"
+              >
+                <div className="px-5 py-3 border-b border-[#EFECE6] flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-xs font-bold uppercase tracking-wider text-[#6B6965]">
+                      Users & Roles ({dirTotal})
+                    </h2>
+                    {dirLoading && <LoadingSpinner label="Loading users" />}
+                  </div>
+
+                  <form
+                    onSubmit={handleDirectorySearch}
+                    className="flex items-center gap-1.5"
+                  >
+                    <input
+                      type="text"
+                      value={dirSearch}
+                      onChange={(e) => setDirSearch(e.target.value)}
+                      placeholder="Filter by name or email…"
+                      aria-label="Filter users"
+                      className="h-7 px-2.5 rounded border border-[#E5E3DD] bg-white text-xs w-44 focus:outline-none focus:border-[#141413]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={dirLoading}
+                      className="h-7 px-2.5 rounded border border-[#D8D5CD] bg-white hover:bg-[#F3F2EE] text-[11px] font-medium cursor-pointer"
                     >
-                      <div>
-                        <span className="font-semibold">{u.name}</span>
-                        <span className="ml-2 text-[#6B6965]">{u.email}</span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <select
-                          aria-label={`Role for ${u.email}`}
-                          value={u.role}
-                          disabled={busy}
-                          onChange={(e) =>
-                            handleAdminUpdateUser(u.id, {
-                              role: e.target.value as UserRole,
-                            })
-                          }
-                          className="h-7 px-2 rounded border border-[#E5E3DD] bg-white text-xs"
-                        >
-                          <option value="user">Member</option>
-                          <option value="moderator">Moderator</option>
-                          <option value="admin">Admin</option>
-                        </select>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            handleAdminUpdateUser(u.id, {
-                              is_active: !u.is_active,
-                            })
-                          }
-                          className={`h-7 px-2.5 rounded border text-[11px] font-semibold cursor-pointer ${
-                            u.is_active
-                              ? 'border-[#E5E3DD] text-[#5E5C57] hover:bg-[#F3F2EE]'
-                              : 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                          }`}
-                        >
-                          {u.is_active ? 'Deactivate' : 'Activate'}
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                      Filter
+                    </button>
+                  </form>
                 </div>
+
+                {directory.length === 0 ? (
+                  <p className="px-5 py-4 text-xs text-[#6B6965]">
+                    {dirLoading ? 'Loading users…' : 'No matching users.'}
+                  </p>
+                ) : (
+                  <div className="divide-y divide-[#EFECE6]">
+                    {directory.map((u) => (
+                      <div
+                        key={u.id}
+                        className="px-5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs"
+                      >
+                        <div>
+                          <span className="font-semibold">{u.name}</span>
+                          <span className="ml-2 text-[#6B6965]">{u.email}</span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <select
+                            aria-label={`Role for ${u.email}`}
+                            value={u.role}
+                            disabled={busy}
+                            onChange={(e) =>
+                              handleAdminUpdateUser(u.id, {
+                                role: e.target.value as UserRole,
+                              })
+                            }
+                            className="h-7 px-2 rounded border border-[#E5E3DD] bg-white text-xs"
+                          >
+                            <option value="user">Member</option>
+                            <option value="moderator">Moderator</option>
+                            <option value="admin">Admin</option>
+                          </select>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              handleAdminUpdateUser(u.id, {
+                                is_active: !u.is_active,
+                              })
+                            }
+                            className={`h-7 px-2.5 rounded border text-[11px] font-semibold cursor-pointer ${
+                              u.is_active
+                                ? 'border-[#E5E3DD] text-[#5E5C57] hover:bg-[#F3F2EE]'
+                                : 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                            }`}
+                          >
+                            {u.is_active ? 'Deactivate' : 'Activate'}
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <nav
+                  aria-label="User directory pagination"
+                  className="px-5 py-2.5 border-t border-[#EFECE6] bg-[#FAF9F6] flex items-center justify-between text-xs text-[#6B6965]"
+                >
+                  <span className="tabular-nums">
+                    Page {dirPage} of {dirTotalPages}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={dirPage <= 1 || dirLoading}
+                      onClick={() => handleDirectoryPageChange(dirPage - 1)}
+                      className="h-7 px-2.5 rounded border border-[#D8D5CD] bg-white hover:bg-[#F3F2EE] disabled:opacity-40 text-xs font-medium text-[#141413] cursor-pointer disabled:cursor-default"
+                    >
+                      Previous
+                    </button>
+                    <button
+                      type="button"
+                      disabled={dirPage >= dirTotalPages || dirLoading}
+                      onClick={() => handleDirectoryPageChange(dirPage + 1)}
+                      className="h-7 px-2.5 rounded border border-[#D8D5CD] bg-white hover:bg-[#F3F2EE] disabled:opacity-40 text-xs font-medium text-[#141413] cursor-pointer disabled:cursor-default"
+                    >
+                      Next
+                    </button>
+                  </div>
+                </nav>
               </section>
             )}
           </>

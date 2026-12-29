@@ -1,0 +1,29 @@
+{{- if and .Values.networkPolicy.enabled .Values.cockroach.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "caatch.fullname" . }}-cockroach-ingress
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: cockroach
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "caatch.selectorLabels" . | nindent 6 }}
+      app: cockroach
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "caatch.selectorLabels" . | nindent 14 }}
+              app: backend
+        - podSelector:
+            matchLabels:
+              {{- include "caatch.selectorLabels" . | nindent 14 }}
+              app: ingestion
+      ports:
+        - protocol: TCP
+          port: {{ .Values.cockroach.port }}
+{{- end }}

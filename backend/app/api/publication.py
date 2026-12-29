@@ -19,7 +19,9 @@ from app.models.entity import EntityType
 from app.models.pagination import PaginatedResponse
 from app.models.person import WeightedConnectionRead
 from app.models.publication import PublicationCreate, PublicationRead
+from app.models.user import User
 from app.services.dirty_queue import enqueue_dirty_work
+from app.services.security import require_moderator_or_admin
 
 router = APIRouter(prefix="/api/publications", tags=["publications"])
 
@@ -28,6 +30,7 @@ router = APIRouter(prefix="/api/publications", tags=["publications"])
 async def create_publication(
     publication: PublicationCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
 ):
     created = await create_typed_entity(session, EntityType.publication, publication)
     # Decoupled nearline precompute: enqueue publication for offline ingestion worker
@@ -125,6 +128,7 @@ async def update_publication(
     publication_id: uuid.UUID,
     publication_data: PublicationCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
 ):
     return await update_typed_entity(
         session, EntityType.publication, publication_id, publication_data, "Publication"
@@ -135,6 +139,7 @@ async def update_publication(
 async def delete_publication(
     publication_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
 ):
     return await delete_typed_entity(
         session, EntityType.publication, publication_id, "Publication"

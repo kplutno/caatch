@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import AdminDashboardPage from '../src/app/admin/page';
 
 const MOCK_OVERVIEW = {
@@ -111,6 +112,28 @@ const MOCK_HITL = {
   },
 };
 
+const MOCK_FEEDBACK = {
+  items: [
+    {
+      id: 'fb-1',
+      category: 'event_grouping',
+      target_name: 'US strikes on Cuba',
+      target_entity_id: null,
+      message: 'Group sub-events cleanly under the parent event.',
+      status: 'open',
+      author_email: 'mod@example.com',
+      author_role: 'moderator',
+      created_at: '2026-12-29T12:00:00',
+      resolved_at: null,
+      resolved_by_email: null,
+    },
+  ],
+  total: 1,
+  page: 1,
+  page_size: 25,
+  total_pages: 1,
+};
+
 function stubAdminFetch(user) {
   vi.stubGlobal(
     'fetch',
@@ -134,6 +157,12 @@ function stubAdminFetch(user) {
           json: () => Promise.resolve(MOCK_MEDIA),
         });
       }
+      if (s.includes('/api/admin/feedback')) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve(MOCK_FEEDBACK),
+        });
+      }
       return Promise.resolve({
         ok: true,
         json: () => Promise.resolve(MOCK_HITL),
@@ -145,6 +174,7 @@ function stubAdminFetch(user) {
 describe('AdminDashboardPage', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    window.history.replaceState({}, '', '/admin');
   });
 
   it('blocks regular non-admin users and guests from viewing admin content', async () => {
@@ -164,15 +194,64 @@ describe('AdminDashboardPage', () => {
         screen.getByText(/Admin or moderator access required/i)
       ).toBeInTheDocument();
     });
-    expect(screen.queryByText('Key political connections')).not.toBeInTheDocument();
+    expect(screen.queryByRole('tablist')).not.toBeInTheDocument();
   });
 
-  it('renders non-tech quality checks first, HITL review, media sources, and pipelines last (with zero static filler) for admins', async () => {
+  it('renders horizontal navbar splitting Data Health, Human Feedback, and Pipelines for admins with zero SVG icons', async () => {
+    const user = userEvent.setup();
     stubAdminFetch({
       id: 1,
       name: 'Caatch Admin',
-      email: 'admin@caatch.app',
+      email: 'admin@example.com',
       role: 'admin',
+      is_active: true,
+      created_at: '2026-12-28T00:00:00',
+    });
+
+    render(<AdminDashboardPage />);
+
+    // Default tab 1: Data Health
+    await waitFor(() => {
+      expect(screen.getByText('Key political connections')).toBeInTheDocument();
+    });
+    const tabs = screen.getAllByRole('tab');
+    expect(tabs.map((t) => t.textContent)).toEqual([
+      'Data Health',
+      'Human Feedback',
+      'Pipelines & Evaluations',
+    ]);
+    expect(tabs[0]).toHaveAttribute('aria-selected', 'true');
+    expect(screen.queryByText('Needs Human Review')).not.toBeInTheDocument();
+    expect(document.querySelectorAll('svg').length).toBe(0);
+
+    // Tab 2: Human Feedback (feedback form, queues, media outlets)
+    await user.click(screen.getByRole('tab', { name: 'Human Feedback' }));
+    expect(screen.getByLabelText('Feedback message')).toBeInTheDocument();
+    expect(
+      screen.getByText(/Group sub-events cleanly under the parent event/i)
+    ).toBeInTheDocument();
+    expect(screen.getByText('Needs Human Review')).toBeInTheDocument();
+    expect(screen.getByText('Reuters')).toBeInTheDocument();
+    expect(document.querySelectorAll('svg').length).toBe(0);
+
+    // Tab 3: Pipelines & Evaluations (admins CAN trigger runs)
+    await user.click(
+      screen.getByRole('tab', { name: 'Pipelines & Evaluations' })
+    );
+    expect(
+      screen.getByRole('button', { name: 'Run Quality Check' })
+    ).toBeInTheDocument();
+    expect(screen.getByText('Data quality check')).toBeInTheDocument();
+    expect(document.querySelectorAll('svg').length).toBe(0);
+  });
+
+  it('allows moderators to submit Human Feedback and view Pipeline status read-only without trigger buttons', async () => {
+    const user = userEvent.setup();
+    stubAdminFetch({
+      id: 3,
+      name: 'Caatch Moderator',
+      email: 'mod@example.com',
+      role: 'moderator',
       is_active: true,
       created_at: '2026-12-28T00:00:00',
     });
@@ -183,22 +262,23 @@ describe('AdminDashboardPage', () => {
       expect(screen.getByText('Key political connections')).toBeInTheDocument();
     });
 
-    // Friendly non-tech labels shown; static filler & ELK observability removed
-    expect(screen.queryByText(/Where Human Intervention Is Required/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/Kibana ELK/i)).not.toBeInTheDocument();
-    expect(screen.getByText('Needs Human Review')).toBeInTheDocument();
-    expect(screen.getByText('Media Sources & Reliability')).toBeInTheDocument();
-    expect(screen.getByText('Reuters')).toBeInTheDocument();
-    expect(screen.getByText('Pipelines & Evaluations')).toBeInTheDocument();
+    // Moderator can access Human Feedback tab & submit feedback
+    await user.click(screen.getByRole('tab', { name: 'Human Feedback' }));
+    expect(
+      screen.getByRole('button', { name: 'Submit feedback' })
+    ).toBeInTheDocument();
 
-    // Verify minimalist layout: zero decorative SVG icons on admin dashboard
-    expect(document.querySelectorAll('svg').length).toBe(0);
-
-    // Verify section ordering: Data Quality -> Needs Review -> Media -> Pipelines LAST
-    const sections = screen.getAllByRole('region');
-    expect(sections[0]).toHaveAccessibleName('Data quality checks');
-    expect(sections[sections.length - 1]).toHaveAccessibleName(
-      'Pipelines and evaluations'
+    // Moderator sees Pipeline status ONLY (NO trigger buttons)
+    await user.click(
+      screen.getByRole('tab', { name: 'Pipelines & Evaluations' })
     );
+    expect(screen.getByText('Data quality check')).toBeInTheDocument();
+    expect(screen.getByText(/Read-only status/i)).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Run Quality Check' })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Refresh Rankings' })
+    ).not.toBeInTheDocument();
   });
 });

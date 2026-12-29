@@ -167,9 +167,14 @@ async def test_rbac_matrix_for_anon_user_moderator_and_admin(
     assert (
         await anon_client.post("/api/system/quality-check", headers=admin_hdr)
     ).status_code == 200
-    users_resp = await anon_client.get("/api/users", headers=admin_hdr)
+    users_resp = await anon_client.get(
+        "/api/users?page=1&page_size=2", headers=admin_hdr
+    )
     assert users_resp.status_code == 200
-    assert len(users_resp.json()) == 3
+    users_payload = users_resp.json()
+    assert users_payload["total"] == 3
+    assert users_payload["total_pages"] == 2
+    assert len(users_payload["items"]) == 2
 
     # Last-admin protection: cannot demote the sole active admin
     demote_self = await anon_client.patch(
@@ -298,3 +303,221 @@ async def test_login_rate_limiting_returns_429(anon_client: AsyncClient) -> None
     assert blocked.status_code == 429
     assert "retry-after" in blocked.headers
     assert CSRF_COOKIE_NAME  # imported sanity
+
+
+async def test_entity_and_connection_writes_require_moderator_or_admin(
+    anon_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    """All POST/PUT/DELETE mutations on core entities & connections must enforce RBAC."""
+    u_member = User(
+        name="Member",
+        email="member-write@example.com",
+        password_hash=hash_password("MemberPass123"),
+        role=UserRole.USER,
+    )
+    u_mod = User(
+        name="Moderator",
+        email="mod-write@example.com",
+        password_hash=hash_password("ModeratorPass123"),
+        role=UserRole.MODERATOR,
+    )
+    db_session.add(u_member)
+    db_session.add(u_mod)
+    await db_session.commit()
+    await db_session.refresh(u_member)
+    await db_session.refresh(u_mod)
+
+    member_hdr = {"Authorization": f"Bearer {create_access_token(u_member)}"}
+    mod_hdr = {"Authorization": f"Bearer {create_access_token(u_mod)}"}
+
+    # Anonymous visitors -> 401 on every mutating endpoint
+    for path in (
+        "/api/persons",
+        "/api/events",
+        "/api/organizations",
+        "/api/places",
+        "/api/publications",
+    ):
+        assert (await anon_client.post(path, json={"name": "Anon"})).status_code == 401
+        assert (
+            await anon_client.post(path, json={"name": "Mem"}, headers=member_hdr)
+        ).status_code == 403
+
+    # Moderator can create, update, connect, and delete entities
+    p = await anon_client.post(
+        "/api/persons", json={"name": "Mod Person"}, headers=mod_hdr
+    )
+    assert p.status_code == 200
+    pid = p.json()["id"]
+
+    pl = await anon_client.post(
+        "/api/places", json={"name": "Mod Place"}, headers=mod_hdr
+    )
+    assert pl.status_code == 200
+    plid = pl.json()["id"]
+
+    # Member blocked from updating or deleting existing entity
+    assert (
+        await anon_client.put(
+            f"/api/persons/{pid}", json={"name": "Tampered"}, headers=member_hdr
+        )
+    ).status_code == 403
+    assert (
+        await anon_client.delete(f"/api/persons/{pid}", headers=member_hdr)
+    ).status_code == 403
+
+    # Connection creation & deletion also strictly gated
+    conn_payload = {"source_id": pid, "target_id": plid, "label": "LOCATED_IN"}
+    assert (
+        await anon_client.post("/api/connections", json=conn_payload)
+    ).status_code == 401
+    assert (
+        await anon_client.post(
+            "/api/connections", json=conn_payload, headers=member_hdr
+        )
+    ).status_code == 403
+    c_ok = await anon_client.post(
+        "/api/connections", json=conn_payload, headers=mod_hdr
+    )
+    assert c_ok.status_code == 200
+    cid = c_ok.json()["id"]
+    assert (
+        await anon_client.delete(f"/api/connections/{cid}", headers=member_hdr)
+    ).status_code == 403
+    assert (
+        await anon_client.delete(f"/api/connections/{cid}", headers=mod_hdr)
+    ).status_code == 200
+
+
+async def test_editorial_feedback_rbac_and_pipeline_readonly_for_moderators(
+    anon_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    """Admins and moderators can submit/resolve Human Feedback; only admins trigger pipelines."""
+    u_member = User(
+        name="Member",
+        email="fb-member@example.com",
+        password_hash=hash_password("MemberPass123"),
+        role=UserRole.USER,
+    )
+    u_mod = User(
+        name="Moderator",
+        email="fb-mod@example.com",
+        password_hash=hash_password("ModeratorPass123"),
+        role=UserRole.MODERATOR,
+    )
+    u_admin = User(
+        name="Admin",
+        email="fb-admin@example.com",
+        password_hash=hash_password("AdminPass123"),
+        role=UserRole.ADMIN,
+    )
+    for u in (u_member, u_mod, u_admin):
+        db_session.add(u)
+    await db_session.commit()
+    for u in (u_member, u_mod, u_admin):
+        await db_session.refresh(u)
+
+    member_hdr = {"Authorization": f"Bearer {create_access_token(u_member)}"}
+    mod_hdr = {"Authorization": f"Bearer {create_access_token(u_mod)}"}
+    admin_hdr = {"Authorization": f"Bearer {create_access_token(u_admin)}"}
+
+    # Member & anon blocked from feedback
+    assert (await anon_client.get("/api/admin/feedback")).status_code == 401
+    assert (
+        await anon_client.post(
+            "/api/admin/feedback",
+            json={"category": "data_quality", "message": "Should be blocked"},
+            headers=member_hdr,
+        )
+    ).status_code == 403
+
+    # Moderator submits editorial feedback
+    created = await anon_client.post(
+        "/api/admin/feedback",
+        json={
+            "category": "event_grouping",
+            "target_name": "US strikes on Cuba",
+            "message": "Group these regional reaction sub-events under the parent event.",
+        },
+        headers=mod_hdr,
+    )
+    assert created.status_code == 201
+    fb = created.json()
+    assert fb["author_email"] == "fb-mod@example.com"
+    assert fb["author_role"] == "moderator"
+    assert fb["status"] == "open"
+
+    # Admin resolves it
+    resolved = await anon_client.patch(
+        f"/api/admin/feedback/{fb['id']}",
+        json={"status": "resolved"},
+        headers=admin_hdr,
+    )
+    assert resolved.status_code == 200
+    assert resolved.json()["status"] == "resolved"
+    assert resolved.json()["resolved_by_email"] == "fb-admin@example.com"
+
+    # Moderator can read pipeline runs status, CANNOT trigger any pipeline
+    assert (
+        await anon_client.get("/api/system/pipeline-runs", headers=mod_hdr)
+    ).status_code == 200
+    assert (
+        await anon_client.get("/api/system/quality-reports", headers=mod_hdr)
+    ).status_code == 200
+    assert (
+        await anon_client.post("/api/system/quality-check", headers=mod_hdr)
+    ).status_code == 403
+    assert (
+        await anon_client.post("/api/system/jobs/refresh_weights", headers=mod_hdr)
+    ).status_code == 403
+    assert (
+        await anon_client.post("/api/admin/media-outlets/seed", headers=mod_hdr)
+    ).status_code == 403
+
+
+async def test_security_headers_request_id_sanitization_and_password_change_rate_limit(
+    anon_client: AsyncClient,
+) -> None:
+    # Request-ID with injection characters must be replaced by a safe UUID hex
+    resp = await anon_client.get(
+        "/api/health", headers={"X-Request-ID": "bad\r\nInjected: yes"}
+    )
+    assert resp.status_code == 200
+    assert "\r" not in resp.headers["x-request-id"]
+    assert resp.headers["x-request-id"] != "bad\r\nInjected: yes"
+    assert "default-src 'none'" in resp.headers["content-security-policy"]
+    assert resp.headers["x-permitted-cross-domain-policies"] == "none"
+
+    # Change-password rate limit enforces 429 after 10 bad attempts
+    reset_rate_limits()
+    reg = await anon_client.post(
+        "/api/auth/register",
+        json={
+            "name": "Rate Test",
+            "email": "ratelimit-pw@example.com",
+            "password": "ValidPassword123",
+        },
+    )
+    tok = reg.json()["access_token"]
+    hdr = {"Authorization": f"Bearer {tok}"}
+    for _ in range(10):
+        r = await anon_client.post(
+            "/api/auth/change-password",
+            json={
+                "current_password": "WrongPassword123",
+                "new_password": "AnotherValidPass123",
+            },
+            headers=hdr,
+        )
+        assert r.status_code == 400
+    r11 = await anon_client.post(
+        "/api/auth/change-password",
+        json={
+            "current_password": "WrongPassword123",
+            "new_password": "AnotherValidPass123",
+        },
+        headers=hdr,
+    )
+    assert r11.status_code == 429

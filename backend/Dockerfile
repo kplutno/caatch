@@ -1,6 +1,8 @@
 FROM python:3.12-slim
 
-ENV POETRY_VERSION=2.5.4 \
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    POETRY_VERSION=2.5.4 \
     POETRY_VIRTUALENVS_CREATE=false \
     POETRY_NO_INTERACTION=1
 
@@ -14,6 +16,9 @@ RUN poetry install --only main --no-root
 COPY alembic.ini ./alembic.ini
 COPY ./migrations ./migrations
 COPY ./app ./app
+
+RUN useradd --create-home --uid 10001 caatch && chown -R caatch:caatch /app
+USER caatch
 
 EXPOSE 8000
 

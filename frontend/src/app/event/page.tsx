@@ -21,6 +21,7 @@ import {
   formatDateSpan,
   formatFullDate,
   formatSourceLabel,
+  safeExternalUrl,
 } from '../lib/format';
 
 const MENTIONS_PAGE_SIZE = 15;
@@ -313,7 +314,7 @@ function EventDetailContent() {
                 <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#6B6965]">
                   {event.is_parent_event && (
                     <span className="inline-flex items-center h-5 px-1.5 rounded text-[10px] uppercase tracking-wider font-medium leading-none text-[#5E5C57] bg-[#F5F4F0] border border-[#E5E3DD]">
-                      Parent
+                      Storyline
                     </span>
                   )}
                   <span className="tabular-nums">
@@ -321,7 +322,7 @@ function EventDetailContent() {
                       formatMetaWord(event.event_size),
                       formatMetaWord(event.event_scope),
                       event.is_parent_event && (event.subevent_count || subeventsTotal) > 0
-                        ? `${event.subevent_count || subeventsTotal} sub-events`
+                        ? `${event.subevent_count || subeventsTotal} events`
                         : null,
                     ]
                       .filter(Boolean)
@@ -343,13 +344,13 @@ function EventDetailContent() {
 
               {event.parent_event_id && !event.is_parent_event && (
                 <div className="text-xs text-[#6B6965]">
-                  <span>Parent event: </span>
+                  <span>Part of storyline: </span>
                   <Link
                     href={`/event?id=${encodeURIComponent(event.parent_event_id)}${fromPersonId ? `&from_person=${encodeURIComponent(fromPersonId)}` : ''}`}
                     className="font-medium text-[#141413] hover:text-[#E54D2E] underline decoration-[#D4D1C9] underline-offset-2 transition-colors"
                   >
                     {decodeDisplayText(
-                      event.parent_event_name || 'View parent event'
+                      event.parent_event_name || 'View storyline'
                     )}
                   </Link>
                 </div>
@@ -362,22 +363,22 @@ function EventDetailContent() {
               )}
             </section>
 
-            {/* Grouped Sub-events Section (Parent Events only) */}
+            {/* Grouped Events Section (Storylines only) */}
             {event.is_parent_event && (
-              <section className="space-y-2.5" aria-label="Sub-events">
+              <section className="space-y-2.5" aria-label="Events in this storyline">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <h2 className="text-xs font-semibold uppercase tracking-wider text-[#6B6965]">
-                      Sub-events
+                      Events in this storyline
                     </h2>
                     {isLoadingSubevents && (
-                      <LoadingSpinner label="Loading sub-events" />
+                      <LoadingSpinner label="Loading storyline events" />
                     )}
                   </div>
                   {!isLoadingSubevents && subeventsTotal > 0 && (
                     <span className="text-[11px] tabular-nums text-[#8A8780]">
                       {subeventsTotal}{' '}
-                      {subeventsTotal === 1 ? 'sub-event' : 'sub-events'}
+                      {subeventsTotal === 1 ? 'event' : 'events'}
                     </span>
                   )}
                 </div>
@@ -525,8 +526,9 @@ function EventDetailContent() {
                       mention.counterpart_published_at ||
                         mention.counterpart_occurred_at
                     );
-                    const mentionUrl =
-                      mention.counterpart_url || mention.sources?.[0]?.url;
+                    const mentionUrl = safeExternalUrl(
+                      mention.counterpart_url || mention.sources?.[0]?.url
+                    );
                     const alsoOn = mention.also_published_on || [];
                     const meta = [mention.counterpart_publisher, mentionDate]
                       .filter(Boolean)
@@ -566,11 +568,12 @@ function EventDetailContent() {
                             <span className="text-[#8A8780]">
                               Also shared on:
                             </span>
-                            {alsoOn.map((copy) =>
-                              copy.url ? (
+                            {alsoOn.map((copy) => {
+                              const safeCopyUrl = safeExternalUrl(copy.url);
+                              return safeCopyUrl ? (
                                 <a
                                   key={copy.publication_id}
-                                  href={copy.url}
+                                  href={safeCopyUrl}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   className="font-medium text-[#3F3E3B] hover:text-[#E54D2E] underline decoration-[#D4D1C9] underline-offset-2 transition-colors"
@@ -584,8 +587,8 @@ function EventDetailContent() {
                                 >
                                   {copy.publisher || 'Source'}
                                 </span>
-                              )
-                            )}
+                              );
+                            })}
                           </div>
                         )}
                       </li>
@@ -605,25 +608,41 @@ function EventDetailContent() {
                       .filter(Boolean)
                       .join(' · ');
 
+                    const safeSrcUrl = safeExternalUrl(src.url);
                     return (
                       <li key={src.id}>
-                        <a
-                          href={src.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="group block px-4 py-3 hover:bg-[#FAF9F7] focus:outline-none focus:bg-[#FAF9F7] transition-colors cursor-pointer"
-                        >
-                          <div className="min-w-0 space-y-0.5">
-                            <div className="text-[13.5px] font-semibold text-[#141413] group-hover:text-[#E54D2E] leading-snug transition-colors">
-                              {decodeDisplayText(src.title || sourceLabel)}
-                            </div>
-                            {meta && (
-                              <div className="text-[11px] tabular-nums text-[#8A8780] leading-4">
-                                {meta}
+                        {safeSrcUrl ? (
+                          <a
+                            href={safeSrcUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="group block px-4 py-3 hover:bg-[#FAF9F7] focus:outline-none focus:bg-[#FAF9F7] transition-colors cursor-pointer"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="text-[13.5px] font-semibold text-[#141413] group-hover:text-[#E54D2E] leading-snug transition-colors">
+                                {decodeDisplayText(src.title || sourceLabel)}
                               </div>
-                            )}
+                              {meta && (
+                                <div className="text-[11px] tabular-nums text-[#8A8780] leading-4">
+                                  {meta}
+                                </div>
+                              )}
+                            </div>
+                          </a>
+                        ) : (
+                          <div className="px-4 py-3">
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="text-[13.5px] font-semibold text-[#141413] leading-snug">
+                                {decodeDisplayText(src.title || sourceLabel)}
+                              </div>
+                              {meta && (
+                                <div className="text-[11px] tabular-nums text-[#8A8780] leading-4">
+                                  {meta}
+                                </div>
+                              )}
+                            </div>
                           </div>
-                        </a>
+                        )}
                       </li>
                     );
                   })}

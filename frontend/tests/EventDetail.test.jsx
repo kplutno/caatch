@@ -232,7 +232,7 @@ describe('EventDetailPage', () => {
     });
   });
 
-  it('renders Parent badge, size/scope metadata, and clickable Sub-events list for Parent Events', async () => {
+  it('renders Storyline badge, size/scope metadata, and clickable storyline events list for Storylines', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn().mockImplementation((url) => {
@@ -263,7 +263,7 @@ describe('EventDetailPage', () => {
           return Promise.resolve({
             ok: true,
             status: 200,
-            json: () => Promise.resolve(MENTIONS_PAGE),
+            json: () => Promise.resolve(MENTIONS_PAGE_1),
           });
         }
         return Promise.resolve({
@@ -285,9 +285,9 @@ describe('EventDetailPage', () => {
     render(<EventDetailPage />);
 
     await waitFor(() => {
-      expect(screen.getByText('Parent')).toBeInTheDocument();
+      expect(screen.getByText('Storyline')).toBeInTheDocument();
       expect(
-        screen.getByText('Major · Global · 12 sub-events')
+        screen.getByText('Major · Global · 12 events')
       ).toBeInTheDocument();
       expect(
         screen.getByRole('link', {

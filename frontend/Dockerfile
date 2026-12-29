@@ -3,8 +3,8 @@ FROM node:24-alpine AS base
 # Install dependencies
 FROM base AS deps
 WORKDIR /app
-COPY package.json ./
-RUN npm install
+COPY package.json package-lock.json* ./
+RUN npm ci || npm install
 
 # Build the application
 FROM base AS builder
@@ -17,13 +17,18 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 RUN npm run build
 
-# Production image
+# Production image (non-root)
 FROM base AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 
-COPY --from=builder /app/.next/standalone ./
-COPY --from=builder /app/.next/static ./.next/static
+RUN addgroup --system --gid 10001 caatch \
+    && adduser --system --uid 10001 --ingroup caatch caatch
+
+COPY --from=builder --chown=caatch:caatch /app/.next/standalone ./
+COPY --from=builder --chown=caatch:caatch /app/.next/static ./.next/static
+
+USER caatch
 
 EXPOSE 3000
 ENV PORT=3000

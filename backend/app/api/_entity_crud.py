@@ -888,6 +888,7 @@ async def list_entity_connections_paginated(
     include_sources: bool = False,
     group_duplicate_articles: bool = False,
     event_sort: PersonEventSort | None = None,
+    major_events_only: bool = False,
     page: int = 1,
     page_size: int = 20,
 ) -> PaginatedResponse[WeightedConnectionRead]:
@@ -903,6 +904,7 @@ async def list_entity_connections_paginated(
             include_sources=include_sources,
             group_duplicate_articles=group_duplicate_articles,
             event_sort=event_sort,
+            major_events_only=major_events_only,
             page=page,
             page_size=page_size,
         ),
@@ -921,6 +923,7 @@ async def _list_entity_connections_paginated_once(
     include_sources: bool = False,
     group_duplicate_articles: bool = False,
     event_sort: PersonEventSort | None = None,
+    major_events_only: bool = False,
     page: int = 1,
     page_size: int = 20,
 ) -> PaginatedResponse[WeightedConnectionRead]:
@@ -965,6 +968,125 @@ async def _list_entity_connections_paginated_once(
 
     offset = (page - 1) * page_size
     top_cap = offset + page_size
+
+    # Fast SQL-native big-events / storylines path for Person Detail Events tab:
+    # Single indexed join returning ONLY storylines & major/medium/high-coverage top-level
+    # events (hiding folded sub-events and minor noise), with graceful fallback for smaller profiles.
+    if (
+        major_events_only
+        and entity_type == EntityType.person
+        and counterpart_type == EntityType.event
+    ):
+        big_event_cond = or_(
+            col(Entity.is_parent_event) == True,
+            and_(
+                col(Entity.parent_event_id).is_(None),
+                or_(
+                    col(Entity.event_size).in_(["major", "medium"]),
+                    col(Entity.connection_count) >= 5,
+                ),
+            ),
+        )
+        major_order: list[Any] = [
+            col(Entity.is_parent_event).desc(),
+            func.coalesce(
+                col(Connection.smart_rank_score), col(Connection.weight)
+            ).desc(),
+            col(Connection.weight).desc(),
+            col(Connection.id).desc(),
+        ]
+        major_stmt = (
+            sa_select(
+                Connection,
+                Entity,
+                func.count().over().label("total_cnt"),
+            )
+            .join(Entity, col(Entity.id) == col(Connection.target_id))
+            .where(
+                and_(
+                    col(Connection.source_id) == entity_id,
+                    col(Connection.label) == ConnectionLabel.ATTENDED.value,
+                    col(Entity.type) == EntityType.event,
+                    big_event_cond,
+                )
+            )
+            .order_by(*major_order)
+            .offset(offset)
+            .limit(page_size)
+        )
+        major_raw = list((await session.execute(major_stmt)).all())
+        if not major_raw and page == 1:
+            fallback_stmt = (
+                sa_select(
+                    Connection,
+                    Entity,
+                    func.count().over().label("total_cnt"),
+                )
+                .join(Entity, col(Entity.id) == col(Connection.target_id))
+                .where(
+                    and_(
+                        col(Connection.source_id) == entity_id,
+                        col(Connection.label) == ConnectionLabel.ATTENDED.value,
+                        col(Entity.type) == EntityType.event,
+                        col(Entity.parent_event_id).is_(None),
+                    )
+                )
+                .order_by(*major_order)
+                .offset(offset)
+                .limit(page_size)
+            )
+            major_raw = list((await session.execute(fallback_stmt)).all())
+
+        major_total = int(major_raw[0][2]) if major_raw else 0
+        major_items: list[WeightedConnectionRead] = []
+        for c_row, ev_ent, _cnt in major_raw:
+            sc = evaluate_connection_freshness(db_obj, c_row, ev_ent)
+            use_persisted = c_row.weight_updated_at is not None and c_row.weight > 0.0
+            major_items.append(
+                WeightedConnectionRead(
+                    id=c_row.id,
+                    label=str(getattr(c_row.label, "value", c_row.label)),
+                    description=c_row.description,
+                    counterpart_id=ev_ent.id,
+                    counterpart_name=ev_ent.name,
+                    counterpart_type=EntityType.event,
+                    counterpart_description=ev_ent.description,
+                    counterpart_url=ev_ent.url,
+                    counterpart_publisher=ev_ent.publisher,
+                    counterpart_country_code=ev_ent.country_code,
+                    counterpart_country_name=ev_ent.country_name,
+                    counterpart_city=ev_ent.city,
+                    counterpart_occurred_at=ev_ent.occurred_at,
+                    counterpart_ended_at=ev_ent.ended_at,
+                    counterpart_published_at=ev_ent.published_at,
+                    counterpart_source_updated_at=ev_ent.source_updated_at,
+                    counterpart_is_parent_event=ev_ent.is_parent_event,
+                    counterpart_parent_event_id=ev_ent.parent_event_id,
+                    counterpart_event_size=ev_ent.event_size,
+                    counterpart_event_scope=ev_ent.event_scope,
+                    counterpart_subevent_count=ev_ent.subevent_count,
+                    start_time=c_row.start_time,
+                    end_time=c_row.end_time,
+                    effective_at=sc.effective_at,
+                    freshness=(
+                        round(float(c_row.freshness), 4)
+                        if use_persisted
+                        else sc.freshness
+                    ),
+                    weight=(
+                        round(float(c_row.weight), 4) if use_persisted else sc.weight
+                    ),
+                    is_ongoing=sc.is_ongoing,
+                    sources=[],
+                )
+            )
+        return PaginatedResponse(
+            items=major_items,
+            total=major_total,
+            page=page,
+            page_size=page_size,
+            total_pages=max(1, math.ceil(major_total / page_size)),
+        )
 
     use_article_grouping = (
         group_duplicate_articles and counterpart_type == EntityType.publication

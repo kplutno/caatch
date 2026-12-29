@@ -1,0 +1,31 @@
+{{- if gt (int .Values.backend.replicas) 1 }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "caatch.fullname" . }}-backend
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: backend
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- include "caatch.selectorLabels" . | nindent 6 }}
+      app: backend
+{{- end }}
+---
+{{- if gt (int .Values.frontend.replicas) 1 }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "caatch.fullname" . }}-frontend
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: frontend
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- include "caatch.selectorLabels" . | nindent 6 }}
+      app: frontend
+{{- end }}

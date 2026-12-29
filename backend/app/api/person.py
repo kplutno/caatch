@@ -19,7 +19,9 @@ from app.models.entity import EntityType
 from app.models.pagination import PaginatedResponse
 from app.models.person import PersonCreate, PersonRead, WeightedConnectionRead
 from app.models.similarity import SimilarPersonRead
+from app.models.user import User
 from app.services.event_ranking import PersonEventSort
+from app.services.security import require_moderator_or_admin
 from app.services.similarity_pipeline import get_similar_people
 
 router = APIRouter(prefix="/api/persons", tags=["persons"])
@@ -27,7 +29,9 @@ router = APIRouter(prefix="/api/persons", tags=["persons"])
 
 @router.post("", response_model=PersonRead)
 async def create_person(
-    person: PersonCreate, session: Annotated[AsyncSession, Depends(get_session)]
+    person: PersonCreate,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
 ):
     return await create_typed_entity(session, EntityType.person, person)
 
@@ -159,6 +163,12 @@ async def read_person_connections(
             description="Event sort order when entity_type='event': 'smart' (default), 'recent', or 'impact'"
         ),
     ] = "smart",
+    major_only: Annotated[
+        bool,
+        Query(
+            description="When entity_type='event', return top-level storylines and big events only (hiding folded sub-events and minor noise)"
+        ),
+    ] = False,
     page: int = Query(default=1, ge=1, description="1-based page number"),
     page_size: int = Query(default=15, ge=1, le=100, description="Items per page"),
 ):
@@ -170,6 +180,7 @@ async def read_person_connections(
         counterpart_type=entity_type,
         include_sources=include_sources,
         event_sort=sort if entity_type == EntityType.event else None,
+        major_events_only=major_only and entity_type == EntityType.event,
         page=page,
         page_size=page_size,
     )
@@ -190,6 +201,7 @@ async def update_person(
     person_id: uuid.UUID,
     person_data: PersonCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
 ):
     return await update_typed_entity(
         session, EntityType.person, person_id, person_data, "Person"
@@ -198,6 +210,8 @@ async def update_person(
 
 @router.delete("/{person_id}")
 async def delete_person(
-    person_id: uuid.UUID, session: Annotated[AsyncSession, Depends(get_session)]
+    person_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
 ):
     return await delete_typed_entity(session, EntityType.person, person_id, "Person")

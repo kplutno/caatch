@@ -211,7 +211,7 @@ function PeopleFeedContent() {
               href="/account"
               className="text-xs font-medium text-[#5E5C57] hover:text-[#141413] transition-colors"
             >
-              {currentUser ? currentUser.name : 'Account'}
+              {currentUser ? currentUser.name : 'Log in'}
             </Link>
           </div>
         </div>
@@ -400,7 +400,7 @@ function PeopleFeedContent() {
                                 <span className="w-1.5 h-1.5 rounded-full bg-[#D4D1C9] shrink-0" />
                                 {conn.counterpart_is_parent_event && (
                                   <span className="inline-flex items-center h-4 px-1.5 rounded text-[10px] font-medium text-[#5E5C57] bg-[#F5F4F0] border border-[#E5E3DD] shrink-0">
-                                    Parent
+                                    Storyline
                                   </span>
                                 )}
                                 <span className="truncate">

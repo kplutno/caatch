@@ -5,11 +5,12 @@ ONLY non-technical data quality checks, media outlet ratings, and human-in-the-l
 moderation queues — strictly gated to `admin` and `moderator` roles.
 """
 
+import math
 import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy import and_, delete, func, or_
 from sqlmodel import col, select
@@ -18,12 +19,20 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.database import get_session
 from app.models.connection import Connection
 from app.models.entity import Entity, EntityType
+from app.models.feedback import (
+    EditorialFeedback,
+    EditorialFeedbackCreate,
+    EditorialFeedbackRead,
+    EditorialFeedbackUpdate,
+    FeedbackStatus,
+)
 from app.models.media import (
     MediaOutlet,
     MediaOutletUpsert,
     PoliticalLeaning,
     ReliabilityTier,
 )
+from app.models.pagination import PaginatedResponse
 from app.models.source import SourceReference
 from app.models.user import User
 from app.observability import log_pipeline_event
@@ -413,3 +422,102 @@ async def moderator_purge_entity(
     await session.delete(ent)
     await session.commit()
     return {"status": "deleted", "id": str(entity_id)}
+
+
+@router.get("/feedback", response_model=PaginatedResponse[EditorialFeedbackRead])
+async def list_editorial_feedback(
+    session: Annotated[AsyncSession, Depends(get_session)],
+    _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+    feedback_status: Annotated[
+        FeedbackStatus | None, Query(alias="status", description="open or resolved")
+    ] = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=15, ge=1, le=100),
+) -> PaginatedResponse[EditorialFeedbackRead]:
+    """List human editorial feedback entries submitted by admins and moderators."""
+    stmt_count = select(func.count()).select_from(EditorialFeedback)
+    stmt_rows = select(EditorialFeedback)
+    if feedback_status is not None:
+        cond = col(EditorialFeedback.status) == feedback_status.value
+        stmt_count = stmt_count.where(cond)
+        stmt_rows = stmt_rows.where(cond)
+
+    total = int((await session.exec(stmt_count)).one())
+    total_pages = max(1, math.ceil(total / page_size))
+    rows = (
+        await session.exec(
+            stmt_rows.order_by(
+                col(EditorialFeedback.created_at).desc(),
+                col(EditorialFeedback.id).desc(),
+            )
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+    ).all()
+    return PaginatedResponse(
+        items=[EditorialFeedbackRead.model_validate(r) for r in rows],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
+
+
+@router.post(
+    "/feedback",
+    response_model=EditorialFeedbackRead,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_editorial_feedback(
+    payload: EditorialFeedbackCreate,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+) -> EditorialFeedbackRead:
+    """Submit a human editorial feedback note (available to admins and moderators)."""
+    clean_msg = payload.message.strip()
+    if len(clean_msg) < 3:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Feedback message must be at least 3 characters.",
+        )
+    clean_target = (payload.target_name or "").strip() or None
+    entry = EditorialFeedback(
+        category=payload.category,
+        target_name=clean_target,
+        target_entity_id=payload.target_entity_id,
+        message=clean_msg,
+        status=FeedbackStatus.OPEN,
+        author_id=actor.id if actor else None,
+        author_email=str(actor.email) if actor else "internal@caatch.local",
+        author_role=(
+            str(getattr(actor.role, "value", actor.role)) if actor else "admin"
+        ),
+    )
+    session.add(entry)
+    await session.commit()
+    await session.refresh(entry)
+    return EditorialFeedbackRead.model_validate(entry)
+
+
+@router.patch("/feedback/{feedback_id}", response_model=EditorialFeedbackRead)
+async def update_editorial_feedback_status(
+    feedback_id: uuid.UUID,
+    payload: EditorialFeedbackUpdate,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    actor: Annotated[User | None, Depends(require_moderator_or_admin)],
+) -> EditorialFeedbackRead:
+    """Mark an editorial feedback item as resolved or reopen it (admins & moderators)."""
+    entry = await session.get(EditorialFeedback, feedback_id)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Feedback item not found")
+    entry.status = payload.status
+    if payload.status == FeedbackStatus.RESOLVED:
+        entry.resolved_at = datetime.now(UTC).replace(tzinfo=None)
+        entry.resolved_by_email = str(actor.email) if actor else "internal@caatch.local"
+    else:
+        entry.resolved_at = None
+        entry.resolved_by_email = None
+    session.add(entry)
+    await session.commit()
+    await session.refresh(entry)
+    return EditorialFeedbackRead.model_validate(entry)

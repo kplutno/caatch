@@ -1,25 +1,20 @@
 """
 Integration tests — Graph and ego-network endpoints.
 
-Prerequisites:
-  - Backend running on port 8000 (e.g. via `docker compose up -d`)
-
 Run with:
   pytest tests/integration/ -v
 """
 
 import uuid
+
 import requests
 
-BASE = "http://localhost:8000"
+from tests.integration.conftest import BASE
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _create_entity(entity_type: str, name: str, **kwargs) -> dict:
+def _create_entity(
+    headers: dict[str, str], entity_type: str, name: str, **kwargs
+) -> dict:
     type_plurals = {
         "person": "persons",
         "event": "events",
@@ -28,21 +23,22 @@ def _create_entity(entity_type: str, name: str, **kwargs) -> dict:
     }
     plural = type_plurals[entity_type]
     payload = {"name": name, **kwargs}
-    resp = requests.post(f"{BASE}/api/{plural}", json=payload, timeout=10)
+    resp = requests.post(
+        f"{BASE}/api/{plural}", json=payload, headers=headers, timeout=10
+    )
     resp.raise_for_status()
     return resp.json()
 
 
-def _create_connection(source_id: str, target_id: str, label: str, **kwargs) -> dict:
+def _create_connection(
+    headers: dict[str, str], source_id: str, target_id: str, label: str, **kwargs
+) -> dict:
     payload = {"source_id": source_id, "target_id": target_id, "label": label, **kwargs}
-    resp = requests.post(f"{BASE}/api/connections", json=payload, timeout=10)
+    resp = requests.post(
+        f"{BASE}/api/connections", json=payload, headers=headers, timeout=10
+    )
     resp.raise_for_status()
     return resp.json()
-
-
-# ---------------------------------------------------------------------------
-# Ego-network / traversal
-# ---------------------------------------------------------------------------
 
 
 class TestEgoNetwork:
@@ -50,9 +46,8 @@ class TestEgoNetwork:
         resp = requests.get(f"{BASE}/api/entities/{uuid.uuid4()}/network", timeout=10)
         assert resp.status_code == 404
 
-    def test_isolated_entity_network(self):
-        """An entity with no connections returns just itself."""
-        entity = _create_entity("person", "Isolated")
+    def test_isolated_entity_network(self, admin_headers: dict[str, str]):
+        entity = _create_entity(admin_headers, "person", "Isolated")
         resp = requests.get(
             f"{BASE}/api/entities/{entity['id']}/network?depth=1", timeout=10
         )
@@ -62,10 +57,10 @@ class TestEgoNetwork:
         assert data["nodes"][0]["id"] == entity["id"]
         assert data["edges"] == []
 
-    def test_direct_neighbour_at_depth_1(self):
-        person = _create_entity("person", "Net Person")
-        place = _create_entity("place", "Net Place")
-        _create_connection(person["id"], place["id"], "LOCATED_IN")
+    def test_direct_neighbour_at_depth_1(self, admin_headers: dict[str, str]):
+        person = _create_entity(admin_headers, "person", "Net Person")
+        place = _create_entity(admin_headers, "place", "Net Place")
+        _create_connection(admin_headers, person["id"], place["id"], "LOCATED_IN")
 
         resp = requests.get(
             f"{BASE}/api/entities/{person['id']}/network?depth=1", timeout=10
@@ -76,13 +71,12 @@ class TestEgoNetwork:
         assert place["id"] in node_ids
         assert len(data["edges"]) == 1
 
-    def test_depth_limits_traversal(self):
-        """At depth=1 the third node (2 hops away) should NOT appear."""
-        p = _create_entity("person", "Depth Person")
-        org = _create_entity("organization", "Depth Org")
-        place = _create_entity("place", "Depth Place")
-        _create_connection(p["id"], org["id"], "MEMBER_OF")
-        _create_connection(org["id"], place["id"], "LOCATED_IN")
+    def test_depth_limits_traversal(self, admin_headers: dict[str, str]):
+        p = _create_entity(admin_headers, "person", "Depth Person")
+        org = _create_entity(admin_headers, "organization", "Depth Org")
+        place = _create_entity(admin_headers, "place", "Depth Place")
+        _create_connection(admin_headers, p["id"], org["id"], "MEMBER_OF")
+        _create_connection(admin_headers, org["id"], place["id"], "LOCATED_IN")
 
         resp_d1 = requests.get(
             f"{BASE}/api/entities/{p['id']}/network?depth=1", timeout=10
@@ -92,12 +86,12 @@ class TestEgoNetwork:
         assert org["id"] in node_ids_d1
         assert place["id"] not in node_ids_d1
 
-    def test_depth_2_reaches_two_hops(self):
-        p = _create_entity("person", "Depth2 Person")
-        org = _create_entity("organization", "Depth2 Org")
-        place = _create_entity("place", "Depth2 Place")
-        _create_connection(p["id"], org["id"], "MEMBER_OF")
-        _create_connection(org["id"], place["id"], "LOCATED_IN")
+    def test_depth_2_reaches_two_hops(self, admin_headers: dict[str, str]):
+        p = _create_entity(admin_headers, "person", "Depth2 Person")
+        org = _create_entity(admin_headers, "organization", "Depth2 Org")
+        place = _create_entity(admin_headers, "place", "Depth2 Place")
+        _create_connection(admin_headers, p["id"], org["id"], "MEMBER_OF")
+        _create_connection(admin_headers, org["id"], place["id"], "LOCATED_IN")
 
         resp_d2 = requests.get(
             f"{BASE}/api/entities/{p['id']}/network?depth=2", timeout=10
@@ -107,11 +101,10 @@ class TestEgoNetwork:
         assert org["id"] in node_ids_d2
         assert place["id"] in node_ids_d2
 
-    def test_bidirectional_traversal(self):
-        """If B→A, requesting A's network should still return B."""
-        a = _create_entity("organization", "BidirA")
-        b = _create_entity("person", "BidirB")
-        _create_connection(b["id"], a["id"], "MEMBER_OF")  # connection goes B → A
+    def test_bidirectional_traversal(self, admin_headers: dict[str, str]):
+        a = _create_entity(admin_headers, "organization", "BidirA")
+        b = _create_entity(admin_headers, "person", "BidirB")
+        _create_connection(admin_headers, b["id"], a["id"], "MEMBER_OF")
 
         resp = requests.get(
             f"{BASE}/api/entities/{a['id']}/network?depth=1", timeout=10
@@ -119,11 +112,10 @@ class TestEgoNetwork:
         node_ids = [n["id"] for n in resp.json()["nodes"]]
         assert b["id"] in node_ids
 
-    def test_network_edges_are_subset_of_nodes(self):
-        """All edge source/target IDs must refer to nodes in the response."""
-        p = _create_entity("person", "Edge Person")
-        pl = _create_entity("place", "Edge Place")
-        _create_connection(p["id"], pl["id"], "LOCATED_IN")
+    def test_network_edges_are_subset_of_nodes(self, admin_headers: dict[str, str]):
+        p = _create_entity(admin_headers, "person", "Edge Person")
+        pl = _create_entity(admin_headers, "place", "Edge Place")
+        _create_connection(admin_headers, p["id"], pl["id"], "LOCATED_IN")
 
         resp = requests.get(
             f"{BASE}/api/entities/{p['id']}/network?depth=2", timeout=10
@@ -134,12 +126,11 @@ class TestEgoNetwork:
             assert edge["source_id"] in node_ids
             assert edge["target_id"] in node_ids
 
-    def test_larger_network(self):
-        """Star topology: one hub connected to multiple leaves."""
-        hub = _create_entity("organization", "Hub Org")
-        members = [_create_entity("person", f"Member {i}") for i in range(4)]
+    def test_larger_network(self, admin_headers: dict[str, str]):
+        hub = _create_entity(admin_headers, "organization", "Hub Org")
+        members = [_create_entity(admin_headers, "person", f"Member {i}") for i in range(4)]
         for m in members:
-            _create_connection(m["id"], hub["id"], "MEMBER_OF")
+            _create_connection(admin_headers, m["id"], hub["id"], "MEMBER_OF")
 
         resp = requests.get(
             f"{BASE}/api/entities/{hub['id']}/network?depth=1", timeout=10
