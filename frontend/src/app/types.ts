@@ -55,6 +55,7 @@ export interface FeedPerson {
   published_at?: string | null;
   source_updated_at?: string | null;
   external_id?: string | null;
+  is_fictional?: boolean;
   origin?: string;
   connection_count: number;
   relevance_score: number;
@@ -79,4 +80,25 @@ export interface PaginatedConnectionsResponse {
   page_size: number;
   total_pages: number;
   next_cursor?: string | null;
+}
+
+export interface EventDetail {
+  id: string;
+  name: string;
+  type: string;
+  description?: string | null;
+  url?: string | null;
+  publisher?: string | null;
+  country_code?: string | null;
+  country_name?: string | null;
+  region?: string | null;
+  city?: string | null;
+  occurred_at?: string | null;
+  ended_at?: string | null;
+  published_at?: string | null;
+  source_updated_at?: string | null;
+  external_id?: string | null;
+  is_fictional?: boolean;
+  origin?: string;
+  sources?: SourceLink[];
 }

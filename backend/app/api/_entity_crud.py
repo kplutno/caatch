@@ -130,6 +130,7 @@ async def create_typed_entity(
         published_at=data.published_at,
         source_updated_at=data.source_updated_at,
         external_id=data.external_id,
+        is_fictional=data.is_fictional,
         origin="manual",
     )
     session.add(db_obj)
@@ -151,6 +152,7 @@ async def list_typed_entities(
     city: str | None = None,
     occurred_from: datetime | None = None,
     occurred_to: datetime | None = None,
+    is_fictional: bool | None = None,
     sort: SortOrder = "name",
     include_sources: bool = False,
     source_name: str | None = None,
@@ -177,6 +179,7 @@ async def list_typed_entities(
             city=city,
             occurred_from=occurred_from,
             occurred_to=occurred_to,
+            is_fictional=is_fictional,
             sort=sort,
             include_sources=include_sources,
             source_name=source_name,
@@ -206,6 +209,7 @@ async def _list_typed_entities_once(
     city: str | None = None,
     occurred_from: datetime | None = None,
     occurred_to: datetime | None = None,
+    is_fictional: bool | None = None,
     sort: SortOrder = "name",
     include_sources: bool = False,
     source_name: str | None = None,
@@ -233,12 +237,14 @@ async def _list_typed_entities_once(
         conditions.append(col(Entity.occurred_at) >= occurred_from)
     if occurred_to is not None:
         conditions.append(col(Entity.occurred_at) <= occurred_to)
+    if is_fictional is not None:
+        conditions.append(col(Entity.is_fictional) == is_fictional)
 
     base_filter = and_(*conditions)
 
     count_key = (
         f"ent_cnt:{entity_type.value}:{search or ''}:{scope or ''}:{country or ''}:"
-        f"{region or ''}:{city or ''}:{occurred_from}:{occurred_to}"
+        f"{region or ''}:{city or ''}:{occurred_from}:{occurred_to}:{is_fictional}"
     )
     cached_total = entity_count_cache.get(count_key)
     if cached_total is not None:
@@ -1215,6 +1221,7 @@ async def update_typed_entity(
         db_obj.source_updated_at = data.source_updated_at
     if data.external_id is not None:
         db_obj.external_id = data.external_id
+    db_obj.is_fictional = data.is_fictional
     # Mark as manual so future automated ingestion refreshes preserve user edits
     db_obj.origin = "manual"
 

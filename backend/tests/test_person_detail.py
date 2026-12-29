@@ -197,3 +197,45 @@ async def test_person_connections_database_pagination_and_type_filter(
     assert person_only.status_code == 200
     assert person_only.json()["total"] == 0
     assert person_only.json()["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_event_detail_returns_description_and_optional_sources(
+    client: AsyncClient,
+    db_session: AsyncSession,
+):
+    """GET /api/events/{id}?include_sources=true returns description and provenance."""
+    ev = (
+        await client.post(
+            "/api/events",
+            json={
+                "name": "Warsaw Security Forum",
+                "description": "Annual European defense and security conference.",
+                "country_code": "PL",
+                "country_name": "Poland",
+                "city": "Warsaw",
+                "occurred_at": "2026-10-05T09:00:00",
+            },
+        )
+    ).json()
+
+    db_session.add(
+        SourceReference(
+            target_type="event",
+            target_id=uuid.UUID(ev["id"]),
+            source_name="gdelt_news",
+            external_id="ev-src-1",
+            url="https://example.org/warsaw-security-forum",
+            title="Example: Warsaw Security Forum opens",
+            fetched_at=datetime(2026, 10, 5, 10, 0),
+        )
+    )
+    await db_session.commit()
+
+    resp = await client.get(f"/api/events/{ev['id']}?include_sources=true")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["name"] == "Warsaw Security Forum"
+    assert "defense and security" in data["description"]
+    assert len(data["sources"]) == 1
+    assert data["sources"][0]["url"] == "https://example.org/warsaw-security-forum"

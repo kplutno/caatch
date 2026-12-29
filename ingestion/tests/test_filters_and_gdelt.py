@@ -334,3 +334,36 @@ async def test_gdelt_wikipedia_bio_enrichment_populates_real_descriptions() -> N
     assert len(wiki_sources) == 1
     assert wiki_sources[0]["target_id"] == rutte["id"]
     assert "oldid=999111" in wiki_sources[0]["url"]
+
+
+def test_gdelt_rejects_multilingual_countries_and_folds_polish_l() -> None:
+    from caatch_ingestion.sources.gdelt import (
+        _parse_v2_names,
+        is_non_human_wikipedia_extract,
+    )
+
+    assert normalize_entity_name("Radosław Sikorski") == "radoslaw sikorski"
+    assert normalize_entity_name("Jarosław Kaczyński") == "jaroslaw kaczynski"
+    assert (
+        normalize_entity_name("Władysław Kosiniak-Kamysz")
+        == "wladyslaw kosiniak kamysz"
+    )
+    assert normalize_entity_name("Szymon Hołownia") == "szymon holownia"
+
+    parsed = _parse_v2_names(
+        "Estados Unidos,10;Los Estados Unidos,20;El Nino,30;Andreessen Horowitz,40;"
+        "Le Figaro,50;Radosław Sikorski,60;Donald Tusk,70",
+        max_items=10,
+        is_person=True,
+    )
+    assert parsed == ["Radosław Sikorski", "Donald Tusk"]
+
+    assert is_non_human_wikipedia_extract(
+        "The United States of America (USA) is a country primarily located in North America."
+    )
+    assert is_non_human_wikipedia_extract(
+        "A16Z Capital Management, LLC, doing business as Andreessen Horowitz, is an American privately-held venture capital firm."
+    )
+    assert not is_non_human_wikipedia_extract(
+        "Donald Franciszek Tusk (born 22 April 1957) is a Polish politician who has served as Prime Minister."
+    )

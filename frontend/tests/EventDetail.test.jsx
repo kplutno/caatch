@@ -1,0 +1,169 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import EventDetailPage from '../src/app/event/page';
+
+const mockReplace = vi.fn();
+let mockSearchParams = new URLSearchParams('id=ev-1&from_person=p-1');
+
+vi.mock('next/navigation', () => ({
+  useRouter: () => ({ replace: mockReplace }),
+  useSearchParams: () => mockSearchParams,
+}));
+
+const EVENT_DETAIL = {
+  id: 'ev-1',
+  name: 'European Council Summit 2025',
+  type: 'event',
+  description: 'Meeting of EU heads of state on European defense policy.',
+  country_code: 'BE',
+  country_name: 'Belgium',
+  city: 'Brussels',
+  occurred_at: '2025-10-20T00:00:00',
+  sources: [
+    {
+      id: 'src-1',
+      target_type: 'event',
+      target_id: 'ev-1',
+      source_name: 'gdelt_news',
+      external_id: 'gdelt-1',
+      url: 'https://example.org/fallback-mention',
+      title: 'Example: Fallback event report',
+      published_at: '2025-10-20T09:00:00',
+      fetched_at: '2025-10-20T10:00:00',
+    },
+  ],
+};
+
+const MENTIONS_PAGE_1 = {
+  items: [
+    {
+      id: 'c-pub-1',
+      label: 'MENTIONS',
+      counterpart_id: 'pub-1',
+      counterpart_name: 'EU leaders agree on defense package in Brussels',
+      counterpart_type: 'publication',
+      counterpart_description: 'Summary of the summit communiqué.',
+      counterpart_url: 'https://reuters.com/world/eu-defense-package',
+      counterpart_publisher: 'Reuters',
+      counterpart_published_at: '2025-10-20T12:00:00',
+      counterpart_source_updated_at: '2025-10-21T08:00:00',
+      freshness: 0.9,
+      weight: 1.1,
+      is_ongoing: false,
+      sources: [],
+    },
+  ],
+  total: 18,
+  page: 1,
+  page_size: 15,
+  total_pages: 2,
+};
+
+describe('EventDetailPage', () => {
+  beforeEach(() => {
+    mockReplace.mockReset();
+    mockSearchParams = new URLSearchParams('id=ev-1&from_person=p-1');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((url) => {
+        if (String(url).includes('/publications')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve(MENTIONS_PAGE_1),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve(EVENT_DETAIL),
+        });
+      })
+    );
+  });
+
+  it('renders event title, short description, and paginated mentions only', async () => {
+    const user = userEvent.setup();
+    render(<EventDetailPage />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('heading', { name: 'European Council Summit 2025' })
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          'Meeting of EU heads of state on European defense policy.'
+        )
+      ).toBeInTheDocument();
+    });
+
+    // Back link points back to the originating person
+    expect(
+      screen.getByRole('link', { name: /back to person/i })
+    ).toHaveAttribute('href', '/person?id=p-1');
+
+    // Mentions section shows publication title, publisher, dates, and external URL
+    const mentionLink = screen.getByRole('link', {
+      name: /eu leaders agree on defense package in brussels/i,
+    });
+    expect(mentionLink).toHaveAttribute(
+      'href',
+      'https://reuters.com/world/eu-defense-package'
+    );
+    expect(screen.getByText('Reuters')).toBeInTheDocument();
+    expect(screen.getByText(/published oct 20, 2025/i)).toBeInTheDocument();
+    expect(screen.getByText(/updated oct 21, 2025/i)).toBeInTheDocument();
+    expect(screen.getByText('18 mentions')).toBeInTheDocument();
+
+    // Pagination advances to ?page=2 while keeping from_person
+    await user.click(screen.getByRole('button', { name: /next/i }));
+    expect(mockReplace).toHaveBeenCalledWith(
+      '/event?id=ev-1&from_person=p-1&page=2',
+      { scroll: false }
+    );
+  });
+
+  it('falls back to event provenance sources when no publication entities exist', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((url) => {
+        if (String(url).includes('/publications')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () =>
+              Promise.resolve({
+                items: [],
+                total: 0,
+                page: 1,
+                page_size: 15,
+                total_pages: 1,
+              }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve(EVENT_DETAIL),
+        });
+      })
+    );
+
+    render(<EventDetailPage />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('link', { name: /example: fallback event report/i })
+      ).toHaveAttribute('href', 'https://example.org/fallback-mention');
+    });
+  });
+
+  it('shows friendly message when ?id= is missing', () => {
+    mockSearchParams = new URLSearchParams();
+    render(<EventDetailPage />);
+    expect(
+      screen.getByText(/this event could not be found/i)
+    ).toBeInTheDocument();
+  });
+});

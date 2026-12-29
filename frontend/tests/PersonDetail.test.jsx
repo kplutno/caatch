@@ -4,10 +4,11 @@ import userEvent from '@testing-library/user-event';
 import PersonDetailPage from '../src/app/person/page';
 
 const mockReplace = vi.fn();
+const mockPush = vi.fn();
 let mockSearchParams = new URLSearchParams('id=p-1');
 
 vi.mock('next/navigation', () => ({
-  useRouter: () => ({ replace: mockReplace }),
+  useRouter: () => ({ replace: mockReplace, push: mockPush }),
   useSearchParams: () => mockSearchParams,
 }));
 
@@ -54,6 +55,7 @@ const CONNECTIONS_PAGE_1 = {
 describe('PersonDetailPage', () => {
   beforeEach(() => {
     mockReplace.mockReset();
+    mockPush.mockReset();
     mockSearchParams = new URLSearchParams('id=p-1');
     vi.stubGlobal(
       'fetch',
@@ -236,5 +238,53 @@ describe('PersonDetailPage', () => {
       String(u).includes('entity_type=event')
     ).length;
     expect(eventFetchesAfterSecondHover).toBe(eventFetchesAfterFirstHover);
+  });
+
+  it('links event name and navigates to event details when clicking event tile', async () => {
+    const user = userEvent.setup();
+    render(<PersonDetailPage />);
+
+    const eventLink = await screen.findByRole('link', {
+      name: 'European Council Summit 2025',
+    });
+    expect(eventLink).toHaveAttribute('href', '/event?id=e-1&from_person=p-1');
+
+    // Clicking the event description area inside the tile navigates to the event page
+    await user.click(screen.getByText('Meeting of EU heads of state.'));
+    expect(mockPush).toHaveBeenCalledWith('/event?id=e-1&from_person=p-1');
+  });
+
+  it('displays Fiction badge when person is marked is_fictional', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((url) => {
+        if (String(url).includes('/connections')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve(CONNECTIONS_PAGE_1),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              ...PERSON_DETAIL,
+              name: 'Harry Potter',
+              is_fictional: true,
+            }),
+        });
+      })
+    );
+
+    render(<PersonDetailPage />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('heading', { name: 'Harry Potter' })
+      ).toBeInTheDocument();
+      expect(screen.getByText('Fiction')).toBeInTheDocument();
+    });
   });
 });

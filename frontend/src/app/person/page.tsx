@@ -292,9 +292,16 @@ function PersonDetailContent() {
           <>
             {/* Person Profile Card: Name & Description aligned to the exact 16px card grid */}
             <section className="rounded-lg border border-[#E5E3DD] bg-white px-4 py-4 space-y-2 shadow-[0_1px_2px_rgba(20,20,19,0.03)]">
-              <h1 className="text-lg font-bold tracking-[-0.025em] text-[#141413] leading-snug">
-                {person.name}
-              </h1>
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-lg font-bold tracking-[-0.025em] text-[#141413] leading-snug">
+                  {person.name}
+                </h1>
+                {person.is_fictional && (
+                  <span className="inline-flex items-center h-5 px-2 rounded text-[10px] uppercase tracking-wider font-semibold leading-none bg-amber-50 text-amber-800 border border-amber-200">
+                    Fiction
+                  </span>
+                )}
+              </div>
               {person.description && (
                 <p className="text-[13.5px] text-[#3F3E3B] leading-relaxed">
                   {person.description}
@@ -377,8 +384,12 @@ function PersonDetailContent() {
               ) : (
                 <ol className="rounded-lg border border-[#E5E3DD] bg-white divide-y divide-[#EFECE6] overflow-hidden shadow-[0_1px_2px_rgba(20,20,19,0.03)]">
                   {connections.map((conn) => {
+                    const isEvent = conn.counterpart_type === 'event';
                     const isPublication =
                       conn.counterpart_type === 'publication';
+                    const eventHref = isEvent
+                      ? `/event?id=${encodeURIComponent(conn.counterpart_id)}${personId ? `&from_person=${encodeURIComponent(personId)}` : ''}`
+                      : null;
                     const publishedDate = formatFullDate(
                       conn.counterpart_published_at
                     );
@@ -395,7 +406,25 @@ function PersonDetailContent() {
                         );
 
                     return (
-                      <li key={conn.id} className="px-4 py-3.5 space-y-2">
+                      <li
+                        key={conn.id}
+                        onClick={
+                          eventHref
+                            ? (e) => {
+                                const target = e.target as HTMLElement | null;
+                                if (target?.closest('a, button')) {
+                                  return;
+                                }
+                                router.push(eventHref);
+                              }
+                            : undefined
+                        }
+                        className={`px-4 py-3.5 space-y-2${
+                          eventHref
+                            ? ' cursor-pointer hover:bg-[#FAF9F7] transition-colors'
+                            : ''
+                        }`}
+                      >
                         <div className="flex items-start justify-between gap-3">
                           <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
                             {activeTab === 'all' && (
@@ -406,7 +435,14 @@ function PersonDetailContent() {
                                 )}
                               </span>
                             )}
-                            {conn.counterpart_url ? (
+                            {eventHref ? (
+                              <Link
+                                href={eventHref}
+                                className="text-[13.5px] font-semibold text-[#141413] hover:text-[#E54D2E] leading-5 transition-colors"
+                              >
+                                {conn.counterpart_name}
+                              </Link>
+                            ) : conn.counterpart_url ? (
                               <a
                                 href={conn.counterpart_url}
                                 target="_blank"

@@ -4,10 +4,11 @@ import userEvent from '@testing-library/user-event';
 import PeopleFeedPage from '../src/app/page';
 
 const mockReplace = vi.fn();
+const mockPush = vi.fn();
 let mockSearchParams = new URLSearchParams();
 
 vi.mock('next/navigation', () => ({
-  useRouter: () => ({ replace: mockReplace }),
+  useRouter: () => ({ replace: mockReplace, push: mockPush }),
   useSearchParams: () => mockSearchParams,
 }));
 
@@ -156,6 +157,7 @@ function makeFetchMock({
 describe('catch PeopleFeedPage', () => {
   beforeEach(() => {
     mockReplace.mockReset();
+    mockPush.mockReset();
     mockSearchParams = new URLSearchParams();
     vi.stubGlobal('fetch', makeFetchMock());
   });
@@ -273,5 +275,15 @@ describe('catch PeopleFeedPage', () => {
       );
     });
     expect(screen.queryByText(/no matching people/i)).not.toBeInTheDocument();
+  });
+
+  it('opens event details when clicking a recent event row on a person tile', async () => {
+    const user = userEvent.setup();
+    render(<PeopleFeedPage />);
+
+    const eventTitle = await screen.findByText('Yalta Conference');
+    await user.click(eventTitle);
+
+    expect(mockPush).toHaveBeenCalledWith('/event?id=ev-1&from_person=p-1');
   });
 });

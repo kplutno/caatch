@@ -325,10 +325,17 @@ function PeopleFeedContent() {
                     aria-label={person.name}
                     className="group block px-4 py-3.5 hover:bg-[#FAF9F7] focus:outline-none focus:bg-[#FAF9F7] transition-colors space-y-2 cursor-pointer"
                   >
-                    {/* Name + Birthday (and Date of Death if deceased) */}
+                    {/* Name + Fiction badge + Birthday (and Date of Death if deceased) */}
                     <div className="flex items-baseline justify-between gap-3">
-                      <span className="text-[14px] font-semibold tracking-[-0.015em] text-[#141413] group-hover:text-[#E54D2E] leading-5 truncate transition-colors">
-                        {person.name}
+                      <span className="flex items-center gap-2 min-w-0">
+                        <span className="text-[14px] font-semibold tracking-[-0.015em] text-[#141413] group-hover:text-[#E54D2E] leading-5 truncate transition-colors">
+                          {person.name}
+                        </span>
+                        {person.is_fictional && (
+                          <span className="inline-flex items-center h-4 px-1.5 rounded text-[10px] uppercase tracking-wider font-semibold leading-none bg-amber-50 text-amber-800 border border-amber-200 shrink-0">
+                            Fiction
+                          </span>
+                        )}
                       </span>
                       {lifeLabel && (
                         <span className="text-[11px] font-medium tabular-nums text-[#8A8780] leading-5 shrink-0">
@@ -356,12 +363,18 @@ function PeopleFeedContent() {
                             conn.end_time || conn.counterpart_ended_at,
                             conn.is_ongoing
                           );
+                          const eventHref = `/event?id=${encodeURIComponent(conn.counterpart_id)}&from_person=${encodeURIComponent(person.id)}`;
                           return (
                             <li
                               key={conn.id}
-                              className="flex items-baseline justify-between gap-3 pt-1 text-[12px] leading-snug"
+                              onClick={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                router.push(eventHref);
+                              }}
+                              className="flex items-baseline justify-between gap-3 pt-1 text-[12px] leading-snug rounded hover:text-[#E54D2E] transition-colors cursor-pointer"
                             >
-                              <span className="flex items-center gap-2 min-w-0 text-[#2E2D2A]">
+                              <span className="flex items-center gap-2 min-w-0 text-[#2E2D2A] hover:text-[#E54D2E] hover:underline">
                                 <span className="w-1.5 h-1.5 rounded-full bg-[#D4D1C9] shrink-0" />
                                 <span className="truncate">
                                   {conn.counterpart_name}

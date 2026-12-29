@@ -33,6 +33,155 @@ PLACEHOLDER_PREFIXES: tuple[str, ...] = (
     "Organization mentioned in ",
 )
 _WD_TIME_RE = re.compile(r"^[+-]?(\d{4})-(\d{2})-(\d{2})")
+_EXTRACT_BORN_YEAR_RE = re.compile(
+    r"\bborn\b[^.;\)]{0,45}?\b(1[789]\d{2}|20[0-2]\d)\b", re.IGNORECASE
+)
+_NON_HUMAN_EXTRACT_RE = re.compile(
+    r"\b(?:is|was|are|were)\s+(?:a|an|the)\s+(?:[a-z0-9,\-\s]{0,45}?\s+)?"
+    r"(?:country|sovereign state|federal republic|republic|nation|city|capital city|"
+    r"town|village|municipality|commune|county|state|province|region|island|"
+    r"archipelago|river|lake|sea|ocean|canal|mountain|castle|abbey|monastery|"
+    r"building|stadium|airport|climate phenomenon|weather phenomenon|"
+    r"company|corporation|venture capital firm|investment firm|accounting network|"
+    r"research laboratory|research institution|cancer treatment|organization|"
+    r"organisation|political party|upper house|lower house|legislature|parliament|"
+    r"newspaper|magazine|television series|television network|television channel|"
+    r"news agency|media franchise|airline|microarchitecture|nameplate|vehicle|"
+    r"automobile|cheese|food|dish|drink|brand|product|software|video game|"
+    r"sports team|football club|military|treaty)"
+    r"(?:\s+(?:in|of|that|which|located|situated|based|headquartered|with|for|from|"
+    r"on|at|to|by|owned|developed|produced|created|published|founded|established|"
+    r"consisting|comprising|bordering|primarily|mainly|originally|formerly|used|"
+    r"appearing|composed|representing)|[,.;:\(\u2014\u2013\-]|$)",
+    re.IGNORECASE,
+)
+_FICTIONAL_WIKIDATA_P31_QIDS: frozenset[str] = frozenset(
+    {
+        "Q95074",  # fictional character
+        "Q15632617",  # fictional human
+        "Q1114461",  # comics character
+        "Q15773317",  # television character
+        "Q15773347",  # film character
+        "Q3658341",  # literary character
+        "Q1569167",  # video game character
+        "Q80447738",  # anime character
+        "Q87576284",  # manga character
+        "Q188784",  # superhero
+        "Q15711870",  # animated character
+        "Q13002315",  # theatrical character
+        "Q15831596",  # novel character
+        "Q4271324",  # mythical character
+        "Q21070568",  # human who may be fictional
+        "Q30061417",  # legendary figure
+        "Q24334685",  # folklore character
+    }
+)
+_FICTIONAL_EXTRACT_RE = re.compile(
+    r"\b(?:is|was|are)\s+(?:a|an|the)\s+(?:[a-z0-9,\-\s]{0,45}?\s+)?"
+    r"(?:fictional character|fictional human|fictional person|fictional detective|"
+    r"fictional wizard|fictional secret agent|fictional spy|fictional superhero|"
+    r"superhero|supervillain|comic book character|comics character|cartoon character|"
+    r"animated character|video game character|literary character|legendary figure|"
+    r"folklore figure|folkloric figure|folklore character|mythological figure|"
+    r"mythological character|titular protagonist|title character|"
+    r"protagonist of|protagonist in|main character|supporting character|"
+    r"recurring character|antagonist in|antagonist of|"
+    r"character in|character from|character appearing|character created by|"
+    r"alias of several supervillains|series of [a-z\s]{0,25}fantasy novels)\b",
+    re.IGNORECASE,
+)
+_HUMAN_BIO_MARKER_RE = re.compile(
+    r"\b(?:born\b|died\b|\d{4}\s*[\u2013\u2014\-]\s*\d{4}|"
+    r"(?:is|was)\s+(?:a|an)\s+[a-z\-\s]{0,40}"
+    r"(?:politician|diplomat|lawyer|attorney|judge|jurist|prosecutor|"
+    r"businessman|businesswoman|executive|entrepreneur|journalist|reporter|"
+    r"author|writer|novelist|poet|screenwriter|filmmaker|director|producer|"
+    r"actor|actress|singer|songwriter|musician|composer|comedian|host|presenter|"
+    r"designer|athlete|footballer|player|coach|scientist|professor|scholar|"
+    r"historian|economist|philosopher|physician|surgeon|doctor|engineer|"
+    r"architect|painter|sculptor|chef|model|general|admiral|officer|soldier|"
+    r"pilot|astronaut|activist|philanthropist|cleric|priest|bishop|archbishop|"
+    r"cardinal|pope|monarch|king|queen|prince|princess|emperor|president|"
+    r"prime minister|minister|senator|governor|mayor|legislator|representative))\b",
+    re.IGNORECASE,
+)
+
+
+def is_non_human_description(extract: str | None) -> bool:
+    """Return True if a Wikipedia lead extract clearly describes a non-human entity."""
+    if not extract:
+        return False
+    head = extract[:420]
+    if _HUMAN_BIO_MARKER_RE.search(head) or is_fictional_person_description(head):
+        return False
+    return bool(_NON_HUMAN_EXTRACT_RE.search(head))
+
+
+def is_fictional_person_description(extract: str | None) -> bool:
+    """Return True if a Wikipedia lead extract describes a fictional/legendary character."""
+    if not extract:
+        return False
+    head = extract[:360]
+    if _HUMAN_BIO_MARKER_RE.search(head):
+        return False
+    return bool(_FICTIONAL_EXTRACT_RE.search(head))
+
+
+def _extract_p31_qids(entity_data: dict[str, Any] | None) -> set[str]:
+    if not entity_data:
+        return set()
+    qids: set[str] = set()
+    for claim in entity_data.get("claims", {}).get("P31", []):
+        if claim.get("rank") == "deprecated":
+            continue
+        snak = claim.get("mainsnak", {})
+        if snak.get("snaktype") != "value":
+            continue
+        qid = snak.get("datavalue", {}).get("value", {}).get("id")
+        if isinstance(qid, str) and qid.startswith("Q"):
+            qids.add(qid)
+    return qids
+
+
+def is_wikidata_fictional_person(entity_data: dict[str, Any] | None) -> bool:
+    """Return True when Wikidata P31 (instance of) classifies the entity as fictional/legendary."""
+    qids = _extract_p31_qids(entity_data)
+    if not qids or "Q5" in qids:
+        return False
+    return bool(qids & _FICTIONAL_WIKIDATA_P31_QIDS)
+
+
+def _is_wikidata_non_human(entity_data: dict[str, Any] | None) -> bool:
+    """Return True when Wikidata P31 is present and excludes both Q5 (human) and fictional characters."""
+    qids = _extract_p31_qids(entity_data)
+    return bool(qids) and "Q5" not in qids and not (qids & _FICTIONAL_WIKIDATA_P31_QIDS)
+
+
+def _has_birth_year_conflict(
+    known_birth: datetime | None,
+    *,
+    extract: str,
+    p_claims: dict[str, Any] | None,
+) -> bool:
+    """Reject wrong-homonym Wikipedia matches whose birth year conflicts by >2 years."""
+    if known_birth is None:
+        return False
+    if p_claims:
+        for c_b in p_claims.get("claims", {}).get("P569", []):
+            bt = _parse_wd_time(
+                c_b.get("mainsnak", {})
+                .get("datavalue", {})
+                .get("value", {})
+                .get("time")
+            )
+            if bt is not None:
+                return abs(bt.year - known_birth.year) > 2
+    m = _EXTRACT_BORN_YEAR_RE.search(extract[:300])
+    if m:
+        return abs(int(m.group(1)) - known_birth.year) > 2
+    return False
+
+
 _ORG_CLAIM_PROPS: tuple[tuple[str, str], ...] = (
     ("P102", "Member of political party"),
     ("P463", "Member of"),
@@ -443,6 +592,27 @@ async def run_description_enrichment_pipeline(
     for ent in fresh_candidates:
         match = bios.get(ent.name)
         etype_val = str(getattr(ent.type, "value", ent.type))
+        if match is not None and etype_val == EntityType.person.value:
+            p_claims_check = (
+                wd_person_claims.get(match.wikidata_qid) if match.wikidata_qid else None
+            )
+            matched_fictional = is_wikidata_fictional_person(
+                p_claims_check
+            ) or is_fictional_person_description(match.extract)
+            if matched_fictional:
+                ent.is_fictional = True
+            # Guard 1: Reject non-human Wikipedia/Wikidata matches (e.g. "Estados Unidos" -> Q30 country)
+            # Guard 2: Reject wrong-homonym matches whose birth year conflicts with known DOB
+            elif (
+                _is_wikidata_non_human(p_claims_check)
+                or is_non_human_description(match.extract)
+                or _has_birth_year_conflict(
+                    ent.occurred_at,
+                    extract=match.extract,
+                    p_claims=p_claims_check,
+                )
+            ):
+                match = None
         if match is not None:
             if is_placeholder_description(ent.description):
                 ent.description = match.extract

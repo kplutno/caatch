@@ -41,6 +41,10 @@ async def read_persons(
     city: str | None = None,
     occurred_from: datetime | None = None,
     occurred_to: datetime | None = None,
+    is_fictional: Annotated[
+        bool | None,
+        Query(description="Optional filter for fictional characters (true/false)"),
+    ] = None,
     sort: Annotated[
         SortOrder, Query(description="Sort order: 'name', 'freshness', or 'relevance'")
     ] = "name",
@@ -88,6 +92,7 @@ async def read_persons(
         city=city,
         occurred_from=occurred_from,
         occurred_to=occurred_to,
+        is_fictional=is_fictional,
         sort=sort,
         include_sources=include_sources,
         source_name=source_name,

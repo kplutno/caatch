@@ -47,6 +47,7 @@ _BAD_NAME_TOKENS = {
     "reuters",
     "associated press",
     "bloomberg",
+    "bloomberg businessweek",
     "getty images",
     "shutterstock",
     "ap photo",
@@ -70,6 +71,8 @@ _BAD_NAME_TOKENS = {
     "united nations",
     "red cross",
     "los angeles",
+    "los angele",
+    "los cabos",
     "las vegas",
     "san francisco",
     "san diego",
@@ -91,6 +94,21 @@ _BAD_NAME_TOKENS = {
     "west virginia",
     "rhode island",
     "el paso",
+    "el cajon",
+    "el capitan",
+    "el nino",
+    "el pais",
+    "el pa",
+    "el espa",
+    "le figaro",
+    "le monde",
+    "le labo",
+    "la nacion",
+    "der spiegel",
+    "die welt",
+    "die zeit",
+    "ciudad ju",
+    "ciudad juarez",
     "fort worth",
     "kansas city",
     "salt lake",
@@ -114,6 +132,35 @@ _BAD_NAME_TOKENS = {
     "united kingdom",
     "great britain",
     "northern ireland",
+    "estados unidos",
+    "los estados unidos",
+    "reino unido",
+    "paises bajos",
+    "arabia saudita",
+    "nueva zelanda",
+    "corea del norte",
+    "corea del sur",
+    "union europea",
+    "etats unis",
+    "royaume uni",
+    "pays bas",
+    "union europeenne",
+    "vereinigte staaten",
+    "vereinigtes konigreich",
+    "europaische union",
+    "stany zjednoczone",
+    "wielka brytania",
+    "unia europejska",
+    "rzeczpospolita polska",
+    "nowa zelandia",
+    "arabia saudyjska",
+    "korea poludniowa",
+    "korea polnocna",
+    "federacja rosyjska",
+    "stati uniti",
+    "regno unito",
+    "paesi bassi",
+    "unione europea",
     "middle east",
     "eastern europe",
     "western europe",
@@ -130,6 +177,20 @@ _BAD_NAME_TOKENS = {
     "north sea",
     "mediterranean sea",
     "persian gulf",
+    "virgin atlantic",
+    "norse atlantic",
+    "tradepoint atlantic",
+    "andreessen horowitz",
+    "google deepmind",
+    "nvidia blackwell",
+    "rajya sabha",
+    "lok sabha",
+    "buckfast abbey",
+    "parmigiano reggiano",
+    "chrysler pacifica",
+    "baker tilly",
+    "sloan kettering",
+    "putin kremlin",
 }
 
 _NON_PERSON_KEYWORDS = frozenset(
@@ -141,6 +202,7 @@ _NON_PERSON_KEYWORDS = frozenset(
         "bay",
         "gulf",
         "strait",
+        "canal",
         "island",
         "islands",
         "mountain",
@@ -157,6 +219,13 @@ _NON_PERSON_KEYWORDS = frozenset(
         "voivodeship",
         "district",
         "municipality",
+        "ciudad",
+        "estados",
+        "unidos",
+        "unido",
+        "reino",
+        "republica",
+        "paises",
         "airport",
         "highway",
         "bridge",
@@ -166,11 +235,19 @@ _NON_PERSON_KEYWORDS = frozenset(
         "plaza",
         "square",
         "park",
+        "castle",
+        "abbey",
+        "palace",
+        "cathedral",
+        "monastery",
+        "kremlin",
         "university",
         "college",
         "school",
         "hospital",
         "ministry",
+        "ministerio",
+        "gobierno",
         "department",
         "agency",
         "bureau",
@@ -178,14 +255,21 @@ _NON_PERSON_KEYWORDS = frozenset(
         "commission",
         "council",
         "parliament",
+        "parlamento",
         "congress",
+        "congreso",
         "senate",
+        "senado",
+        "sejm",
+        "sabha",
         "court",
         "police",
         "military",
         "army",
         "navy",
         "airforce",
+        "airlines",
+        "airways",
         "party",
         "union",
         "alliance",
@@ -195,6 +279,8 @@ _NON_PERSON_KEYWORDS = frozenset(
         "institute",
         "corporation",
         "company",
+        "ventures",
+        "capital",
         "bank",
         "group",
         "media",
@@ -208,8 +294,84 @@ _NON_PERSON_KEYWORDS = frozenset(
         "post",
         "telegraph",
         "daily",
+        "businessweek",
+        "wikimedia",
+        "commons",
+        "deepmind",
+        "atlantic",
+        "pacific",
     }
 )
+
+_LEADING_NON_PERSON_ARTICLES: frozenset[str] = frozenset(
+    {"a", "an", "the", "los", "las", "les", "der", "die", "das", "het", "gli"}
+)
+
+_LATIN_TRANSLIT = str.maketrans(
+    {
+        "ł": "l",
+        "Ł": "L",
+        "ß": "ss",
+        "ø": "o",
+        "Ø": "O",
+        "æ": "ae",
+        "Æ": "AE",
+        "œ": "oe",
+        "Œ": "OE",
+        "đ": "d",
+        "Đ": "D",
+        "ð": "d",
+        "Ð": "D",
+        "þ": "th",
+        "Þ": "TH",
+    }
+)
+
+_NON_HUMAN_EXTRACT_RE = re.compile(
+    r"\b(?:is|was|are|were)\s+(?:a|an|the)\s+(?:[a-z0-9,\-\s]{0,45}?\s+)?"
+    r"(?:country|sovereign state|federal republic|republic|nation|city|capital city|"
+    r"town|village|municipality|commune|county|state|province|region|island|"
+    r"archipelago|river|lake|sea|ocean|canal|mountain|castle|abbey|monastery|"
+    r"building|stadium|airport|climate phenomenon|weather phenomenon|"
+    r"company|corporation|venture capital firm|investment firm|accounting network|"
+    r"research laboratory|research institution|cancer treatment|organization|"
+    r"organisation|political party|upper house|lower house|legislature|parliament|"
+    r"newspaper|magazine|television series|television network|television channel|"
+    r"news agency|media franchise|airline|microarchitecture|nameplate|vehicle|"
+    r"automobile|cheese|food|dish|drink|brand|product|software|video game|"
+    r"sports team|football club|military|treaty)"
+    r"(?:\s+(?:in|of|that|which|located|situated|based|headquartered|with|for|from|"
+    r"on|at|to|by|owned|developed|produced|created|published|founded|established|"
+    r"consisting|comprising|bordering|primarily|mainly|originally|formerly|used|"
+    r"appearing|composed|representing)|[,.;:\(\u2014\u2013\-]|$)",
+    re.IGNORECASE,
+)
+_HUMAN_BIO_MARKER_RE = re.compile(
+    r"\b(?:born\b|died\b|\d{4}\s*[\u2013\u2014\-]\s*\d{4}|"
+    r"(?:is|was)\s+(?:a|an)\s+[a-z\-\s]{0,40}"
+    r"(?:politician|diplomat|lawyer|attorney|judge|jurist|prosecutor|"
+    r"businessman|businesswoman|executive|entrepreneur|journalist|reporter|"
+    r"author|writer|novelist|poet|screenwriter|filmmaker|director|producer|"
+    r"actor|actress|singer|songwriter|musician|composer|comedian|host|presenter|"
+    r"designer|athlete|footballer|player|coach|scientist|professor|scholar|"
+    r"historian|economist|philosopher|physician|surgeon|doctor|engineer|"
+    r"architect|painter|sculptor|chef|model|general|admiral|officer|soldier|"
+    r"pilot|astronaut|activist|philanthropist|cleric|priest|bishop|archbishop|"
+    r"cardinal|pope|monarch|king|queen|prince|princess|emperor|president|"
+    r"prime minister|minister|senator|governor|mayor|legislator|representative))\b",
+    re.IGNORECASE,
+)
+
+
+def is_non_human_wikipedia_extract(extract: str | None) -> bool:
+    """Return True if a Wikipedia lead extract clearly describes a non-human entity."""
+    if not extract:
+        return False
+    head = extract[:420]
+    if _HUMAN_BIO_MARKER_RE.search(head):
+        return False
+    return bool(_NON_HUMAN_EXTRACT_RE.search(head))
+
 
 _COUNTRY_NAMES_NORM: frozenset[str] = frozenset(
     re.sub(r"[^a-z0-9]+", " ", c.name.lower()).strip() for c in COUNTRIES
@@ -248,8 +410,9 @@ class GdeltFetchResult:
 
 
 def normalize_entity_name(name: str) -> str:
-    """Fold diacritics, punctuation, and whitespace for cross-source name matching."""
-    nfkd = unicodedata.normalize("NFKD", name)
+    """Fold diacritics (including Polish ł/Ł, ß, ø, æ), punctuation, and whitespace."""
+    translit = name.translate(_LATIN_TRANSLIT)
+    nfkd = unicodedata.normalize("NFKD", translit)
     ascii_str = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
     cleaned = re.sub(r"[^a-z0-9]+", " ", ascii_str.lower()).strip()
     return cleaned
@@ -353,11 +516,11 @@ def _parse_v2_names(
             continue
         if is_person:
             norm_words = norm.split()
-            # Reject leading articles ("A Christmas Carol", "The New York"), digits,
-            # country names, repeated words ("A Boris A Boris"), and non-person keywords.
+            # Reject leading English/foreign articles ("A Christmas Carol", "Los Estados Unidos"),
+            # digits, country names, repeated words, and non-person keywords.
             if (
                 len(norm_words) < 2
-                or norm_words[0] in {"a", "an", "the"}
+                or norm_words[0] in _LEADING_NON_PERSON_ARTICLES
                 or any(ch.isdigit() for ch in norm)
                 or len(set(norm_words)) < len(norm_words)
                 or norm in _COUNTRY_NAMES_NORM
@@ -1406,12 +1569,23 @@ async def enrich_gdelt_dataset_bios(
     now = fetched_at or datetime.now(UTC)
     ingest_date = now.date()
 
+    rejected_person_ids: set[str] = set()
     updated_entities: list[dict[str, object]] = []
     new_source_rows: list[dict[str, object]] = []
     for row in dataset.entities.to_dicts():
         etype = str(row["entity_type"])
         name = str(row["name"])
         desc = row.get("description")
+        ext_id = str(row.get("external_id") or "")
+        if (
+            etype == "person"
+            and ext_id.startswith("gdelt_person:")
+            and name in valid_bios
+            and is_non_human_wikipedia_extract(valid_bios[name].extract)
+        ):
+            # Wikipedia proved this GDELT NER candidate is a country/place/org/product, not a person
+            rejected_person_ids.add(str(row["id"]))
+            continue
         if (
             etype in ("person", "organization")
             and (desc is None or not str(desc).strip())
@@ -1438,20 +1612,43 @@ async def enrich_gdelt_dataset_bios(
             )
         updated_entities.append(row)
 
-    entities_df = pl.DataFrame(updated_entities, schema=ENTITY_SCHEMA)
+    entities_df = (
+        pl.DataFrame(updated_entities, schema=ENTITY_SCHEMA)
+        if updated_entities
+        else empty_frame(ENTITY_SCHEMA)
+    )
+    connections_df = dataset.connections
+    sources_df = dataset.sources
+    catalog_df = dataset.catalog
+    if rejected_person_ids:
+        rejected_list = list(rejected_person_ids)
+        if connections_df.height > 0:
+            dropped_conn_ids = connections_df.filter(
+                pl.col("source_id").is_in(rejected_list)
+                | pl.col("target_id").is_in(rejected_list)
+            )["id"].to_list()
+            connections_df = connections_df.filter(
+                ~pl.col("source_id").is_in(rejected_list)
+                & ~pl.col("target_id").is_in(rejected_list)
+            )
+        else:
+            dropped_conn_ids = []
+        drop_src_targets = rejected_list + dropped_conn_ids
+        if sources_df.height > 0 and drop_src_targets:
+            sources_df = sources_df.filter(~pl.col("target_id").is_in(drop_src_targets))
+        if catalog_df.height > 0:
+            catalog_df = catalog_df.filter(~pl.col("entity_id").is_in(rejected_list))
     if new_source_rows:
         added_sources = pl.DataFrame(new_source_rows, schema=SOURCE_SCHEMA)
         sources_df = (
-            pl.concat([dataset.sources, added_sources], how="vertical")
+            pl.concat([sources_df, added_sources], how="vertical")
             .sort("fetched_at")
             .unique(subset=["id"], keep="last")
         )
-    else:
-        sources_df = dataset.sources
 
     return TransformedDataset(
         entities=entities_df,
-        connections=dataset.connections,
+        connections=connections_df,
         sources=sources_df,
-        catalog=dataset.catalog,
+        catalog=catalog_df,
     )

@@ -9,7 +9,7 @@ from app.api._entity_crud import (
     SortOrder,
     create_typed_entity,
     delete_typed_entity,
-    get_typed_entity,
+    get_typed_entity_detail,
     list_entity_connections_paginated,
     list_typed_entities,
     update_typed_entity,
@@ -71,9 +71,20 @@ async def read_events(
 
 @router.get("/{event_id}", response_model=EventRead)
 async def read_event(
-    event_id: uuid.UUID, session: Annotated[AsyncSession, Depends(get_session)]
+    event_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    include_sources: Annotated[
+        bool, Query(description="Include clickable provenance source links")
+    ] = False,
 ):
-    return await get_typed_entity(session, EntityType.event, event_id, "Event")
+    return await get_typed_entity_detail(
+        session,
+        EntityType.event,
+        event_id,
+        EventRead,
+        "Event",
+        include_sources=include_sources,
+    )
 
 
 @router.get(

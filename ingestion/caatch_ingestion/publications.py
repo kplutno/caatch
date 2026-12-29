@@ -59,6 +59,67 @@ _TRACKING_PARAMS: frozenset[str] = frozenset(
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
+_LATIN_TRANSLIT = str.maketrans(
+    {
+        "ł": "l",
+        "Ł": "L",
+        "ß": "ss",
+        "ø": "o",
+        "Ø": "O",
+        "æ": "ae",
+        "Æ": "AE",
+        "œ": "oe",
+        "Œ": "OE",
+        "đ": "d",
+        "Đ": "D",
+        "ð": "d",
+        "Ð": "D",
+        "þ": "th",
+        "Þ": "TH",
+    }
+)
+
+PUBLISHER_COUNTRIES: dict[str, tuple[str, str]] = {
+    "PAP": ("PL", "Poland"),
+    "TVN24": ("PL", "Poland"),
+    "Onet": ("PL", "Poland"),
+    "Rzeczpospolita": ("PL", "Poland"),
+    "Gazeta Wyborcza": ("PL", "Poland"),
+    "Polsat News": ("PL", "Poland"),
+    "RMF24": ("PL", "Poland"),
+    "Interia": ("PL", "Poland"),
+    "OKO.press": ("PL", "Poland"),
+    "wPolityce.pl": ("PL", "Poland"),
+    "Do Rzeczy": ("PL", "Poland"),
+    "Niezależna.pl": ("PL", "Poland"),
+    "TVP Info": ("PL", "Poland"),
+    "Gazeta.pl": ("PL", "Poland"),
+    "Notes from Poland": ("PL", "Poland"),
+    "Sejm RP": ("PL", "Poland"),
+    "Deutsche Welle": ("DE", "Germany"),
+    "France 24": ("FR", "France"),
+    "BBC": ("GB", "United Kingdom"),
+    "The Guardian": ("GB", "United Kingdom"),
+    "Financial Times": ("GB", "United Kingdom"),
+    "The New York Times": ("US", "United States"),
+    "The Washington Post": ("US", "United States"),
+    "The Wall Street Journal": ("US", "United States"),
+    "CNN": ("US", "United States"),
+    "Fox News": ("US", "United States"),
+    "The Kyiv Independent": ("UA", "Ukraine"),
+}
+
+
+def _fold_latin_text(raw: str) -> str:
+    """Fold diacritics (including Polish ł/Ł, ß, ø, æ) into lowercase ASCII words."""
+    translit = raw.translate(_LATIN_TRANSLIT)
+    folded = (
+        unicodedata.normalize("NFKD", translit)
+        .encode("ascii", "ignore")
+        .decode("ascii")
+    )
+    return re.sub(r"[^a-z0-9]+", " ", folded.lower()).strip()
+
 
 PUBLISHER_NAMES: dict[str, str] = {
     "reuters.com": "Reuters",
@@ -532,11 +593,13 @@ async def fetch_rss_publications(
     engine = PublicationEngine(fetched_at=fetched_at)
 
     # Inverted 4-char prefix bucket index for O(article_tokens) matching across 100k+ entities
-    # while supporting Polish/Slavic inflection stems (e.g. "Jarosława Kaczyńskiego").
+    # while supporting Polish/Slavic inflection stems (e.g. "Jarosława Kaczyńskiego",
+    # "Władysława Kosiniaka-Kamysza", "Rafała Trzaskowskiego").
     prefix_buckets: dict[
         str, list[tuple[str, str | None, re.Pattern[str] | None, str, str]]
     ] = {}
-    for (etype, norm_name), eid in (known_by_name or {}).items():
+    for (etype, raw_norm), eid in (known_by_name or {}).items():
+        norm_name = _fold_latin_text(raw_norm)
         if etype in {"person", "organization", "event"} and len(norm_name) >= 6:
             if etype == "person" and " " not in norm_name:
                 continue
@@ -546,12 +609,18 @@ async def fetch_rss_publications(
             bucket_key = parts[0][:4]
             last_stem: str | None = None
             stem_re: re.Pattern[str] | None = None
-            if etype == "person" and len(parts) == 2 and len(parts[1]) >= 6:
+            if etype == "person" and len(parts) in (2, 3) and len(parts[-1]) >= 5:
                 first_stem = parts[0][: max(4, len(parts[0]) - 2)]
-                last_stem = parts[1][: max(5, len(parts[1]) - 2)]
-                stem_re = re.compile(
-                    rf"\b{re.escape(first_stem)}[a-z]{{0,5}}\s+{re.escape(last_stem)}[a-z]{{0,6}}\b"
-                )
+                last_stem = parts[-1][: max(5, len(parts[-1]) - 2)]
+                if len(parts) == 2:
+                    stem_re = re.compile(
+                        rf"\b{re.escape(first_stem)}[a-z]{{0,5}}\s+{re.escape(last_stem)}[a-z]{{0,6}}\b"
+                    )
+                else:
+                    mid_stem = parts[1][: max(4, len(parts[1]) - 2)]
+                    stem_re = re.compile(
+                        rf"\b{re.escape(first_stem)}[a-z]{{0,5}}\s+{re.escape(mid_stem)}[a-z]{{0,5}}\s+{re.escape(last_stem)}[a-z]{{0,6}}\b"
+                    )
             prefix_buckets.setdefault(bucket_key, []).append(
                 (norm_name, last_stem, stem_re, eid, etype)
             )
@@ -583,6 +652,7 @@ async def fetch_rss_publications(
 
         for items in feed_batches:
             for item in items:
+                pub_geo = PUBLISHER_COUNTRIES.get(item.publisher)
                 pub_id = engine.register_publication(
                     url=item.url,
                     title=item.title,
@@ -591,17 +661,14 @@ async def fetch_rss_publications(
                     description=item.description,
                     publisher=item.publisher,
                     source_name="rss_feed",
+                    country_code=pub_geo[0] if pub_geo else None,
+                    country_name=pub_geo[1] if pub_geo else None,
                 )
                 if not pub_id:
                     continue
 
                 raw_text = f"{item.title} {item.description or ''}"
-                folded = (
-                    unicodedata.normalize("NFKD", raw_text)
-                    .encode("ascii", "ignore")
-                    .decode("ascii")
-                )
-                haystack = re.sub(r"[^a-z0-9]+", " ", folded.lower())
+                haystack = _fold_latin_text(raw_text)
                 haystack_padded = f" {haystack} "
                 article_prefixes = {
                     tok[:4] for tok in haystack.split() if len(tok) >= 4

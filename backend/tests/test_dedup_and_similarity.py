@@ -502,3 +502,87 @@ async def test_dedup_across_events_orgs_places_and_publications(client: AsyncCli
     assert (
         await client.get(f"/api/publications/{pub_other_outlet['id']}")
     ).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_dedup_repairs_multilingual_non_persons_and_merges_polish_l_variants(
+    client: AsyncClient,
+):
+    """Estados Unidos & non-human bios are repaired; Polish ł/Ł variants merge cleanly."""
+    us_place = (
+        await client.post(
+            "/api/places",
+            json={"name": "United States", "external_id": "Q30", "country_code": "US"},
+        )
+    ).json()
+    bad_country = (
+        await client.post(
+            "/api/persons",
+            json={
+                "name": "Estados Unidos",
+                "external_id": "gdelt_person:estados unidos",
+                "description": "The United States of America is a country primarily located in North America.",
+            },
+        )
+    ).json()
+    bad_company = (
+        await client.post(
+            "/api/persons",
+            json={
+                "name": "Acme Ventures",
+                "external_id": "gdelt_person:acme ventures",
+                "description": "Acme Ventures is an American privately-held venture capital firm.",
+            },
+        )
+    ).json()
+    ev = (
+        await client.post(
+            "/api/events",
+            json={"name": "Trade Policy Announcement", "country_code": "US"},
+        )
+    ).json()
+    await client.post(
+        "/api/connections",
+        json={
+            "source_id": bad_country["id"],
+            "target_id": ev["id"],
+            "label": "ATTENDED",
+        },
+    )
+
+    p_pl = (
+        await client.post(
+            "/api/persons",
+            json={
+                "name": "Radosław Sikorski",
+                "external_id": "Q58085",
+                "country_code": "PL",
+                "occurred_at": "1963-02-23T00:00:00",
+            },
+        )
+    ).json()
+    p_ascii = (
+        await client.post(
+            "/api/persons",
+            json={
+                "name": "Radoslaw Sikorski",
+                "external_id": "gdelt_person:radoslaw sikorski",
+                "country_code": "PL",
+            },
+        )
+    ).json()
+    assert p_pl["id"] != p_ascii["id"]
+
+    dedup = await client.post("/api/system/deduplicate?entity_type=person")
+    assert dedup.status_code == 200
+    stats = dedup.json()
+    assert stats["misclassified_repaired"] >= 2
+    assert stats["entities_merged"] >= 1
+
+    assert (await client.get(f"/api/persons/{bad_country['id']}")).status_code == 404
+    assert (await client.get(f"/api/persons/{bad_company['id']}")).status_code == 404
+    assert (await client.get(f"/api/places/{us_place['id']}")).status_code == 200
+
+    sikorskis = (await client.get("/api/persons?search=Sikorski")).json()["items"]
+    assert len(sikorskis) == 1
+    assert sikorskis[0]["external_id"] == "Q58085"

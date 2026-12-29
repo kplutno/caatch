@@ -24,31 +24,59 @@ from app.models.connection import Connection
 from app.models.entity import Entity, EntityType
 from app.models.resilience import EntityAlias
 from app.models.source import SourceReference
+from app.services.enrichment_pipeline import is_non_human_description
 from app.services.publication_engine import canonicalize_publication_url
 from app.services.weight_pipeline import run_link_weight_pipeline
 
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_LATIN_TRANSLIT = str.maketrans(
+    {
+        "ł": "l",
+        "Ł": "L",
+        "ß": "ss",
+        "ø": "o",
+        "Ø": "O",
+        "æ": "ae",
+        "Æ": "AE",
+        "œ": "oe",
+        "Œ": "OE",
+        "đ": "d",
+        "Đ": "D",
+        "ð": "d",
+        "Ð": "D",
+        "þ": "th",
+        "Þ": "TH",
+    }
+)
 _PERSON_TITLES: frozenset[str] = frozenset(
     {
         "president",
+        "prezydent",
         "prime",
+        "premier",
         "minister",
+        "marszalek",
+        "posel",
         "senator",
         "rep",
         "representative",
         "governor",
         "gov",
         "chancellor",
+        "justice",
         "king",
         "queen",
         "prince",
         "princess",
         "lord",
+        "lady",
         "sir",
         "dr",
         "mr",
         "mrs",
         "ms",
+        "pan",
+        "pani",
         "prof",
         "gen",
         "general",
@@ -107,11 +135,23 @@ _PLACE_ALIASES: dict[str, str] = {
     "washington d c": "washington",
     "washington dc": "washington",
     "united states of america": "united states",
+    "estados unidos": "united states",
+    "los estados unidos": "united states",
+    "etats unis": "united states",
+    "vereinigte staaten": "united states",
+    "stany zjednoczone": "united states",
+    "stati uniti": "united states",
     "u s": "united states",
     "u s a": "united states",
     "usa": "united states",
     "uk": "united kingdom",
     "great britain": "united kingdom",
+    "reino unido": "united kingdom",
+    "royaume uni": "united kingdom",
+    "wielka brytania": "united kingdom",
+    "regno unito": "united kingdom",
+    "rzeczpospolita polska": "poland",
+    "polska": "poland",
     "czech republic": "czechia",
 }
 
@@ -119,6 +159,8 @@ _PLACE_ALIASES: dict[str, str] = {
 _NON_PERSON_EXACT: frozenset[str] = frozenset(
     {
         "los angeles",
+        "los angele",
+        "los cabos",
         "las vegas",
         "san francisco",
         "san diego",
@@ -135,6 +177,21 @@ _NON_PERSON_EXACT: frozenset[str] = frozenset(
         "west virginia",
         "rhode island",
         "el paso",
+        "el cajon",
+        "el capitan",
+        "el nino",
+        "el pais",
+        "el pa",
+        "el espa",
+        "le figaro",
+        "le monde",
+        "le labo",
+        "la nacion",
+        "der spiegel",
+        "die welt",
+        "die zeit",
+        "ciudad ju",
+        "ciudad juarez",
         "fort worth",
         "kansas city",
         "salt lake",
@@ -153,6 +210,19 @@ _NON_PERSON_EXACT: frozenset[str] = frozenset(
         "united states",
         "united kingdom",
         "great britain",
+        "estados unidos",
+        "los estados unidos",
+        "reino unido",
+        "paises bajos",
+        "arabia saudita",
+        "nueva zelanda",
+        "union europea",
+        "etats unis",
+        "royaume uni",
+        "stany zjednoczone",
+        "wielka brytania",
+        "unia europejska",
+        "rzeczpospolita polska",
         "white house",
         "wall street",
         "capitol hill",
@@ -171,6 +241,21 @@ _NON_PERSON_EXACT: frozenset[str] = frozenset(
         "north sea",
         "mediterranean sea",
         "persian gulf",
+        "virgin atlantic",
+        "norse atlantic",
+        "tradepoint atlantic",
+        "andreessen horowitz",
+        "google deepmind",
+        "nvidia blackwell",
+        "rajya sabha",
+        "lok sabha",
+        "buckfast abbey",
+        "parmigiano reggiano",
+        "chrysler pacifica",
+        "baker tilly",
+        "sloan kettering",
+        "bloomberg businessweek",
+        "putin kremlin",
     }
 )
 _NON_PERSON_KEYWORDS: frozenset[str] = frozenset(
@@ -181,6 +266,7 @@ _NON_PERSON_KEYWORDS: frozenset[str] = frozenset(
         "lake",
         "bay",
         "gulf",
+        "canal",
         "island",
         "islands",
         "mountain",
@@ -190,17 +276,37 @@ _NON_PERSON_KEYWORDS: frozenset[str] = frozenset(
         "province",
         "voivodeship",
         "district",
+        "ciudad",
+        "estados",
+        "unidos",
+        "unido",
+        "reino",
+        "republica",
+        "paises",
         "airport",
+        "castle",
+        "abbey",
+        "palace",
+        "cathedral",
+        "monastery",
+        "kremlin",
         "university",
         "college",
         "hospital",
         "ministry",
+        "ministerio",
+        "gobierno",
         "department",
         "commission",
         "council",
         "parliament",
+        "parlamento",
         "congress",
+        "congreso",
         "senate",
+        "senado",
+        "sejm",
+        "sabha",
         "court",
         "police",
         "party",
@@ -210,24 +316,39 @@ _NON_PERSON_KEYWORDS: frozenset[str] = frozenset(
         "foundation",
         "institute",
         "corporation",
+        "airlines",
+        "airways",
+        "ventures",
         "times",
         "herald",
         "tribune",
         "journal",
         "news",
         "press",
+        "businessweek",
+        "wikimedia",
+        "commons",
+        "deepmind",
+        "atlantic",
+        "pacific",
     }
+)
+_LEADING_NON_PERSON_ARTICLES: frozenset[str] = frozenset(
+    {"a", "an", "the", "los", "las", "les", "der", "die", "das", "het", "gli"}
 )
 
 
 def is_junk_person_name(name: str, external_id: str | None = None) -> bool:
-    """Return True if a person name is an obvious NER artifact (articles, digits, stutters)."""
+    """Return True if a person name is an obvious NER artifact (articles, digits, stutters, non-persons)."""
     if external_id and external_id.startswith("Q") and external_id[1:].isdigit():
         return False
-    raw_words = re.sub(r"[^a-z0-9]+", " ", name.lower()).split()
+    folded = name.translate(_LATIN_TRANSLIT)
+    nfkd = unicodedata.normalize("NFKD", folded)
+    ascii_str = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    raw_words = re.sub(r"[^a-z0-9]+", " ", ascii_str.lower()).split()
     if not raw_words or len(raw_words) < 2:
         return True
-    if raw_words[0] in {"a", "an", "the"}:
+    if raw_words[0] in _LEADING_NON_PERSON_ARTICLES:
         return True
     if any(ch.isdigit() for ch in name):
         return True
@@ -235,7 +356,11 @@ def is_junk_person_name(name: str, external_id: str | None = None) -> bool:
         return True
     norm = normalize_name(name, entity_type=EntityType.place.value)
     words = norm.split()
-    return norm in _NON_PERSON_EXACT or any(w in _NON_PERSON_KEYWORDS for w in words)
+    return (
+        norm in _NON_PERSON_EXACT
+        or any(w in _NON_PERSON_KEYWORDS for w in words)
+        or any(w in _NON_PERSON_KEYWORDS for w in raw_words)
+    )
 
 
 @dataclass(frozen=True)
@@ -295,8 +420,9 @@ _PLACE_PREFIXES: tuple[str, ...] = (
 
 
 def normalize_name(name: str, *, entity_type: str = "") -> str:
-    """Fold diacritics, punctuation, and optional titles/aliases into a canonical form."""
-    nfkd = unicodedata.normalize("NFKD", name)
+    """Fold diacritics (including Polish ł/Ł, ß, ø, æ), punctuation, and titles/aliases."""
+    translit = name.translate(_LATIN_TRANSLIT)
+    nfkd = unicodedata.normalize("NFKD", translit)
     ascii_str = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
     cleaned = _NON_ALNUM_RE.sub(" ", ascii_str.lower()).strip()
     if not cleaned:
@@ -744,6 +870,8 @@ async def _merge_cluster(
             winner.source_updated_at = loser.source_updated_at
         if not winner.external_id and loser.external_id:
             winner.external_id = loser.external_id
+        if loser.is_fictional and not winner.is_fictional:
+            winner.is_fictional = True
     session.add(winner)
 
     # 2. Relink connections and eliminate self-loops or identical duplicate edges
@@ -900,7 +1028,10 @@ async def _repair_misclassified_gdelt_persons(
         is_known_place = norm in place_by_norm
         is_known_org = norm in org_norms
         is_non_person_pattern = is_junk_person_name(p.name, p.external_id)
-        if not (is_known_place or is_known_org or is_non_person_pattern):
+        is_non_human_bio = is_non_human_description(p.description)
+        if not (
+            is_known_place or is_known_org or is_non_person_pattern or is_non_human_bio
+        ):
             continue
 
         canonical_place = place_by_norm.get(norm)
@@ -954,6 +1085,8 @@ async def _repair_misclassified_gdelt_persons(
                     seen_loc_sources.add(other_id)
                     c.source_id = other_id
                     c.target_id = canonical_place.id
+                    c.source_type = EntityType.event.value
+                    c.target_type = EntityType.place.value
                     c.label = "LOCATED_IN"  # type: ignore[assignment]
                     c.description = "Event location"
                     c.weight_updated_at = None
@@ -963,6 +1096,16 @@ async def _repair_misclassified_gdelt_persons(
                     await session.delete(c)
                     stats.connections_deduped += 1
             repaired_targets.append(canonical_place.id)
+            existing_alias = await session.get(EntityAlias, p.id)
+            if existing_alias is None:
+                session.add(
+                    EntityAlias(
+                        alias_id=p.id,
+                        canonical_id=canonical_place.id,
+                        entity_type=EntityType.place.value,
+                        reason="misclassified_person",
+                    )
+                )
         else:
             for c in p_conns:
                 await session.delete(c)
