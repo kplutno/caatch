@@ -195,26 +195,119 @@ export function getEntityDetailHref(
   }
 }
 
+const DOMAIN_OUTLET_NAMES: Record<string, string> = {
+  'onet.pl': 'Onet',
+  'tvn24.pl': 'TVN24',
+  'rp.pl': 'Rzeczpospolita',
+  'wyborcza.pl': 'Gazeta Wyborcza',
+  'polsatnews.pl': 'Polsat News',
+  'rmf24.pl': 'RMF24',
+  'interia.pl': 'Interia',
+  'oko.press': 'OKO.press',
+  'wp.pl': 'Wirtualna Polska',
+  'gazeta.pl': 'Gazeta.pl',
+  'pap.pl': 'PAP',
+  'tvp.info': 'TVP Info',
+  'wpolityce.pl': 'wPolityce.pl',
+  'dorzeczy.pl': 'Do Rzeczy',
+  'niezalezna.pl': 'Niezależna.pl',
+  'wprost.pl': 'Wprost',
+  'bankier.pl': 'Bankier.pl',
+  'money.pl': 'Money.pl',
+  'notesfrompoland.com': 'Notes from Poland',
+  'reuters.com': 'Reuters',
+  'apnews.com': 'Associated Press',
+  'bbc.com': 'BBC',
+  'bbc.co.uk': 'BBC',
+  'theguardian.com': 'The Guardian',
+  'ft.com': 'Financial Times',
+  'politico.eu': 'Politico Europe',
+  'euractiv.com': 'Euractiv',
+  'euronews.com': 'Euronews',
+  'dw.com': 'Deutsche Welle',
+  'tagesschau.de': 'Tagesschau',
+  'spiegel.de': 'Der Spiegel',
+  'zeit.de': 'Die Zeit',
+  'faz.net': 'FAZ',
+  'lemonde.fr': 'Le Monde',
+  'lefigaro.fr': 'Le Figaro',
+  'france24.com': 'France 24',
+  'elpais.com': 'El País',
+  'elmundo.es': 'El Mundo',
+  'repubblica.it': 'La Repubblica',
+  'corriere.it': 'Corriere della Sera',
+  'ansa.it': 'ANSA',
+  'pravda.com.ua': 'Ukrainska Pravda',
+  'ukrinform.net': 'Ukrinform',
+  'kyivindependent.com': 'The Kyiv Independent',
+};
+
+function extractOutletFromUrl(url?: string | null): string | null {
+  if (!url) return null;
+  try {
+    let host = new URL(url).hostname.toLowerCase();
+    for (const prefix of ['www.', 'm.', 'mobile.', 'amp.', 'wiadomosci.', 'wydarzenia.']) {
+      if (host.startsWith(prefix)) {
+        host = host.slice(prefix.length);
+      }
+    }
+    if (!host) return null;
+    if (DOMAIN_OUTLET_NAMES[host]) return DOMAIN_OUTLET_NAMES[host];
+    const parts = host.split('.');
+    if (parts.length >= 2) {
+      const root2 = parts.slice(-2).join('.');
+      if (DOMAIN_OUTLET_NAMES[root2]) return DOMAIN_OUTLET_NAMES[root2];
+    }
+    if (parts.length >= 3) {
+      const root3 = parts.slice(-3).join('.');
+      if (DOMAIN_OUTLET_NAMES[root3]) return DOMAIN_OUTLET_NAMES[root3];
+    }
+    return host;
+  } catch {
+    return null;
+  }
+}
+
 export function formatSourceLabel(
   sourceName: string,
-  title?: string | null
+  title?: string | null,
+  url?: string | null
 ): string {
-  switch (sourceName.toLowerCase()) {
+  const key = sourceName.toLowerCase().trim();
+  switch (key) {
     case 'wikipedia':
       return 'Wikipedia';
     case 'wikidata':
       return 'Wikidata';
     case 'wikidata_reference':
-      return 'Reference';
+      return extractOutletFromUrl(url) || 'Reference';
     case 'sejm_rp':
       return 'Sejm RP';
-    case 'gdelt_news':
-      if (title && title.includes(':')) {
-        return title.split(':', 1)[0].trim() || 'News';
+    case 'wiki_current_events': {
+      const fromUrl = extractOutletFromUrl(url);
+      if (fromUrl && !fromUrl.includes('wikipedia.org')) {
+        return fromUrl;
       }
-      return 'News';
+      return 'Wikipedia Current Events';
+    }
+    case 'gdelt_news':
+    case 'rss_feed': {
+      if (title && title.includes(':')) {
+        const prefix = title.split(':', 1)[0].trim();
+        if (
+          prefix &&
+          prefix.length <= 40 &&
+          !['rss', 'rss_feed', 'news', 'gdelt_news'].includes(
+            prefix.toLowerCase()
+          )
+        ) {
+          return prefix;
+        }
+      }
+      return extractOutletFromUrl(url) || 'News';
+    }
     default:
-      return sourceName;
+      return extractOutletFromUrl(url) || sourceName;
   }
 }
 

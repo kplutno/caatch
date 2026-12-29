@@ -400,7 +400,8 @@ function EventDetailContent() {
                     const pubDate = formatFullDate(src.published_at);
                     const sourceLabel = formatSourceLabel(
                       src.source_name,
-                      src.title
+                      src.title,
+                      src.url
                     );
                     const meta = [sourceLabel, pubDate]
                       .filter(Boolean)

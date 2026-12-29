@@ -520,7 +520,8 @@ function PersonDetailContent() {
                                   <span>
                                     {formatSourceLabel(
                                       src.source_name,
-                                      src.title
+                                      src.title,
+                                      src.url
                                     )}
                                   </span>
                                   {srcPub && (
