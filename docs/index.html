@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>catch — Product &amp; Business Logic Guide</title>
+    <title>catch — Documentation</title>
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
@@ -15,414 +15,336 @@
           <span class="brand-sub">Documentation</span>
         </div>
         <nav class="topbar-links" aria-label="Primary links">
-          <a href="#user-value">User Value</a>
+          <a href="#overview">Overview</a>
           <a href="#data-model">Data Model</a>
-          <a href="#business-logic">Business Logic</a>
+          <a href="#ingestion">Ingestion</a>
           <a href="#scoring">Scoring</a>
           <a href="#governance">Governance</a>
-          <a href="https://github.com/kplutno/caatch" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+          <a href="https://github.com/kplutno/caatch" target="_blank" rel="noopener noreferrer">GitHub</a>
         </nav>
       </div>
     </header>
 
     <div class="layout">
-      <aside class="sidebar" aria-label="Documentation sections">
+      <aside class="sidebar" aria-label="Table of contents">
         <p class="nav-heading">Contents</p>
         <ul class="nav-list">
-          <li><a href="#user-value">1. User Value (TL;DR)</a></li>
+          <li><a href="#overview">1. Overview &amp; User Value</a></li>
           <li><a href="#data-model">2. Data Model</a></li>
-          <li><a href="#business-logic">3. Ingestion &amp; Linking</a></li>
+          <li><a href="#ingestion">3. Ingestion &amp; Linking</a></li>
           <li><a href="#scoring">4. Freshness &amp; Ranking</a></li>
           <li><a href="#governance">5. Objectivity &amp; Review</a></li>
-          <li><a href="#overview-diagram">6. End-to-End Flow</a></li>
+          <li><a href="#architecture">6. System Flow</a></li>
         </ul>
       </aside>
 
       <main class="content">
-        <!-- 1. USER VALUE / TL;DR -->
-        <section id="user-value" class="hero">
-          <span class="hero-tag">Open Public-Affairs Graph</span>
-          <h1>Follow who is doing what — backed by primary sources</h1>
+        <!-- 1. OVERVIEW -->
+        <section id="overview" class="intro">
+          <h1>How catch works</h1>
           <p>
             <strong>catch</strong> turns fragmented news and parliamentary records into a clean, navigable timeline of
             public figures, events, organizations, places, and press coverage across Poland, Europe, and the world.
           </p>
-
-          <div class="tldr-box">
-            <strong>TL;DR:</strong> Pick a region or search a person → see their bio and freshest real-world events →
-            click any event, publication, organization, or place to inspect connected entities and verify the original
-            reporting directly.
-          </div>
-
-          <div class="concept-grid">
-            <div class="concept-card">
-              <strong>Zero Unverified Claims</strong>
-              <p>Every event and relationship links straight back to the original articles or official records.</p>
-            </div>
-            <div class="concept-card">
-              <strong>Europe-First Coverage</strong>
-              <p>Balances native-language European and Polish press alongside English feeds so local news leads.</p>
-            </div>
-            <div class="concept-card">
-              <strong>Signal Over Syndication</strong>
-              <p>Rewards independent corroboration, outlet reliability, and breaking spikes over wire reprints.</p>
-            </div>
-            <div class="concept-card">
-              <strong>Humans Own Judgment Calls</strong>
-              <p>Automation handles scale; moderators lock biographies, outlet ratings, and ambiguous identities.</p>
-            </div>
-          </div>
+          <p>
+            <strong>Core user flow:</strong> choose a region or search a person to see their biography and freshest
+            events, then click any event, publication, organization, or place to inspect connected records and open the
+            original reporting directly.
+          </p>
+          <ul>
+            <li><strong>Primary sources first:</strong> every event and relationship links back to original articles or official records.</li>
+            <li><strong>Europe-first balance:</strong> native-language European and Polish press are ingested alongside English feeds so regional news leads.</li>
+            <li><strong>Signal over volume:</strong> ranking rewards independent corroboration, outlet reliability, and breaking spikes over wire reprints.</li>
+            <li><strong>Human control:</strong> automation handles scale, while moderators lock biographies, media ratings, and ambiguous identities.</li>
+          </ul>
         </section>
 
         <!-- 2. DATA MODEL -->
         <section id="data-model" class="section">
           <h2>2. Data Model</h2>
           <p>
-            Everything in catch is modeled as a strict typed graph with five entity types, four allowed relationship
-            labels, and immutable provenance metadata.
+            All information is stored in a typed graph made of five entity types, four allowed relationship labels, and
+            three supporting tables for provenance, outlet ratings, and duplicate redirects.
           </p>
 
-          <div class="diagram-card">
-            <svg viewBox="0 0 760 275" role="img" aria-label="Typed entity-relationship graph showing Publication, Person, Event, Place, and Organization">
+          <div class="diagram-wrap">
+            <svg viewBox="0 0 720 265" role="img" aria-label="Entity relationship diagram of Publication, Person, Event, Place, and Organization">
               <defs>
-                <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#8a8780" />
-                </marker>
-                <marker id="arrow-accent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#e54d2e" />
+                <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#6b6965" />
                 </marker>
               </defs>
 
-              <!-- Publication (Top Center) -->
-              <rect x="285" y="12" width="190" height="46" rx="8" fill="#fff5f2" stroke="#f2c6bc" stroke-width="1.5" />
-              <text x="380" y="32" text-anchor="middle" font-size="13" font-weight="700" fill="#141413">Publication</text>
-              <text x="380" y="48" text-anchor="middle" font-size="11" fill="#8a8780">article · press release</text>
+              <!-- Publication -->
+              <rect x="275" y="10" width="170" height="44" rx="6" fill="#ffffff" stroke="#181817" stroke-width="1.2" />
+              <text x="360" y="29" text-anchor="middle" font-size="12.5" font-weight="600" fill="#181817">Publication</text>
+              <text x="360" y="45" text-anchor="middle" font-size="10.5" fill="#7c7a74">article / press release</text>
 
               <!-- MENTIONS fan-out -->
-              <path d="M 380 58 L 380 80 M 85 80 L 675 80" stroke="#e54d2e" stroke-width="1.4" fill="none" />
-              <line x1="85" y1="80" x2="85" y2="114" stroke="#e54d2e" stroke-width="1.4" marker-end="url(#arrow-accent)" />
-              <line x1="280" y1="80" x2="280" y2="114" stroke="#e54d2e" stroke-width="1.4" marker-end="url(#arrow-accent)" />
-              <line x1="475" y1="80" x2="475" y2="114" stroke="#e54d2e" stroke-width="1.4" marker-end="url(#arrow-accent)" />
-              <line x1="675" y1="80" x2="675" y2="114" stroke="#e54d2e" stroke-width="1.4" marker-end="url(#arrow-accent)" />
-              <rect x="338" y="69" width="84" height="19" rx="4" fill="#faf9f7" />
-              <text x="380" y="82" text-anchor="middle" font-size="10.5" font-weight="700" fill="#e54d2e">MENTIONS</text>
+              <path d="M 360 54 L 360 76 M 80 76 L 640 76" stroke="#6b6965" stroke-width="1.2" fill="none" />
+              <line x1="80" y1="76" x2="80" y2="108" stroke="#6b6965" stroke-width="1.2" marker-end="url(#arr)" />
+              <line x1="265" y1="76" x2="265" y2="108" stroke="#6b6965" stroke-width="1.2" marker-end="url(#arr)" />
+              <line x1="455" y1="76" x2="455" y2="108" stroke="#6b6965" stroke-width="1.2" marker-end="url(#arr)" />
+              <line x1="640" y1="76" x2="640" y2="108" stroke="#6b6965" stroke-width="1.2" marker-end="url(#arr)" />
+              <rect x="322" y="66" width="76" height="18" fill="#f8f8f6" />
+              <text x="360" y="79" text-anchor="middle" font-size="10" font-weight="600" fill="#575652">MENTIONS</text>
 
-              <!-- Middle Row: Person, Event, Place, Organization -->
-              <rect x="15" y="118" width="140" height="52" rx="8" fill="#ffffff" stroke="#141413" stroke-width="1.5" />
-              <text x="85" y="140" text-anchor="middle" font-size="13" font-weight="700" fill="#141413">Person</text>
-              <text x="85" y="157" text-anchor="middle" font-size="10.5" fill="#8a8780">bio · is_fictional</text>
+              <!-- Middle Row -->
+              <rect x="15" y="112" width="130" height="48" rx="6" fill="#ffffff" stroke="#181817" stroke-width="1.2" />
+              <text x="80" y="133" text-anchor="middle" font-size="12.5" font-weight="600" fill="#181817">Person</text>
+              <text x="80" y="149" text-anchor="middle" font-size="10.5" fill="#7c7a74">bio · is_fictional</text>
 
-              <rect x="215" y="118" width="130" height="52" rx="8" fill="#ffffff" stroke="#d4d1c9" stroke-width="1.5" />
-              <text x="280" y="140" text-anchor="middle" font-size="13" font-weight="700" fill="#141413">Event</text>
-              <text x="280" y="157" text-anchor="middle" font-size="10.5" fill="#8a8780">occurred_at</text>
+              <rect x="205" y="112" width="120" height="48" rx="6" fill="#ffffff" stroke="#9b9891" stroke-width="1.2" />
+              <text x="265" y="133" text-anchor="middle" font-size="12.5" font-weight="600" fill="#181817">Event</text>
+              <text x="265" y="149" text-anchor="middle" font-size="10.5" fill="#7c7a74">occurred_at</text>
 
-              <rect x="415" y="118" width="120" height="52" rx="8" fill="#ffffff" stroke="#d4d1c9" stroke-width="1.5" />
-              <text x="475" y="140" text-anchor="middle" font-size="13" font-weight="700" fill="#141413">Place</text>
-              <text x="475" y="157" text-anchor="middle" font-size="10.5" fill="#8a8780">city · country</text>
+              <rect x="400" y="112" width="110" height="48" rx="6" fill="#ffffff" stroke="#9b9891" stroke-width="1.2" />
+              <text x="455" y="133" text-anchor="middle" font-size="12.5" font-weight="600" fill="#181817">Place</text>
+              <text x="455" y="149" text-anchor="middle" font-size="10.5" fill="#7c7a74">city · country</text>
 
-              <rect x="605" y="118" width="140" height="52" rx="8" fill="#ffffff" stroke="#d4d1c9" stroke-width="1.5" />
-              <text x="675" y="140" text-anchor="middle" font-size="13" font-weight="700" fill="#141413">Organization</text>
-              <text x="675" y="157" text-anchor="middle" font-size="10.5" fill="#8a8780">party · institution</text>
+              <rect x="575" y="112" width="130" height="48" rx="6" fill="#ffffff" stroke="#9b9891" stroke-width="1.2" />
+              <text x="640" y="133" text-anchor="middle" font-size="12.5" font-weight="600" fill="#181817">Organization</text>
+              <text x="640" y="149" text-anchor="middle" font-size="10.5" fill="#7c7a74">party · institution</text>
 
               <!-- Horizontal edges -->
-              <line x1="155" y1="144" x2="211" y2="144" stroke="#8a8780" stroke-width="1.4" marker-end="url(#arrow)" />
-              <text x="183" y="137" text-anchor="middle" font-size="9.5" font-weight="700" fill="#5e5c57">ATTENDED</text>
+              <line x1="145" y1="136" x2="201" y2="136" stroke="#6b6965" stroke-width="1.2" marker-end="url(#arr)" />
+              <text x="173" y="129" text-anchor="middle" font-size="9.5" font-weight="600" fill="#575652">ATTENDED</text>
 
-              <line x1="345" y1="144" x2="411" y2="144" stroke="#8a8780" stroke-width="1.4" marker-end="url(#arrow)" />
-              <text x="378" y="137" text-anchor="middle" font-size="9.5" font-weight="700" fill="#5e5c57">LOCATED_IN</text>
+              <line x1="325" y1="136" x2="396" y2="136" stroke="#6b6965" stroke-width="1.2" marker-end="url(#arr)" />
+              <text x="360" y="129" text-anchor="middle" font-size="9.5" font-weight="600" fill="#575652">LOCATED_IN</text>
 
-              <line x1="605" y1="144" x2="539" y2="144" stroke="#8a8780" stroke-width="1.4" marker-end="url(#arrow)" />
-              <text x="572" y="137" text-anchor="middle" font-size="9.5" font-weight="700" fill="#5e5c57">LOCATED_IN</text>
+              <line x1="575" y1="136" x2="514" y2="136" stroke="#6b6965" stroke-width="1.2" marker-end="url(#arr)" />
+              <text x="545" y="129" text-anchor="middle" font-size="9.5" font-weight="600" fill="#575652">LOCATED_IN</text>
 
-              <!-- Bottom edges: Person -> Place (LOCATED_IN) & Person -> Organization (MEMBER_OF) -->
-              <path d="M 105 170 L 105 212 L 475 212 L 475 174" stroke="#8a8780" stroke-width="1.4" fill="none" marker-end="url(#arrow)" />
-              <rect x="242" y="201" width="84" height="19" rx="4" fill="#faf9f7" />
-              <text x="284" y="214" text-anchor="middle" font-size="10" font-weight="700" fill="#5e5c57">LOCATED_IN</text>
+              <!-- Bottom edges -->
+              <path d="M 100 160 L 100 202 L 455 202 L 455 164" stroke="#6b6965" stroke-width="1.2" fill="none" marker-end="url(#arr)" />
+              <rect x="236" y="192" width="80" height="18" fill="#f8f8f6" />
+              <text x="276" y="205" text-anchor="middle" font-size="9.5" font-weight="600" fill="#575652">LOCATED_IN</text>
 
-              <path d="M 65 170 L 65 252 L 675 252 L 675 174" stroke="#8a8780" stroke-width="1.4" fill="none" marker-end="url(#arrow)" />
-              <rect x="330" y="241" width="84" height="19" rx="4" fill="#faf9f7" />
-              <text x="372" y="254" text-anchor="middle" font-size="10" font-weight="700" fill="#5e5c57">MEMBER_OF</text>
+              <path d="M 60 160 L 60 242 L 640 242 L 640 164" stroke="#6b6965" stroke-width="1.2" fill="none" marker-end="url(#arr)" />
+              <rect x="310" y="232" width="80" height="18" fill="#f8f8f6" />
+              <text x="350" y="245" text-anchor="middle" font-size="9.5" font-weight="600" fill="#575652">MEMBER_OF</text>
             </svg>
-
-            <div class="diagram-notes">
-              <div class="diagram-note">
-                <strong>SourceReference</strong>
-                Clickable source URLs with publish &amp; update timestamps attached to any entity or link.
-              </div>
-              <div class="diagram-note">
-                <strong>MediaOutlet</strong>
-                Factual reliability (<code>0–1</code>) and political leaning (left → right) per news domain.
-              </div>
-              <div class="diagram-note">
-                <strong>EntityAlias</strong>
-                Permanent redirect tombstones so deduplicated entities never reappear on reload.
-              </div>
-            </div>
           </div>
 
-          <h3>Key User-Facing Fields</h3>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Concept</th>
-                  <th>Why It Matters to Users</th>
+                  <th>Model Concept</th>
+                  <th>Purpose</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <td><code>occurred_at</code> vs. <code>published_at</code></td>
-                  <td>Separates <em>when an event happened</em> from <em>when an article was published</em>, so retrospectives never masquerade as breaking news.</td>
+                  <td><strong>SourceReference</strong></td>
+                  <td>Attaches clickable source URLs and original publish/update dates to any entity or edge.</td>
                 </tr>
                 <tr>
-                  <td><code>is_fictional</code></td>
-                  <td>Badges fictional figures (<em>Fiction</em>) and dampens them in default public-affairs ranking while keeping them searchable.</td>
+                  <td><strong>MediaOutlet</strong></td>
+                  <td>Stores factual reliability (0 to 1) and political leaning (left to right) per news domain.</td>
                 </tr>
                 <tr>
-                  <td><code>origin = manual</code> / <code>human_verified</code></td>
-                  <td>Locks human-edited biographies and media ratings so future automated refreshes never overwrite editorial decisions.</td>
+                  <td><strong>EntityAlias</strong></td>
+                  <td>Permanent redirect tombstones so merged duplicates never reappear on future imports.</td>
                 </tr>
                 <tr>
-                  <td>Cross-linked detail views</td>
-                  <td>Every <strong>Person</strong>, <strong>Event</strong>, <strong>Publication</strong>, <strong>Organization</strong>, and <strong>Place</strong> opens its own detail page with category filters and pagination.</td>
+                  <td><strong>Event vs. Article Date</strong></td>
+                  <td>Tracks <code>occurred_at</code> separately from <code>published_at</code> so retrospectives keep their historical date.</td>
+                </tr>
+                <tr>
+                  <td><strong>Fictional &amp; Manual Locks</strong></td>
+                  <td><code>is_fictional</code> badges fictional figures; <code>origin = manual</code> protects human edits from overwrites.</td>
                 </tr>
               </tbody>
             </table>
           </div>
         </section>
 
-        <!-- 3. BUSINESS LOGIC: INGESTION & LINKING -->
-        <section id="business-logic" class="section">
+        <!-- 3. INGESTION & LINKING -->
+        <section id="ingestion" class="section">
           <h2>3. Ingestion &amp; Linking Logic</h2>
           <p>
-            Data enters continuously from official civic sources (parliaments such as Poland's Sejm, structured
-            encyclopedic catalogs) and live journalism (multilingual global streams plus 80+ multi-spectrum Polish and
-            European newsrooms).
+            Data enters continuously from official civic sources (such as Poland's Sejm and encyclopedic catalogs) and
+            live press (multilingual global streams plus 80+ Polish and European newsrooms).
           </p>
-
-          <div class="flow-steps">
-            <div class="flow-step">
-              <span class="flow-step-num">1 · Collect &amp; Balance</span>
-              <strong>Europe-First Intake</strong>
-              <p>
-                Pulls English and translated native-language European news, capping US syndication share so European
-                coverage leads every cycle.
-              </p>
-            </div>
-            <div class="flow-step">
-              <span class="flow-step-num">2 · Sanitize &amp; Deduplicate</span>
-              <strong>Clean Canonical Text</strong>
-              <p>
-                Decodes nested HTML entities before truncation, strips tags and CSV quote runs, canonicalizes URLs, and
-                folds wire reprints.
-              </p>
-            </div>
-            <div class="flow-step">
-              <span class="flow-step-num">3 · Resolve &amp; Promote</span>
-              <strong>Multilingual Linking</strong>
-              <p>
-                Matches diacritics and Polish/European inflections, promotes person-linked stories to Events, and blocks
-                non-person noise.
-              </p>
-            </div>
-          </div>
-
-          <h3>Core Extraction Rules</h3>
-          <ul>
-            <li><strong>Deterministic first, AI optional:</strong> Most links come from official IDs and fast multilingual name/inflection matching. An optional language-model stage only runs on ambiguous articles and requires verbatim quote evidence.</li>
-            <li><strong>Non-person &amp; homonym guards:</strong> Rejects countries, newsrooms, and organizations mistakenly tagged as people, and avoids overwriting distinct figures who share a name.</li>
-            <li><strong>Safe deduplication:</strong> Only high-confidence matches (same normalized identity, corroborating context, and no date or country conflict) merge automatically; permanent aliases prevent re-creation.</li>
-          </ul>
+          <ol>
+            <li><strong>Europe-first intake:</strong> ingests both English and translated native-language European reporting, capping US syndication share so regional European coverage leads every cycle.</li>
+            <li><strong>Sanitization &amp; deduplication:</strong> decodes nested HTML entities before truncation, strips tags and CSV quote runs, canonicalizes URLs, and folds syndicated wire reprints.</li>
+            <li><strong>Multilingual linking &amp; event promotion:</strong> matches names across diacritics and Polish/European inflections, promotes person-linked news stories to Events, and blocks non-person noise (countries, outlets, organizations).</li>
+            <li><strong>Grounded optional AI:</strong> deterministic matching handles the bulk of links; an optional language-model stage only runs on ambiguous articles and discards anything without a verbatim quote.</li>
+          </ol>
         </section>
 
-        <!-- 4. HOW SCORES ARE COMPUTED -->
+        <!-- 4. FRESHNESS, WEIGHTS & RANKING -->
         <section id="scoring" class="section">
-          <h2>4. How Freshness, Weights &amp; Relevance Are Computed</h2>
+          <h2>4. How Freshness &amp; Relevance Are Computed</h2>
           <p>
             Ranking answers one question: <strong>who is genuinely active in credible news right now, without letting
             syndication spam or static biographies hijack the feed?</strong>
           </p>
 
-          <h3>Step 1 — Dual-Horizon Link Freshness</h3>
+          <h3>1. Link Freshness</h3>
           <p>
-            News links (<code>ATTENDED</code>, <code>MENTIONS</code>) combine a <strong>fast breaking-news curve</strong>
-            (18h) with a <strong>weekly news-cycle curve</strong> (7 days), so today's stories lead while major summits
-            from 3–7 days ago stay visible instead of vanishing overnight.
+            News links blend a fast breaking-news curve (18 hours) with a weekly cycle (7 days), so today's stories
+            lead while major summits from the past week stay visible rather than dropping off after two days.
           </p>
-          <div class="formula-card">
-            <div class="formula-row">
-              <div class="formula-expr">freshness_time(t) = 0.04 + 0.96 × (0.58 × e^(-t / 18h) + 0.42 × e^(-t / 168h))</div>
-              <div class="formula-note">1.0 now · 0.53 at 24h · 0.31 at 3d · 0.19 at 7d · 0.04 archival floor</div>
-            </div>
-            <div class="formula-row">
-              <div class="formula-expr">freshness = freshness_time(t) × min(1.0, 0.45 + 0.60 × reliability)</div>
-              <div class="formula-note">Neutral prior <code>0.62</code> for unrated blogs so verified newsrooms always rank higher</div>
-            </div>
-            <div class="formula-row">
-              <div class="formula-expr">ongoing MEMBER_OF freshness = 0.42 &nbsp;(base_weight = 0.65)</div>
-              <div class="formula-note">Keeps structural committee memberships below active news coverage</div>
-            </div>
+          <div class="equation-group">
+            <p class="equation">
+              <var>F</var><sub>time</sub>(<var>t</var>) &nbsp;=&nbsp; 0.04 &nbsp;+&nbsp; 0.96 &middot;
+              ( 0.58 &middot; <var>e</var><sup>&minus;t / 18h</sup> &nbsp;+&nbsp; 0.42 &middot; <var>e</var><sup>&minus;t / 168h</sup> )
+            </p>
+            <p class="equation">
+              <var>F</var> &nbsp;=&nbsp; <var>F</var><sub>time</sub>(<var>t</var>) &middot; min(1, &nbsp;0.45 + 0.60 &middot; <var>r</var>)
+            </p>
+            <p class="eq-caption">
+              Here <var>t</var> is elapsed hours since the event and <var>r</var> &isin; [0, 1] is average outlet reliability
+              (unrated domains use a neutral prior of 0.62 so verified newsrooms always outrank unknown blogs).
+              Ongoing organizational memberships use a fixed modest freshness of 0.42.
+            </p>
           </div>
 
-          <h3>Step 2 — Link Weight (Credibility &amp; Corroboration)</h3>
-          <div class="formula-card">
-            <div class="formula-row">
-              <div class="formula-expr">weight = base_weight × freshness × provenance_multiplier</div>
-              <div class="formula-note">Core score attached to every directed relationship in the graph</div>
-            </div>
-            <div class="formula-row">
-              <div class="formula-expr">outlet_diversity = min(1.30, 1 + 0.12 × ln(1 + distinct_domains))</div>
-              <div class="formula-note">Rewards independent outlets; ignores same-domain reprints</div>
-            </div>
-            <div class="formula-row">
-              <div class="formula-expr">credibility = 0.58 + 0.67 × reliability</div>
-              <div class="formula-note">Amplifies high-factuality wires; discounts low-reliability tabloids</div>
-            </div>
-            <div class="formula-row">
-              <div class="formula-expr">corroboration = +6% (2 poles) / +12% (all 3 poles) · +8% (2+ countries)</div>
-              <div class="formula-note">Boosts cross-spectrum consensus and international reach</div>
-            </div>
-            <div class="formula-row">
-              <div class="formula-expr">post_mortem_factor = 0.25× &nbsp;(when event &gt; death_date + 30d)</div>
-              <div class="formula-note">Treats modern mentions of deceased figures as historical references</div>
-            </div>
+          <h3>2. Link Weight</h3>
+          <div class="equation-group">
+            <p class="equation">
+              <var>w</var> &nbsp;=&nbsp; <var>w</var><sub>base</sub> &middot; <var>F</var> &middot; <var>M</var><sub>prov</sub>
+            </p>
+            <p class="equation">
+              <var>M</var><sub>prov</sub> &nbsp;=&nbsp; min(1.30, &nbsp;1 + 0.12 &middot; ln(1 + <var>D</var>))
+              &middot; (0.58 + 0.67 &middot; <var>r</var>) &middot; <var>B</var><sub>spectrum</sub> &middot; <var>B</var><sub>country</sub>
+            </p>
+            <p class="eq-caption">
+              <var>D</var> is the count of distinct news domains (ignoring same-domain reprints). Cross-spectrum
+              corroboration adds +6% for two ideological poles and +12% for all three; multi-country coverage adds +8%.
+              Events occurring more than 30 days after a person's death are dampened to 0.25&times; as historical references.
+            </p>
           </div>
 
-          <h3>Step 3 — Entity Relevance Score (People Feed Order)</h3>
+          <h3>3. Entity Relevance Score (Feed Order)</h3>
           <p>
-            Instead of an uncapped sum (where high-volume syndication creates 100:1 runaway scores), each entity rolls up
-            weights by <strong>saturated category</strong> and applies a <strong>trending burst multiplier</strong>.
+            Instead of an uncapped sum, each entity aggregates weights by category with diminishing returns, then
+            applies a short-term trending velocity lift.
           </p>
-          <div class="formula-card">
-            <div class="formula-row">
-              <div class="formula-expr">S_events = 18 × ln(1 + sum_event_weights / 10)</div>
-              <div class="formula-note">Sub-linear saturation prevents high-volume syndication runaway</div>
-            </div>
-            <div class="formula-row">
-              <div class="formula-expr">S_mentions = factor × 12 × ln(1 + sum_mention_weights / 10)</div>
-              <div class="formula-note"><code>0.35</code> when events exist (avoids 2× article counting); <code>0.85</code> otherwise</div>
-            </div>
-            <div class="formula-row">
-              <div class="formula-expr">S_structural = 3.0 × (sum_structural / (sum_structural + 4.0))</div>
-              <div class="formula-note">Hard cap below <code>3.0</code> so committee count never beats active leaders</div>
-            </div>
-            <div class="formula-row">
-              <div class="formula-expr">trend_mult = min(1.45, 1 + 0.16 × ln(1 + w_24h / (avg_13d + 1.5)))</div>
-              <div class="formula-note">24h vs. 14d baseline velocity lifts figures breaking into news today</div>
-            </div>
-            <div class="formula-row">
-              <div class="formula-expr">relevance = (S_events + S_mentions + S_structural) × trend_mult × prior</div>
-              <div class="formula-note"><code>prior = 0.35</code> for fictional characters, <code>1.0</code> for real public figures</div>
-            </div>
+          <div class="equation-group">
+            <p class="equation">
+              <var>S</var><sub>events</sub> &nbsp;=&nbsp; 18 &middot; ln( 1 +
+              <span class="eq-frac"><span class="eq-num">&Sigma; <var>w</var><sub>event</sub></span><span class="eq-den">10</span></span> )
+            </p>
+            <p class="equation">
+              <var>S</var><sub>mentions</sub> &nbsp;=&nbsp; <var>&alpha;</var> &middot; 12 &middot; ln( 1 +
+              <span class="eq-frac"><span class="eq-num">&Sigma; <var>w</var><sub>mention</sub></span><span class="eq-den">10</span></span> )
+            </p>
+            <p class="equation">
+              <var>S</var><sub>struct</sub> &nbsp;=&nbsp; 3 &middot;
+              <span class="eq-frac"><span class="eq-num">&Sigma; <var>w</var><sub>struct</sub></span><span class="eq-den">&Sigma; <var>w</var><sub>struct</sub> + 4</span></span>
+            </p>
+            <p class="equation">
+              <var>V</var> &nbsp;=&nbsp; min( 1.45, &nbsp;1 + 0.16 &middot; ln( 1 +
+              <span class="eq-frac"><span class="eq-num"><var>W</var><sub>24h</sub></span><span class="eq-den"><var>W</var><sub>avg,13d</sub> + 1.5</span></span> ) )
+            </p>
+            <p class="equation">
+              Relevance &nbsp;=&nbsp; ( <var>S</var><sub>events</sub> + <var>S</var><sub>mentions</sub> + <var>S</var><sub>struct</sub> ) &middot; <var>V</var> &middot; <var>P</var><sub>real</sub>
+            </p>
+            <p class="eq-caption">
+              <var>&alpha;</var> is 0.35 when events exist (preventing 2&times; counting of the same article) and 0.85
+              otherwise. Structural memberships cap strictly below 3.0. <var>V</var> lifts figures spiking in the last
+              24 hours relative to their 14-day baseline. <var>P</var><sub>real</sub> is 0.35 for fictional characters
+              and 1.0 for real public figures.
+            </p>
           </div>
 
-          <h3>Step 4 — Event Previews on People Cards</h3>
-          <ul>
-            <li>Ranks each person's events by blended <code>0.65 × freshness + 0.35 × weight</code> and displays active stories within the ~7-day window (<code>freshness ≥ 0.18</code>), falling back cleanly to up to 2 top historical milestones when no recent news exists.</li>
-            <li>Events occurring <strong>today</strong> display local time (<code>Today, HH:MM</code>); earlier events display only the date.</li>
-          </ul>
+          <h3>4. Event Previews on People Cards</h3>
+          <p>
+            People cards rank events by <code>0.65 &middot; F + 0.35 &middot; w<sub>norm</sub></code>, showing active
+            events within the ~7-day window (<var>F</var> &ge; 0.18) or falling back to up to two top historical
+            milestones. Events from today show local time (<code>Today, HH:MM</code>); earlier events show only the date.
+          </p>
         </section>
 
-        <!-- 5. OBJECTIVITY & HUMAN REVIEW -->
+        <!-- 5. OBJECTIVITY & GOVERNANCE -->
         <section id="governance" class="section">
-          <h2>5. Objectivity &amp; Human-in-the-Loop Governance</h2>
+          <h2>5. Objectivity &amp; Human Review</h2>
           <p>
-            Objectivity is enforced structurally: <strong>factuality</strong> and <strong>political leaning</strong> are
-            tracked separately, cross-spectrum agreement is rewarded, and human moderators remain the final authority on
-            judgment calls.
+            Factuality and political leaning are tracked independently across Left, Center, and Right newsrooms.
+            Cross-spectrum consensus increases confidence, while scheduled health checks monitor coverage balance and
+            core factual anchors.
           </p>
-
-          <div class="spectrum-wrap">
-            <div class="spectrum-bar" aria-label="Political spectrum coverage">
-              <div class="spectrum-left" style="width: 34%"></div>
-              <div class="spectrum-center" style="width: 51%"></div>
-              <div class="spectrum-right" style="width: 15%"></div>
-            </div>
-            <div class="spectrum-legend">
-              <span>Left / Center-Left</span>
-              <span>Center &amp; Wire Services</span>
-              <span>Right / Center-Right</span>
-            </div>
-          </div>
 
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Handled Automatically</th>
-                  <th>Reviewed &amp; Locked by Humans</th>
+                  <th>Automated</th>
+                  <th>Human-Reviewed &amp; Locked</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <td>Official parliamentary &amp; Wikidata ID linking</td>
-                  <td>Missing or ambiguous top-person biographies</td>
+                  <td>Parliamentary &amp; encyclopedic ID linking</td>
+                  <td>Missing or unclear biographies for top figures</td>
                 </tr>
                 <tr>
-                  <td>Freshness decay, outlet diversity &amp; burst scoring</td>
-                  <td>Media outlet reliability &amp; political leaning overrides</td>
+                  <td>Freshness, outlet diversity &amp; velocity scoring</td>
+                  <td>Media reliability &amp; political leaning overrides</td>
                 </tr>
                 <tr>
                   <td>High-confidence deduplication with alias tombstones</td>
-                  <td>Borderline namesakes, non-person flags &amp; fictional tags</td>
+                  <td>Ambiguous namesakes, non-person flags &amp; fictional tags</td>
                 </tr>
                 <tr>
-                  <td>Scheduled quality &amp; ideological-skew health checks</td>
-                  <td>Golden truth anchors verifying key political facts</td>
+                  <td>Nightly quality &amp; ideological-skew checks</td>
+                  <td>Curated golden truth assertions</td>
                 </tr>
               </tbody>
             </table>
           </div>
         </section>
 
-        <!-- 6. END-TO-END FLOW -->
-        <section id="overview-diagram" class="section">
-          <h2>6. End-to-End Flow</h2>
+        <!-- 6. SYSTEM FLOW -->
+        <section id="architecture" class="section">
+          <h2>6. End-to-End System Flow</h2>
 
-          <div class="diagram-card">
-            <svg viewBox="0 0 760 156" role="img" aria-label="End-to-end architecture flow from Sources through Ingestion, Knowledge Graph, API and Scoring, to Web App">
+          <div class="diagram-wrap">
+            <svg viewBox="0 0 720 144" role="img" aria-label="Architecture flow from Sources to Ingestion, Knowledge Graph, API and Scoring, and Web App">
               <defs>
-                <marker id="flow-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#8a8780" />
+                <marker id="farr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#6b6965" />
                 </marker>
               </defs>
 
-              <!-- Top Row: 3 boxes -->
-              <rect x="14" y="12" width="214" height="52" rx="8" fill="#ffffff" stroke="#d4d1c9" stroke-width="1.5" />
-              <text x="121" y="34" text-anchor="middle" font-size="12.5" font-weight="700" fill="#141413">Civic &amp; Press Sources</text>
-              <text x="121" y="51" text-anchor="middle" font-size="11" fill="#8a8780">Sejm · Wikidata · 80+ Feeds</text>
+              <rect x="12" y="10" width="204" height="48" rx="6" fill="#ffffff" stroke="#9b9891" stroke-width="1.2" />
+              <text x="114" y="31" text-anchor="middle" font-size="12" font-weight="600" fill="#181817">Civic &amp; Press Sources</text>
+              <text x="114" y="47" text-anchor="middle" font-size="10.5" fill="#7c7a74">Sejm · Wikidata · 80+ feeds</text>
 
-              <line x1="228" y1="38" x2="269" y2="38" stroke="#8a8780" stroke-width="1.5" marker-end="url(#flow-arrow)" />
+              <line x1="216" y1="34" x2="254" y2="34" stroke="#6b6965" stroke-width="1.2" marker-end="url(#farr)" />
 
-              <rect x="273" y="12" width="214" height="52" rx="8" fill="#ffffff" stroke="#d4d1c9" stroke-width="1.5" />
-              <text x="380" y="34" text-anchor="middle" font-size="12.5" font-weight="700" fill="#141413">Ingestion &amp; Cleansing</text>
-              <text x="380" y="51" text-anchor="middle" font-size="11" fill="#8a8780">Sanitize · Dedupe · Link</text>
+              <rect x="258" y="10" width="204" height="48" rx="6" fill="#ffffff" stroke="#9b9891" stroke-width="1.2" />
+              <text x="360" y="31" text-anchor="middle" font-size="12" font-weight="600" fill="#181817">Ingestion &amp; Cleansing</text>
+              <text x="360" y="47" text-anchor="middle" font-size="10.5" fill="#7c7a74">Sanitize · dedupe · link</text>
 
-              <line x1="487" y1="38" x2="528" y2="38" stroke="#8a8780" stroke-width="1.5" marker-end="url(#flow-arrow)" />
+              <line x1="462" y1="34" x2="500" y2="34" stroke="#6b6965" stroke-width="1.2" marker-end="url(#farr)" />
 
-              <rect x="532" y="12" width="214" height="52" rx="8" fill="#fff5f2" stroke="#f2c6bc" stroke-width="1.5" />
-              <text x="639" y="34" text-anchor="middle" font-size="12.5" font-weight="700" fill="#141413">Knowledge Graph</text>
-              <text x="639" y="51" text-anchor="middle" font-size="11" fill="#8a8780">Entities · Edges · Sources</text>
+              <rect x="504" y="10" width="204" height="48" rx="6" fill="#ffffff" stroke="#181817" stroke-width="1.2" />
+              <text x="606" y="31" text-anchor="middle" font-size="12" font-weight="600" fill="#181817">Knowledge Graph</text>
+              <text x="606" y="47" text-anchor="middle" font-size="10.5" fill="#7c7a74">Entities · edges · sources</text>
 
-              <!-- Downward connector -->
-              <line x1="639" y1="64" x2="639" y2="88" stroke="#8a8780" stroke-width="1.5" marker-end="url(#flow-arrow)" />
+              <line x1="606" y1="58" x2="606" y2="82" stroke="#6b6965" stroke-width="1.2" marker-end="url(#farr)" />
 
-              <!-- Bottom Row: 2 boxes (right to left) -->
-              <rect x="532" y="92" width="214" height="52" rx="8" fill="#ffffff" stroke="#d4d1c9" stroke-width="1.5" />
-              <text x="639" y="114" text-anchor="middle" font-size="12.5" font-weight="700" fill="#141413">API &amp; Scoring Engine</text>
-              <text x="639" y="131" text-anchor="middle" font-size="11" fill="#8a8780">Freshness · Relevance · Filter</text>
+              <rect x="504" y="86" width="204" height="48" rx="6" fill="#ffffff" stroke="#9b9891" stroke-width="1.2" />
+              <text x="606" y="107" text-anchor="middle" font-size="12" font-weight="600" fill="#181817">API &amp; Scoring Engine</text>
+              <text x="606" y="123" text-anchor="middle" font-size="10.5" fill="#7c7a74">Freshness · relevance · filter</text>
 
-              <line x1="532" y1="118" x2="491" y2="118" stroke="#8a8780" stroke-width="1.5" marker-end="url(#flow-arrow)" />
+              <line x1="504" y1="110" x2="466" y2="110" stroke="#6b6965" stroke-width="1.2" marker-end="url(#farr)" />
 
-              <rect x="273" y="92" width="214" height="52" rx="8" fill="#ffffff" stroke="#141413" stroke-width="1.5" />
-              <text x="380" y="114" text-anchor="middle" font-size="12.5" font-weight="700" fill="#141413">Web App &amp; Moderation</text>
-              <text x="380" y="131" text-anchor="middle" font-size="11" fill="#8a8780">Feeds · Detail Pages · HITL</text>
+              <rect x="258" y="86" width="204" height="48" rx="6" fill="#ffffff" stroke="#181817" stroke-width="1.2" />
+              <text x="360" y="107" text-anchor="middle" font-size="12" font-weight="600" fill="#181817">Web App &amp; Moderation</text>
+              <text x="360" y="123" text-anchor="middle" font-size="10.5" fill="#7c7a74">Feeds · detail pages · HITL</text>
             </svg>
           </div>
 
           <p>
-            Public browsing requires no account. Editorial actions and system controls are isolated behind role-based
-            access (<em>Reader</em>, <em>Moderator</em>, <em>Admin</em>) with full audit logging of every manual change.
+            Public reading requires no login. Editorial tools and administration are protected by role-based access
+            (<em>Reader</em>, <em>Moderator</em>, <em>Admin</em>) with audit logging of manual edits.
           </p>
         </section>
 
