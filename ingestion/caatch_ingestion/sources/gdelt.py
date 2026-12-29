@@ -659,6 +659,41 @@ def parse_gdelt_gkg_csv(
     return metadata
 
 
+def parse_gdelt_mentions_csv(
+    raw_zip: bytes,
+    target_event_ids: set[str],
+    *,
+    max_per_event: int = 12,
+) -> dict[str, list[tuple[str, str | None]]]:
+    """Extract real article mention URLs for matching GlobalEventIDs from mentions.CSV.zip."""
+    if not target_event_ids:
+        return {}
+    tsv_bytes = _read_zip_tsv_bytes(raw_zip)
+    if not tsv_bytes:
+        return {}
+
+    mentions: dict[str, list[tuple[str, str | None]]] = {}
+    seen_urls: dict[str, set[str]] = {}
+    text = tsv_bytes.decode("utf-8", errors="replace")
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 6:
+            continue
+        ev_id = parts[0].strip()
+        if ev_id not in target_event_ids:
+            continue
+        url = parts[5].strip()
+        if not url.startswith(("http://", "https://")):
+            continue
+        ev_seen = seen_urls.setdefault(ev_id, set())
+        if url in ev_seen or len(ev_seen) >= max_per_event:
+            continue
+        ev_seen.add(url)
+        mention_ts = parts[2].strip() or None
+        mentions.setdefault(ev_id, []).append((url, mention_ts))
+    return mentions
+
+
 def generate_slice_timestamps(
     latest_ts: str,
     *,
@@ -907,6 +942,7 @@ class GdeltClient:
 
         selected_rows: list[dict[str, object]] = []
         urls: set[str] = set()
+        event_ids: set[str] = set()
         for row in filtered.iter_rows(named=True):
             c_code, c_name, region, city = _parse_gdelt_geo(
                 row["geo_fullname"], row["geo_fips"]
@@ -921,6 +957,7 @@ class GdeltClient:
             row["parsed_city"] = city
             selected_rows.append(row)
             urls.add(str(row["source_url"]))
+            event_ids.add(str(row["event_id"]))
 
         if not selected_rows:
             return (
@@ -932,6 +969,29 @@ class GdeltClient:
                 ),
                 0,
             )
+
+        # Fetch real article mention URLs from GDELT mentions.CSV.zip (tiny ~80KB)
+        mentions_by_event_id: dict[str, list[tuple[str, str | None]]] = {}
+        mention_urls = [f"{self._base_url}/{slice_ts}.mentions.CSV.zip"]
+        if gdelt_cfg.include_translation:
+            mention_urls.append(
+                f"{self._base_url}/{slice_ts}.translation.mentions.CSV.zip"
+            )
+        raw_mentions = await asyncio.gather(
+            *(self._download_bytes(u) for u in mention_urls)
+        )
+        for raw_m in raw_mentions:
+            if not raw_m:
+                continue
+            parsed_m = parse_gdelt_mentions_csv(raw_m, event_ids)
+            for ev_id, items in parsed_m.items():
+                bucket = mentions_by_event_id.setdefault(ev_id, [])
+                existing_u = {u for u, _ in bucket}
+                for m_url, m_ts in items:
+                    if m_url not in existing_u and len(bucket) < 12:
+                        bucket.append((m_url, m_ts))
+                        existing_u.add(m_url)
+                        urls.add(m_url)
 
         gkg_by_url: dict[str, dict[str, str]] = {}
         if gdelt_cfg.include_gkg_entities and urls:
@@ -951,6 +1011,7 @@ class GdeltClient:
             gdelt_cfg=gdelt_cfg,
             known_by_name=known_by_name,
             fetched_at=now,
+            mentions_by_event_id=mentions_by_event_id,
         )
         if self._cfg.enrich_wikipedia:
             ds = await enrich_gdelt_dataset_bios(
@@ -1060,6 +1121,7 @@ class GdeltClient:
         # Apply fine-grained region/city filters if configured
         selected_rows: list[dict[str, object]] = []
         urls_by_slice: dict[str, set[str]] = {}
+        event_ids_by_slice: dict[str, set[str]] = {}
         for row in filtered.iter_rows(named=True):
             c_code, c_name, region, city = _parse_gdelt_geo(
                 row["geo_fullname"], row["geo_fips"]
@@ -1073,11 +1135,55 @@ class GdeltClient:
             row["parsed_region"] = region
             row["parsed_city"] = city
             selected_rows.append(row)
-            urls_by_slice.setdefault(str(row["slice_ts"]), set()).add(
-                str(row["source_url"])
-            )
+            ts_key = str(row["slice_ts"])
+            urls_by_slice.setdefault(ts_key, set()).add(str(row["source_url"]))
+            event_ids_by_slice.setdefault(ts_key, set()).add(str(row["event_id"]))
             if len(selected_rows) >= gdelt_cfg.max_events:
                 break
+
+        # Fetch matching mentions slices for real multi-outlet clickable article URLs
+        mentions_by_event_id: dict[str, list[tuple[str, str | None]]] = {}
+        if event_ids_by_slice:
+
+            async def _fetch_mentions(
+                ts: str, ev_ids: set[str]
+            ) -> tuple[str, dict[str, list[tuple[str, str | None]]]]:
+                async with sem:
+                    m_urls = [f"{self._base_url}/{ts}.mentions.CSV.zip"]
+                    if gdelt_cfg.include_translation:
+                        m_urls.append(
+                            f"{self._base_url}/{ts}.translation.mentions.CSV.zip"
+                        )
+                    raws = await asyncio.gather(
+                        *(self._download_bytes(u) for u in m_urls)
+                    )
+                    merged_m: dict[str, list[tuple[str, str | None]]] = {}
+                    for raw in raws:
+                        if not raw:
+                            continue
+                        for ev_id, items in parse_gdelt_mentions_csv(
+                            raw, ev_ids
+                        ).items():
+                            bucket = merged_m.setdefault(ev_id, [])
+                            existing_u = {u for u, _ in bucket}
+                            for m_url, m_ts in items:
+                                if m_url not in existing_u and len(bucket) < 12:
+                                    bucket.append((m_url, m_ts))
+                                    existing_u.add(m_url)
+                    return ts, merged_m
+
+            mention_parts = await asyncio.gather(
+                *(_fetch_mentions(ts, evs) for ts, evs in event_ids_by_slice.items())
+            )
+            for ts_key, part in mention_parts:
+                for ev_id, items in part.items():
+                    bucket = mentions_by_event_id.setdefault(ev_id, [])
+                    existing_u = {u for u, _ in bucket}
+                    for m_url, m_ts in items:
+                        if m_url not in existing_u and len(bucket) < 12:
+                            bucket.append((m_url, m_ts))
+                            existing_u.add(m_url)
+                            urls_by_slice.setdefault(ts_key, set()).add(m_url)
 
         # Fetch matching GKG slices (English + optional Translingual) for headlines, people, and orgs
         gkg_by_url: dict[str, dict[str, str]] = {}
@@ -1111,6 +1217,7 @@ class GdeltClient:
             gdelt_cfg=gdelt_cfg,
             known_by_name=known_by_name,
             fetched_at=now,
+            mentions_by_event_id=mentions_by_event_id,
         )
         if self._cfg.enrich_wikipedia:
             dataset = await enrich_gdelt_dataset_bios(
@@ -1134,6 +1241,7 @@ def transform_gdelt_rows(
     gdelt_cfg: GdeltSourceConfig,
     known_by_name: dict[tuple[str, str], str] | None = None,
     fetched_at: datetime | None = None,
+    mentions_by_event_id: dict[str, list[tuple[str, str | None]]] | None = None,
 ) -> TransformedDataset:
     """Normalize filtered GDELT events + GKG people/orgs/places into Caatch Parquet tables."""
     now = fetched_at or datetime.now(UTC)
@@ -1272,9 +1380,6 @@ def transform_gdelt_rows(
             desc_parts = [action_label]
             if loc_display:
                 desc_parts.append(loc_display)
-            mentions = row.get("num_mentions")
-            if isinstance(mentions, int) and mentions > 0:
-                desc_parts.append(f"{mentions} news mentions")
             event_desc = " · ".join(desc_parts)
 
             entity_records.append(
@@ -1369,6 +1474,62 @@ def transform_gdelt_rows(
                 "ingest_date": ingest_date,
             }
         )
+
+        # Register any additional real article mentions from GDELT mentions.CSV.zip
+        for extra_url, extra_ts in (mentions_by_event_id or {}).get(event_ext_id, ()):
+            if extra_url == source_url:
+                continue
+            extra_gkg = gkg_by_url.get(extra_url, {})
+            extra_title = _extract_page_title(extra_gkg.get("extras")) or event_name
+            extra_pub_dt = (
+                _parse_gdelt_datetime(extra_ts, raw_sqldate)
+                if extra_ts
+                else article_published_at
+            )
+            extra_domain = _domain_label(extra_url)
+            extra_pub_id = pub_engine.register_publication(
+                url=extra_url,
+                title=extra_title,
+                published_at=extra_pub_dt,
+                description=f"{action_label} · {loc_display}"
+                if loc_display
+                else action_label,
+                source_name="gdelt_news",
+                revision_id=str(row.get("slice_ts") or ""),
+                country_code=c_code,
+                country_name=c_name,
+                region=region,
+                city=city,
+                latitude=lat,
+                longitude=lon,
+            )
+            if extra_pub_id:
+                pub_engine.link_mention(
+                    publication_id=extra_pub_id,
+                    target_id=event_id,
+                    target_type="event",
+                    description="Reports on event",
+                    source_url=extra_url,
+                    source_name="gdelt_news",
+                    revision_id=str(row.get("slice_ts") or ""),
+                    published_at=extra_pub_dt,
+                )
+            source_records.append(
+                {
+                    "id": source_uuid("event", event_id, "gdelt_news", extra_url),
+                    "target_type": "event",
+                    "target_id": event_id,
+                    "source_name": "gdelt_news",
+                    "external_id": event_ext_id,
+                    "url": extra_url,
+                    "title": f"{extra_domain}: {extra_title[:120]}",
+                    "revision_id": str(row.get("slice_ts") or ""),
+                    "published_at": extra_pub_dt,
+                    "source_updated_at": None,
+                    "fetched_at": now,
+                    "ingest_date": ingest_date,
+                }
+            )
 
         # Link canonical Place entity (city or country)
         place_name = city or region or c_name

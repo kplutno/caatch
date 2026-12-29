@@ -443,3 +443,72 @@ def test_gdelt_europe_priority_and_us_share_cap() -> None:
     # All 8 European events kept (even with 1 mention), US capped to 20% (2 rows)
     assert eu_count == 8
     assert us_count == 2
+
+
+def test_gdelt_omits_misleading_mention_count_and_links_real_mentions_csv() -> None:
+    import io
+    import zipfile
+
+    from caatch_ingestion.sources.gdelt import parse_gdelt_mentions_csv
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "20261229104500.mentions.CSV",
+            (
+                "9001\t20261229103000\t20261229104500\t1\ttvn24.pl\thttps://tvn24.pl/polska/summit-1\t1\t10\t20\t30\t1\t100\t500\t0.5\t\t\n"
+                "9001\t20261229103000\t20261229104500\t1\trmf24.pl\thttps://rmf24.pl/fakty/summit-2\t1\t10\t20\t30\t1\t100\t500\t0.5\t\t\n"
+                "9001\t20261229103000\t20261229104500\t1\tonet.pl\thttps://onet.pl/wiadomosci/summit-3\t1\t10\t20\t30\t1\t100\t500\t0.5\t\t"
+            ),
+        )
+
+    mentions = parse_gdelt_mentions_csv(buf.getvalue(), {"9001"})
+    assert len(mentions["9001"]) == 3
+
+    ds = transform_gdelt_rows(
+        [
+            {
+                "event_id": "9001",
+                "sqldate": "20261229",
+                "actor1_name": "POLAND",
+                "actor1_country": "POL",
+                "actor2_name": "EUROPEAN UNION",
+                "actor2_country": "BEL",
+                "event_root_code": "04",
+                "num_mentions": 10,
+                "geo_fullname": "Warsaw, Mazowieckie, Poland",
+                "geo_fips": "PL",
+                "geo_lat": 52.23,
+                "geo_lon": 21.01,
+                "dateadded": "20261229104500",
+                "source_url": "https://tvn24.pl/polska/summit-1",
+                "parsed_country_code": "PL",
+                "parsed_country_name": "Poland",
+                "parsed_region": "Mazowieckie",
+                "parsed_city": "Warsaw",
+                "slice_ts": "20261229104500",
+            }
+        ],
+        gkg_by_url={
+            "https://tvn24.pl/polska/summit-1": {
+                "extras": "<PAGE_TITLE>Warsaw hosts EU security talks</PAGE_TITLE>"
+            },
+            "https://rmf24.pl/fakty/summit-2": {
+                "extras": "<PAGE_TITLE>RMF24: Rozmowy o bezpieczeństwie w Warszawie</PAGE_TITLE>"
+            },
+        },
+        gdelt_cfg=GdeltSourceConfig(enabled=True),
+        mentions_by_event_id=mentions,
+    )
+
+    events = ds.entities_of_type("event").to_dicts()
+    assert len(events) == 1
+    # Description must NOT include misleading GDELT '10 news mentions' string
+    assert "news mentions" not in (events[0]["description"] or "")
+    assert events[0]["description"] == "Diplomatic consultation · Warsaw, Poland"
+
+    # All 3 real article URLs from mentions.CSV are linked as Publication -[MENTIONS]-> Event
+    pubs = ds.entities_of_type("publication").to_dicts()
+    assert len(pubs) == 3
+    mention_conns = ds.connections.filter(ds.connections["label"] == "MENTIONS")
+    assert mention_conns.height == 3
