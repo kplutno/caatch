@@ -89,13 +89,19 @@ ingestion:
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 5
   polarsMaxThreads: "2"
+  embeddings:
+    # Exchangeable embedding provider: fastembed (local CPU ONNX), openai_compat (remote HTTP API), or hash
+    backend: "fastembed"
+    model: "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    threads: "2"
+    apiBase: ""
   resources:
     requests:
-      cpu: 50m
-      memory: 128Mi
+      cpu: 100m
+      memory: 256Mi
     limits:
-      cpu: 500m
-      memory: 512Mi
+      cpu: 2000m
+      memory: 1536Mi
   storage:
     enabled: true
     size: 2Gi

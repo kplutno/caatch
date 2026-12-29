@@ -1,26 +1,28 @@
 #!/usr/bin/env python3
-"""Reusable Dashboards-as-Code provisioner for Caatch ELK / Kibana across dev, staging & prod.
+"""Single-source Dashboards-as-Code provisioner for Caatch ELK / Kibana across dev, staging & prod.
 
-Generates and optionally applies:
-  1. Elasticsearch ILM retention policy + ECS index template (HTTP, Pipeline, Data Quality,
-     Graph Inventory, and Security/Auth Audit fields)
-  2. Kibana Data View (`caatch-logs-{env}`)
-  3. Kibana Unified Observability Dashboard (`caatch-observability-{env}`) containing:
-     - HTTP Throughput & Status Class Breakdown
-     - HTTP Latency Percentiles (p50 / p95 / p99)
-     - 4xx / 5xx Error Breakdown by Route
-     - Pipeline Run Durations & Outcomes
-     - Data Quality Score & Graph Inventory Trend
-     - Security & Authentication Audit Events (logins, lockouts, RBAC 401/403)
+Reads declarative configuration from `dashboards.json` (co-located beside this script or passed via
+`--config`) and provisions:
+  1. Elasticsearch ILM retention policy + ECS index template
+  2. Kibana Data View (`caatch-logs-{env}`), optionally set as default
+  3. Kibana Visualizations, Saved Searches, and Dashboards:
+     - `caatch-observability-{env}`: Master API, Latency, Routes, Services, Pipelines, Quality, Graph & Security dashboard
+     - `caatch-pipelines-{env}`: Dedicated Ingestion & Precompute Pipelines dashboard
 
-Usage (any environment — local ELK or Elastic Cloud):
+Zero external dependencies (Python 3.12 stdlib only) — runs identically inside Kubernetes Helm Jobs
+(`python:3.12-slim`) and locally against Elastic Cloud / self-hosted ELK.
+
+Usage:
+  # Provision local / K8s ELK (waiting for readiness + setting default Data View):
   python observability/kibana/provision_dashboards.py \
-    --env staging \
-    --kibana-url https://your-cluster.kb.europe-west3.gcp.cloud.es.io \
-    --es-url https://your-cluster.es.europe-west3.gcp.cloud.es.io \
-    --api-key "$ELASTIC_API_KEY"
+    --env dev --es-url http://caatch-elasticsearch:9200 --kibana-url http://caatch-kibana:5601 \
+    --wait --set-default-data-view
 
-  # Or export Saved Objects JSON for GitOps / Terraform / review without network access:
+  # Provision Elastic Cloud staging/prod with API key:
+  python observability/kibana/provision_dashboards.py \
+    --env prod --es-url "$ES_URL" --kibana-url "$KIBANA_URL" --api-key "$ELASTIC_API_KEY"
+
+  # Export rendered Saved Objects JSON without network access:
   python observability/kibana/provision_dashboards.py --env prod --export-json out.json
 """
 
@@ -31,121 +33,79 @@ import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
 
+DEFAULT_SPEC_PATH = Path(__file__).resolve().parent / "dashboards.json"
+
+
+def load_dashboard_spec(spec_path: Path | None = None) -> dict[str, Any]:
+    """Load the declarative JSON ELK dashboard specification from disk."""
+    path = spec_path or DEFAULT_SPEC_PATH
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _render_str(value: str, tokens: dict[str, str]) -> str:
+    out = value
+    for key, replacement in tokens.items():
+        out = out.replace("{" + key + "}", replacement)
+    return out
+
+
+def build_ilm_policy(*, retention_days: int) -> dict[str, Any]:
+    """Build the Elasticsearch ILM retention policy."""
+    return {
+        "policy": {
+            "phases": {
+                "hot": {"actions": {}},
+                "delete": {
+                    "min_age": f"{retention_days}d",
+                    "actions": {"delete": {}},
+                },
+            }
+        }
+    }
+
 
 def build_index_template(
-    *, env: str, index_prefix: str = "caatch-logs"
+    *,
+    env: str,
+    index_prefix: str = "caatch-logs",
+    spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Return the Elasticsearch index template covering HTTP, pipeline, quality, and security logs."""
+    """Render the Elasticsearch index template from the declarative spec."""
+    cfg = spec or load_dashboard_spec()
+    tpl = cfg["index_template"]
     return {
         "index_patterns": [f"{index_prefix}-{env}-*"],
-        "priority": 200,
+        "priority": int(tpl.get("priority", 200)),
         "template": {
             "settings": {
                 "number_of_shards": 1,
                 "number_of_replicas": 0 if env == "dev" else 1,
                 "index.lifecycle.name": f"{index_prefix}-{env}-policy",
             },
-            "mappings": {
-                "properties": {
-                    "@timestamp": {"type": "date"},
-                    "environment": {"type": "keyword"},
-                    "level": {"type": "keyword"},
-                    "logger": {"type": "keyword"},
-                    "message": {
-                        "type": "text",
-                        "fields": {"keyword": {"type": "keyword", "ignore_above": 256}},
-                    },
-                    "request_id": {"type": "keyword"},
-                    "latency_ms": {"type": "float"},
-                    "client_ip": {"type": "keyword"},
-                    "service": {
-                        "properties": {
-                            "name": {"type": "keyword"},
-                            "version": {"type": "keyword"},
-                            "environment": {"type": "keyword"},
-                        }
-                    },
-                    "event": {
-                        "properties": {
-                            "kind": {"type": "keyword"},
-                            "category": {"type": "keyword"},
-                            "action": {"type": "keyword"},
-                            "outcome": {"type": "keyword"},
-                        }
-                    },
-                    "http": {
-                        "properties": {
-                            "method": {"type": "keyword"},
-                            "path": {"type": "keyword"},
-                            "route": {"type": "keyword"},
-                            "status_code": {"type": "integer"},
-                            "status_class": {"type": "keyword"},
-                        }
-                    },
-                    "pipeline": {
-                        "properties": {
-                            "name": {"type": "keyword"},
-                            "duration_ms": {"type": "float"},
-                        }
-                    },
-                    "quality": {
-                        "properties": {
-                            "overall_score": {"type": "float"},
-                            "overall_status": {"type": "keyword"},
-                            "passed_checks": {"type": "integer"},
-                            "warned_checks": {"type": "integer"},
-                            "failed_checks": {"type": "integer"},
-                        }
-                    },
-                    "graph": {
-                        "properties": {
-                            "total_entities": {"type": "long"},
-                            "total_connections": {"type": "long"},
-                            "total_sources": {"type": "long"},
-                            "total_media_outlets": {"type": "long"},
-                        }
-                    },
-                    "user": {
-                        "properties": {
-                            "email": {"type": "keyword"},
-                            "role": {"type": "keyword"},
-                        }
-                    },
-                    "error": {
-                        "properties": {
-                            "type": {"type": "keyword"},
-                            "message": {"type": "text"},
-                        }
-                    },
-                }
-            },
+            "mappings": tpl["mappings"],
         },
     }
 
 
 def _make_vis(
     *,
-    vis_id: str,
-    title: str,
-    vis_type: str,
-    aggs: list[dict[str, Any]],
-    query: str,
+    vis_spec: dict[str, Any],
+    tokens: dict[str, str],
     data_view_id: str,
 ) -> dict[str, Any]:
+    vis_id = _render_str(vis_spec["id"], tokens)
+    title = _render_str(vis_spec["title"], tokens)
+    query = _render_str(vis_spec.get("query", ""), tokens)
     vis_state = {
         "title": title,
-        "type": vis_type,
-        "aggs": aggs,
-        "params": {
-            "type": vis_type,
-            "addTooltip": True,
-            "addLegend": True,
-            "legendPosition": "right",
-        },
+        "type": vis_spec["type"],
+        "aggs": vis_spec["aggs"],
+        "params": vis_spec.get("params", {"type": vis_spec["type"]}),
     }
     search_source = {
         "query": {"query": query, "language": "kuery"},
@@ -158,6 +118,7 @@ def _make_vis(
         "attributes": {
             "title": title,
             "visState": json.dumps(vis_state),
+            "uiStateJSON": "{}",
             "kibanaSavedObjectMeta": {"searchSourceJSON": json.dumps(search_source)},
         },
         "references": [
@@ -170,199 +131,91 @@ def _make_vis(
     }
 
 
-def build_kibana_objects(
-    *, env: str, index_prefix: str = "caatch-logs"
+def _make_search(
+    *,
+    search_spec: dict[str, Any],
+    tokens: dict[str, str],
+    data_view_id: str,
 ) -> dict[str, Any]:
-    """Build all environment-parameterized Kibana Saved Objects as pure Python dicts."""
-    data_view_id = f"{index_prefix}-{env}"
-    dashboard_id = f"caatch-observability-{env}"
-    index_pattern = f"{index_prefix}-{env}-*"
+    search_id = _render_str(search_spec["id"], tokens)
+    title = _render_str(search_spec["title"], tokens)
+    query = _render_str(search_spec.get("query", ""), tokens)
+    search_source = {
+        "query": {"query": query, "language": "kuery"},
+        "filter": [],
+        "indexRefName": "kibanaSavedObjectMeta.searchSourceJSON.index",
+    }
+    return {
+        "id": search_id,
+        "type": "search",
+        "attributes": {
+            "title": title,
+            "columns": list(search_spec.get("columns", [])),
+            "sort": [["@timestamp", "desc"]],
+            "kibanaSavedObjectMeta": {"searchSourceJSON": json.dumps(search_source)},
+        },
+        "references": [
+            {
+                "name": "kibanaSavedObjectMeta.searchSourceJSON.index",
+                "type": "index-pattern",
+                "id": data_view_id,
+            }
+        ],
+    }
 
-    visualizations = [
-        _make_vis(
-            vis_id=f"caatch-http-volume-{env}",
-            title=f"[{env.upper()}] HTTP Request Volume by Status Class",
-            vis_type="histogram",
-            query='event.kind : "http_request"',
-            data_view_id=data_view_id,
-            aggs=[
-                {"id": "1", "enabled": True, "type": "count", "schema": "metric"},
-                {
-                    "id": "2",
-                    "enabled": True,
-                    "type": "date_histogram",
-                    "schema": "segment",
-                    "params": {"field": "@timestamp", "interval": "auto"},
-                },
-                {
-                    "id": "3",
-                    "enabled": True,
-                    "type": "terms",
-                    "schema": "group",
-                    "params": {"field": "http.status_class", "size": 5},
-                },
-            ],
-        ),
-        _make_vis(
-            vis_id=f"caatch-http-latency-{env}",
-            title=f"[{env.upper()}] API Latency Percentiles (p50 / p95 / p99 ms)",
-            vis_type="line",
-            query='event.kind : "http_request"',
-            data_view_id=data_view_id,
-            aggs=[
-                {
-                    "id": "1",
-                    "enabled": True,
-                    "type": "percentiles",
-                    "schema": "metric",
-                    "params": {"field": "latency_ms", "percents": [50, 95, 99]},
-                },
-                {
-                    "id": "2",
-                    "enabled": True,
-                    "type": "date_histogram",
-                    "schema": "segment",
-                    "params": {"field": "@timestamp", "interval": "auto"},
-                },
-            ],
-        ),
-        _make_vis(
-            vis_id=f"caatch-quality-score-{env}",
-            title=f"[{env.upper()}] Data Quality Score Trend (0–100)",
-            vis_type="line",
-            query='event.kind : "quality_report"',
-            data_view_id=data_view_id,
-            aggs=[
-                {
-                    "id": "1",
-                    "enabled": True,
-                    "type": "avg",
-                    "schema": "metric",
-                    "params": {"field": "quality.overall_score"},
-                },
-                {
-                    "id": "2",
-                    "enabled": True,
-                    "type": "date_histogram",
-                    "schema": "segment",
-                    "params": {"field": "@timestamp", "interval": "auto"},
-                },
-            ],
-        ),
-        _make_vis(
-            vis_id=f"caatch-pipeline-durations-{env}",
-            title=f"[{env.upper()}] Pipeline Durations (ms) by Job",
-            vis_type="histogram",
-            query='event.kind : "pipeline_run"',
-            data_view_id=data_view_id,
-            aggs=[
-                {
-                    "id": "1",
-                    "enabled": True,
-                    "type": "avg",
-                    "schema": "metric",
-                    "params": {"field": "pipeline.duration_ms"},
-                },
-                {
-                    "id": "2",
-                    "enabled": True,
-                    "type": "terms",
-                    "schema": "segment",
-                    "params": {"field": "pipeline.name", "size": 10},
-                },
-            ],
-        ),
-        _make_vis(
-            vis_id=f"caatch-security-audit-{env}",
-            title=f"[{env.upper()}] Security & Auth Audit Events (Logins, Lockouts, RBAC)",
-            vis_type="histogram",
-            query='event.category : "authentication"',
-            data_view_id=data_view_id,
-            aggs=[
-                {"id": "1", "enabled": True, "type": "count", "schema": "metric"},
-                {
-                    "id": "2",
-                    "enabled": True,
-                    "type": "date_histogram",
-                    "schema": "segment",
-                    "params": {"field": "@timestamp", "interval": "auto"},
-                },
-                {
-                    "id": "3",
-                    "enabled": True,
-                    "type": "terms",
-                    "schema": "group",
-                    "params": {"field": "event.action", "size": 10},
-                },
-            ],
-        ),
-        _make_vis(
-            vis_id=f"caatch-graph-inventory-{env}",
-            title=f"[{env.upper()}] Knowledge Graph Size (Entities & Connections)",
-            vis_type="metric",
-            query='event.kind : "quality_report"',
-            data_view_id=data_view_id,
-            aggs=[
-                {
-                    "id": "1",
-                    "enabled": True,
-                    "type": "max",
-                    "schema": "metric",
-                    "params": {"field": "graph.total_entities"},
-                },
-                {
-                    "id": "2",
-                    "enabled": True,
-                    "type": "max",
-                    "schema": "metric",
-                    "params": {"field": "graph.total_connections"},
-                },
-            ],
-        ),
-    ]
 
-    panels = []
-    references = []
-    coords = [
-        (0, 0, 24, 12),
-        (24, 0, 24, 12),
-        (0, 12, 24, 12),
-        (24, 12, 24, 12),
-        (0, 24, 32, 12),
-        (32, 24, 16, 12),
-    ]
-    for idx, (vis, (x, y, w, h)) in enumerate(zip(visualizations, coords, strict=True)):
+def _make_dashboard(
+    *,
+    dash_spec: dict[str, Any],
+    tokens: dict[str, str],
+    kibana_version: str,
+) -> dict[str, Any]:
+    dash_id = _render_str(dash_spec["id"], tokens)
+    title = _render_str(dash_spec["title"], tokens)
+    description = _render_str(dash_spec.get("description", ""), tokens)
+    panels: list[dict[str, Any]] = []
+    references: list[dict[str, str]] = []
+
+    for idx, panel_def in enumerate(dash_spec["panels"], start=1):
         panel_ref = f"panel_{idx}"
+        grid = panel_def["grid"]
         panels.append(
             {
-                "version": "8.17.4",
-                "type": "visualization",
-                "gridData": {"x": x, "y": y, "w": w, "h": h, "i": str(idx + 1)},
-                "panelIndex": str(idx + 1),
+                "version": kibana_version,
+                "type": panel_def["type"],
+                "gridData": {
+                    "x": int(grid["x"]),
+                    "y": int(grid["y"]),
+                    "w": int(grid["w"]),
+                    "h": int(grid["h"]),
+                    "i": str(idx),
+                },
+                "panelIndex": str(idx),
                 "embeddableConfig": {},
                 "panelRefName": panel_ref,
             }
         )
         references.append(
-            {"name": panel_ref, "type": "visualization", "id": vis["id"]}
+            {
+                "name": panel_ref,
+                "type": panel_def["type"],
+                "id": _render_str(panel_def["ref_id"], tokens),
+            }
         )
 
-    dashboard = {
-        "id": dashboard_id,
+    return {
+        "id": dash_id,
         "type": "dashboard",
         "attributes": {
-            "title": f"Caatch Observability ({env.upper()})",
-            "description": (
-                "Code-defined unified observability dashboard: HTTP latency & errors, "
-                "pipeline runs, data quality trends, graph size, and security audit logs."
-            ),
+            "title": title,
+            "description": description,
             "panelsJSON": json.dumps(panels),
             "optionsJSON": json.dumps(
-                {"useMargins": True, "syncColors": False, "hidePanelTitles": False}
+                {"useMargins": True, "syncColors": True, "hidePanelTitles": False}
             ),
             "timeRestore": True,
-            "timeTo": "now",
-            "timeFrom": "now-24h",
+            "timeTo": dash_spec.get("timeTo", "now"),
+            "timeFrom": dash_spec.get("timeFrom", "now-24h"),
             "kibanaSavedObjectMeta": {
                 "searchSourceJSON": json.dumps(
                     {"query": {"query": "", "language": "kuery"}, "filter": []}
@@ -371,6 +224,38 @@ def build_kibana_objects(
         },
         "references": references,
     }
+
+
+def build_kibana_objects(
+    *,
+    env: str,
+    index_prefix: str = "caatch-logs",
+    spec: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Render all environment-parameterized Kibana Saved Objects from `dashboards.json`."""
+    cfg = spec or load_dashboard_spec()
+    kibana_version = str(cfg.get("kibana_version", "8.17.4"))
+    data_view_id = f"{index_prefix}-{env}"
+    index_pattern = f"{index_prefix}-{env}-*"
+    tokens = {
+        "env": env,
+        "ENV": env.upper(),
+        "index_prefix": index_prefix,
+        "data_view_id": data_view_id,
+    }
+
+    visualizations = [
+        _make_vis(vis_spec=v, tokens=tokens, data_view_id=data_view_id)
+        for v in cfg.get("visualizations", [])
+    ]
+    saved_searches = [
+        _make_search(search_spec=s, tokens=tokens, data_view_id=data_view_id)
+        for s in cfg.get("saved_searches", [])
+    ]
+    dashboards = [
+        _make_dashboard(dash_spec=d, tokens=tokens, kibana_version=kibana_version)
+        for d in cfg.get("dashboards", [])
+    ]
 
     return {
         "env": env,
@@ -381,7 +266,9 @@ def build_kibana_objects(
             "timeFieldName": "@timestamp",
         },
         "visualizations": visualizations,
-        "dashboard": dashboard,
+        "saved_searches": saved_searches,
+        "dashboards": dashboards,
+        "dashboard": dashboards[0] if dashboards else None,
     }
 
 
@@ -392,6 +279,7 @@ def _http_json(
     *,
     api_key: str | None = None,
     kbn_xsrf: bool = False,
+    timeout: int = 20,
 ) -> tuple[int, Any]:
     headers = {"Content-Type": "application/json"}
     if kbn_xsrf:
@@ -400,9 +288,31 @@ def _http_json(
         headers["Authorization"] = f"ApiKey {api_key}"
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
         return resp.status, (json.loads(raw) if raw.strip().startswith("{") else raw)
+
+
+def _wait_for_service(
+    name: str,
+    url: str,
+    check_fn: Any,
+    *,
+    api_key: str | None = None,
+    max_wait: int = 300,
+) -> None:
+    print(f"Waiting for {name} at {url}...", flush=True)
+    deadline = time.time() + max_wait
+    while time.time() < deadline:
+        try:
+            status, data = _http_json("GET", url, api_key=api_key, timeout=15)
+            if status == 200 and isinstance(data, dict) and check_fn(data):
+                print(f"{name} is ready!", flush=True)
+                return
+        except Exception:
+            pass
+        time.sleep(5)
+    raise RuntimeError(f"Timed out waiting for {name} at {url}")
 
 
 def provision(
@@ -413,31 +323,50 @@ def provision(
     es_url: str | None,
     kibana_url: str,
     api_key: str | None = None,
-) -> None:
+    spec_path: Path | None = None,
+    wait: bool = False,
+    set_default_data_view: bool = False,
+) -> list[str]:
+    """Apply ILM policy, ECS index template, Data View, and Kibana dashboards."""
+    spec = load_dashboard_spec(spec_path)
+
     if es_url:
         es_base = es_url.rstrip("/")
-        ilm = {
-            "policy": {
-                "phases": {
-                    "hot": {"actions": {}},
-                    "delete": {"min_age": f"{retention_days}d", "actions": {"delete": {}}},
-                }
-            }
-        }
+        if wait:
+            _wait_for_service(
+                "Elasticsearch",
+                f"{es_base}/_cluster/health",
+                lambda d: d.get("status") in {"green", "yellow"},
+                api_key=api_key,
+            )
         _http_json(
-            "PUT", f"{es_base}/_ilm/policy/{index_prefix}-{env}-policy", ilm, api_key=api_key
+            "PUT",
+            f"{es_base}/_ilm/policy/{index_prefix}-{env}-policy",
+            build_ilm_policy(retention_days=retention_days),
+            api_key=api_key,
         )
         _http_json(
             "PUT",
             f"{es_base}/_index_template/{index_prefix}-{env}-template",
-            build_index_template(env=env, index_prefix=index_prefix),
+            build_index_template(env=env, index_prefix=index_prefix, spec=spec),
             api_key=api_key,
+        )
+        print(
+            f"Configured ES ILM policy ({retention_days}d) & index template for {index_prefix}-{env}-*",
+            flush=True,
         )
 
     kbn_base = kibana_url.rstrip("/")
-    bundle = build_kibana_objects(env=env, index_prefix=index_prefix)
+    if wait:
+        _wait_for_service(
+            "Kibana",
+            f"{kbn_base}/api/status",
+            lambda d: d.get("status", {}).get("overall", {}).get("level")
+            in {"available", "degraded"},
+            api_key=api_key,
+        )
 
-    # Create or update Data View
+    bundle = build_kibana_objects(env=env, index_prefix=index_prefix, spec=spec)
     dv = bundle["data_view"]
     try:
         _http_json(
@@ -447,10 +376,27 @@ def provision(
             api_key=api_key,
             kbn_xsrf=True,
         )
-    except Exception:
-        time.sleep(1)
+        if set_default_data_view:
+            _http_json(
+                "POST",
+                f"{kbn_base}/api/data_views/default",
+                {"data_view_id": dv["id"], "force": True},
+                api_key=api_key,
+                kbn_xsrf=True,
+            )
+        print(f"Configured Kibana Data View: {dv['id']} ({dv['title']})", flush=True)
+    except urllib.error.HTTPError as exc:
+        print(
+            f"Data view setup note ({exc.code}): {exc.read().decode('utf-8', errors='replace')}",
+            flush=True,
+        )
 
-    for obj in [*bundle["visualizations"], bundle["dashboard"]]:
+    all_objects = [
+        *bundle["visualizations"],
+        *bundle["saved_searches"],
+        *bundle["dashboards"],
+    ]
+    for obj in all_objects:
         _http_json(
             "POST",
             f"{kbn_base}/api/saved_objects/{obj['type']}/{obj['id']}?overwrite=true",
@@ -458,14 +404,23 @@ def provision(
             api_key=api_key,
             kbn_xsrf=True,
         )
+        print(f"Provisioned Kibana {obj['type']}: {obj['id']}", flush=True)
+
+    return [
+        f"{kbn_base}/app/dashboards#/view/{dash['id']}"
+        for dash in bundle["dashboards"]
+    ]
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Provision Caatch code-defined ELK/Kibana dashboards for any environment."
+        description="Provision Caatch config-in-code ELK/Kibana dashboards for any environment."
     )
+    parser.add_argument("--config", type=Path, default=DEFAULT_SPEC_PATH)
     parser.add_argument("--env", default=os.getenv("ENVIRONMENT", "dev"))
-    parser.add_argument("--index-prefix", default=os.getenv("INDEX_PREFIX", "caatch-logs"))
+    parser.add_argument(
+        "--index-prefix", default=os.getenv("INDEX_PREFIX", "caatch-logs")
+    )
     parser.add_argument(
         "--retention-days", type=int, default=int(os.getenv("RETENTION_DAYS", "7"))
     )
@@ -473,42 +428,58 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--kibana-url", default=os.getenv("KIBANA_URL"))
     parser.add_argument("--api-key", default=os.getenv("ELASTIC_API_KEY"))
     parser.add_argument(
+        "--wait",
+        action="store_true",
+        help="Wait until Elasticsearch and Kibana health endpoints report ready.",
+    )
+    parser.add_argument(
+        "--set-default-data-view",
+        action="store_true",
+        help="Mark the provisioned Data View as Kibana's default.",
+    )
+    parser.add_argument(
         "--export-json",
         type=Path,
         default=None,
-        help="Write generated template + Kibana Saved Objects JSON to a file instead of pushing.",
+        help="Write rendered ES template + Kibana Saved Objects JSON to a file instead of pushing.",
     )
     args = parser.parse_args(argv)
 
+    spec = load_dashboard_spec(args.config)
     if args.export_json:
         payload = {
+            "ilm_policy": build_ilm_policy(retention_days=args.retention_days),
             "index_template": build_index_template(
-                env=args.env, index_prefix=args.index_prefix
+                env=args.env, index_prefix=args.index_prefix, spec=spec
             ),
             "kibana": build_kibana_objects(
-                env=args.env, index_prefix=args.index_prefix
+                env=args.env, index_prefix=args.index_prefix, spec=spec
             ),
         }
         args.export_json.parent.mkdir(parents=True, exist_ok=True)
         args.export_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        print(f"Exported code-defined ELK bundle for env={args.env} -> {args.export_json}")
+        print(
+            f"Exported config-in-code ELK bundle for env={args.env} -> {args.export_json}"
+        )
         return 0
 
     if not args.kibana_url:
         print("Error: --kibana-url (or --export-json) is required", file=sys.stderr)
         return 2
 
-    provision(
+    urls = provision(
         env=args.env,
         index_prefix=args.index_prefix,
         retention_days=args.retention_days,
         es_url=args.es_url,
         kibana_url=args.kibana_url,
         api_key=args.api_key,
+        spec_path=args.config,
+        wait=args.wait,
+        set_default_data_view=args.set_default_data_view,
     )
-    print(
-        f"Provisioned Kibana dashboard: {args.kibana_url.rstrip('/')}/app/dashboards#/view/caatch-observability-{args.env}"
-    )
+    for url in urls:
+        print(f"Kibana Dashboard ready: {url}", flush=True)
     return 0
 
 

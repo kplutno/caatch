@@ -1,0 +1,299 @@
+{
+  "schema_version": "1.0",
+  "kibana_version": "8.17.4",
+  "index_template": {
+    "priority": 200,
+    "mappings": {
+      "properties": {
+        "@timestamp": { "type": "date" },
+        "environment": { "type": "keyword" },
+        "level": { "type": "keyword" },
+        "logger": { "type": "keyword" },
+        "message": {
+          "type": "text",
+          "fields": { "keyword": { "type": "keyword", "ignore_above": 256 } }
+        },
+        "request_id": { "type": "keyword" },
+        "latency_ms": { "type": "float" },
+        "client_ip": { "type": "keyword" },
+        "service": {
+          "properties": {
+            "name": { "type": "keyword" },
+            "version": { "type": "keyword" },
+            "environment": { "type": "keyword" }
+          }
+        },
+        "event": {
+          "properties": {
+            "kind": { "type": "keyword" },
+            "category": { "type": "keyword" },
+            "action": { "type": "keyword" },
+            "outcome": { "type": "keyword" }
+          }
+        },
+        "http": {
+          "properties": {
+            "method": { "type": "keyword" },
+            "path": { "type": "keyword" },
+            "route": { "type": "keyword" },
+            "query": { "type": "keyword" },
+            "status_code": { "type": "integer" },
+            "status_class": { "type": "keyword" }
+          }
+        },
+        "pipeline": {
+          "properties": {
+            "name": { "type": "keyword" },
+            "duration_ms": { "type": "float" }
+          }
+        },
+        "quality": {
+          "properties": {
+            "overall_score": { "type": "float" },
+            "overall_status": { "type": "keyword" },
+            "passed_checks": { "type": "integer" },
+            "warned_checks": { "type": "integer" },
+            "failed_checks": { "type": "integer" }
+          }
+        },
+        "graph": {
+          "properties": {
+            "total_entities": { "type": "long" },
+            "total_connections": { "type": "long" },
+            "total_sources": { "type": "long" },
+            "total_media_outlets": { "type": "long" }
+          }
+        },
+        "user": {
+          "properties": {
+            "email": { "type": "keyword" },
+            "role": { "type": "keyword" }
+          }
+        },
+        "error": {
+          "properties": {
+            "type": { "type": "keyword" },
+            "message": { "type": "text" }
+          }
+        }
+      }
+    }
+  },
+  "visualizations": [
+    {
+      "id": "caatch-vis-requests-{env}",
+      "title": "[{ENV}] API Requests by Status Class",
+      "type": "histogram",
+      "query": "event.kind : \"http_request\"",
+      "aggs": [
+        { "id": "1", "enabled": true, "type": "count", "schema": "metric", "params": {} },
+        { "id": "2", "enabled": true, "type": "date_histogram", "schema": "segment", "params": { "field": "@timestamp", "interval": "auto" } },
+        { "id": "3", "enabled": true, "type": "terms", "schema": "group", "params": { "field": "http.status_class", "size": 5, "order": "desc", "orderBy": "1" } }
+      ],
+      "params": {
+        "type": "histogram",
+        "addTooltip": true,
+        "addLegend": true,
+        "legendPosition": "right",
+        "seriesParams": [
+          {
+            "show": true,
+            "type": "histogram",
+            "mode": "stacked",
+            "data": { "label": "Count", "id": "1" },
+            "valueAxis": "ValueAxis-1"
+          }
+        ]
+      }
+    },
+    {
+      "id": "caatch-vis-latency-{env}",
+      "title": "[{ENV}] API Latency Percentiles (p50 / p95 / p99 ms)",
+      "type": "line",
+      "query": "event.kind : \"http_request\"",
+      "aggs": [
+        { "id": "1", "enabled": true, "type": "percentiles", "schema": "metric", "params": { "field": "latency_ms", "percents": [50, 95, 99] } },
+        { "id": "2", "enabled": true, "type": "date_histogram", "schema": "segment", "params": { "field": "@timestamp", "interval": "auto" } }
+      ],
+      "params": {
+        "type": "line",
+        "addTooltip": true,
+        "addLegend": true,
+        "legendPosition": "right"
+      }
+    },
+    {
+      "id": "caatch-vis-routes-{env}",
+      "title": "[{ENV}] Top API Routes (Requests & Avg Latency ms)",
+      "type": "table",
+      "query": "event.kind : \"http_request\"",
+      "aggs": [
+        { "id": "1", "enabled": true, "type": "count", "schema": "metric", "params": { "customLabel": "Requests" } },
+        { "id": "2", "enabled": true, "type": "avg", "schema": "metric", "params": { "field": "latency_ms", "customLabel": "Avg ms" } },
+        { "id": "3", "enabled": true, "type": "max", "schema": "metric", "params": { "field": "latency_ms", "customLabel": "Max ms" } },
+        { "id": "4", "enabled": true, "type": "terms", "schema": "bucket", "params": { "field": "http.route", "size": 15, "order": "desc", "orderBy": "1", "customLabel": "Route" } }
+      ],
+      "params": {
+        "perPage": 10,
+        "showPartialRows": false,
+        "showTotal": false
+      }
+    },
+    {
+      "id": "caatch-vis-services-{env}",
+      "title": "[{ENV}] Log Volume by Service & Level",
+      "type": "histogram",
+      "query": "",
+      "aggs": [
+        { "id": "1", "enabled": true, "type": "count", "schema": "metric", "params": {} },
+        { "id": "2", "enabled": true, "type": "terms", "schema": "segment", "params": { "field": "service.name", "size": 10, "order": "desc", "orderBy": "1" } },
+        { "id": "3", "enabled": true, "type": "terms", "schema": "group", "params": { "field": "level", "size": 5, "order": "desc", "orderBy": "1" } }
+      ],
+      "params": {
+        "type": "histogram",
+        "addTooltip": true,
+        "addLegend": true,
+        "legendPosition": "right",
+        "seriesParams": [
+          {
+            "show": true,
+            "type": "histogram",
+            "mode": "stacked",
+            "data": { "label": "Count", "id": "1" },
+            "valueAxis": "ValueAxis-1"
+          }
+        ]
+      }
+    },
+    {
+      "id": "caatch-vis-pipelines-{env}",
+      "title": "[{ENV}] Pipeline & Precompute Runs (Count & Avg Duration ms)",
+      "type": "table",
+      "query": "event.kind : \"pipeline_run\"",
+      "aggs": [
+        { "id": "1", "enabled": true, "type": "count", "schema": "metric", "params": { "customLabel": "Runs" } },
+        { "id": "2", "enabled": true, "type": "avg", "schema": "metric", "params": { "field": "pipeline.duration_ms", "customLabel": "Avg ms" } },
+        { "id": "3", "enabled": true, "type": "max", "schema": "metric", "params": { "field": "pipeline.duration_ms", "customLabel": "Max ms" } },
+        { "id": "4", "enabled": true, "type": "terms", "schema": "bucket", "params": { "field": "pipeline.name", "size": 15, "order": "desc", "orderBy": "1", "customLabel": "Pipeline" } }
+      ],
+      "params": {
+        "perPage": 12,
+        "showPartialRows": false,
+        "showTotal": false
+      }
+    },
+    {
+      "id": "caatch-vis-pipeline-timeline-{env}",
+      "title": "[{ENV}] Pipeline & Precompute Duration Over Time (ms)",
+      "type": "histogram",
+      "query": "event.kind : \"pipeline_run\"",
+      "aggs": [
+        { "id": "1", "enabled": true, "type": "avg", "schema": "metric", "params": { "field": "pipeline.duration_ms", "customLabel": "Avg Duration (ms)" } },
+        { "id": "2", "enabled": true, "type": "date_histogram", "schema": "segment", "params": { "field": "@timestamp", "interval": "auto" } },
+        { "id": "3", "enabled": true, "type": "terms", "schema": "group", "params": { "field": "pipeline.name", "size": 10, "order": "desc", "orderBy": "1" } }
+      ],
+      "params": {
+        "type": "histogram",
+        "addTooltip": true,
+        "addLegend": true,
+        "legendPosition": "right"
+      }
+    },
+    {
+      "id": "caatch-vis-quality-{env}",
+      "title": "[{ENV}] Data Quality Score Trend (0-100)",
+      "type": "line",
+      "query": "event.kind : \"quality_report\"",
+      "aggs": [
+        { "id": "1", "enabled": true, "type": "avg", "schema": "metric", "params": { "field": "quality.overall_score", "customLabel": "Quality Score" } },
+        { "id": "2", "enabled": true, "type": "date_histogram", "schema": "segment", "params": { "field": "@timestamp", "interval": "auto" } }
+      ],
+      "params": {
+        "type": "line",
+        "addTooltip": true,
+        "addLegend": true,
+        "legendPosition": "right"
+      }
+    },
+    {
+      "id": "caatch-vis-graph-{env}",
+      "title": "[{ENV}] Knowledge Graph Size (Entities & Connections)",
+      "type": "metric",
+      "query": "event.kind : \"quality_report\"",
+      "aggs": [
+        { "id": "1", "enabled": true, "type": "max", "schema": "metric", "params": { "field": "graph.total_entities", "customLabel": "Entities" } },
+        { "id": "2", "enabled": true, "type": "max", "schema": "metric", "params": { "field": "graph.total_connections", "customLabel": "Connections" } }
+      ],
+      "params": {
+        "type": "metric",
+        "addTooltip": true,
+        "addLegend": false
+      }
+    },
+    {
+      "id": "caatch-vis-security-{env}",
+      "title": "[{ENV}] Security & Auth Audit Events (Logins, Lockouts, RBAC)",
+      "type": "histogram",
+      "query": "event.category : \"authentication\"",
+      "aggs": [
+        { "id": "1", "enabled": true, "type": "count", "schema": "metric", "params": {} },
+        { "id": "2", "enabled": true, "type": "date_histogram", "schema": "segment", "params": { "field": "@timestamp", "interval": "auto" } },
+        { "id": "3", "enabled": true, "type": "terms", "schema": "group", "params": { "field": "event.action", "size": 10, "order": "desc", "orderBy": "1" } }
+      ],
+      "params": {
+        "type": "histogram",
+        "addTooltip": true,
+        "addLegend": true,
+        "legendPosition": "right"
+      }
+    }
+  ],
+  "saved_searches": [
+    {
+      "id": "caatch-search-logs-{env}",
+      "title": "[{ENV}] Recent Structured Logs & Errors",
+      "query": "",
+      "columns": ["level", "service.name", "http.route", "http.status_code", "latency_ms", "pipeline.name", "message"]
+    },
+    {
+      "id": "caatch-search-pipeline-logs-{env}",
+      "title": "[{ENV}] Recent Pipeline & Precompute Runs",
+      "query": "event.kind : \"pipeline_run\" or service.name : \"ingestion\"",
+      "columns": ["level", "service.name", "pipeline.name", "pipeline.duration_ms", "event.outcome", "message"]
+    }
+  ],
+  "dashboards": [
+    {
+      "id": "caatch-observability-{env}",
+      "title": "Caatch Observability ({ENV})",
+      "description": "Config-in-code unified observability dashboard: HTTP traffic, latency percentiles, slow routes, ingestion/precompute pipelines, data quality, graph size, security audits, and live structured logs.",
+      "timeFrom": "now-24h",
+      "timeTo": "now",
+      "panels": [
+        { "type": "visualization", "ref_id": "caatch-vis-requests-{env}", "grid": { "x": 0, "y": 0, "w": 24, "h": 12 } },
+        { "type": "visualization", "ref_id": "caatch-vis-latency-{env}", "grid": { "x": 24, "y": 0, "w": 24, "h": 12 } },
+        { "type": "visualization", "ref_id": "caatch-vis-routes-{env}", "grid": { "x": 0, "y": 12, "w": 24, "h": 12 } },
+        { "type": "visualization", "ref_id": "caatch-vis-services-{env}", "grid": { "x": 24, "y": 12, "w": 24, "h": 12 } },
+        { "type": "visualization", "ref_id": "caatch-vis-pipelines-{env}", "grid": { "x": 0, "y": 24, "w": 24, "h": 12 } },
+        { "type": "visualization", "ref_id": "caatch-vis-quality-{env}", "grid": { "x": 24, "y": 24, "w": 24, "h": 12 } },
+        { "type": "visualization", "ref_id": "caatch-vis-security-{env}", "grid": { "x": 0, "y": 36, "w": 32, "h": 11 } },
+        { "type": "visualization", "ref_id": "caatch-vis-graph-{env}", "grid": { "x": 32, "y": 36, "w": 16, "h": 11 } },
+        { "type": "search", "ref_id": "caatch-search-logs-{env}", "grid": { "x": 0, "y": 47, "w": 48, "h": 16 } }
+      ]
+    },
+    {
+      "id": "caatch-pipelines-{env}",
+      "title": "Caatch Pipelines & Ingestion ({ENV})",
+      "description": "Config-in-code pipeline telemetry dashboard: precompute embeddings, ingest-stream throughput, weight refreshes, quality checks, and graph inventory.",
+      "timeFrom": "now-24h",
+      "timeTo": "now",
+      "panels": [
+        { "type": "visualization", "ref_id": "caatch-vis-pipelines-{env}", "grid": { "x": 0, "y": 0, "w": 24, "h": 12 } },
+        { "type": "visualization", "ref_id": "caatch-vis-pipeline-timeline-{env}", "grid": { "x": 24, "y": 0, "w": 24, "h": 12 } },
+        { "type": "visualization", "ref_id": "caatch-vis-quality-{env}", "grid": { "x": 0, "y": 12, "w": 30, "h": 11 } },
+        { "type": "visualization", "ref_id": "caatch-vis-graph-{env}", "grid": { "x": 30, "y": 12, "w": 18, "h": 11 } },
+        { "type": "search", "ref_id": "caatch-search-pipeline-logs-{env}", "grid": { "x": 0, "y": 23, "w": 48, "h": 16 } }
+      ]
+    }
+  ]
+}

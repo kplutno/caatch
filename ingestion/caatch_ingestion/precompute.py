@@ -3,8 +3,10 @@
 Moves ALL heavy batch computation off `caatch-backend` HTTP pods:
 1. Drains `dirty_work_queue` written asynchronously by interactive API/admin mutations.
 2. Applies `media_outlet` reliability/leaning ratings in bulk SQL when outlets change.
-3. Computes 128-dim orthogonal hybrid embeddings (`pub_embed_v1` / `event_embed_v1`) and
-   groups active publications onto matching `±72h` Events (freezing historical events).
+3. Computes 384-dim pretrained multilingual Transformer embeddings
+   (`sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` via ONNX Runtime)
+   and groups active publications onto matching `±72h` Events across languages
+   (freezing historical events).
 4. Pre-groups identical/syndicated cross-page articles into `event_mention_projection`.
 5. Precomputes Smart MMR person-event ranking (`connection.smart_rank_score`) and
    materializes `person_feed_projection` (`top_events_json` + `connection_breakdown_json`)
@@ -17,24 +19,30 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import time
 import unicodedata
 import uuid
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import asyncpg
+import numpy as np
 
+from caatch_ingestion.embeddings import (
+    DEFAULT_EMBEDDING_DIM,
+    EmbeddingProvider,
+    format_embedding_text,
+    get_default_embedder,
+)
 from caatch_ingestion.ids import connection_uuid
 
-PUB_VECTOR_DIM = 128
-PUB_VECTOR_VERSION = "pub_embed_v1"
-EVENT_VECTOR_VERSION = "event_embed_v1"
+PUB_VECTOR_DIM = DEFAULT_EMBEDDING_DIM
 
 _LATIN_TRANSLIT = str.maketrans(
     {
@@ -194,87 +202,70 @@ def _extract_blocking_tokens(title: str | None) -> set[str]:
     }
 
 
-def build_hybrid_embedding(
+def _emit_ecs_pipeline_log(
+    pipeline_name: str, *, stats: dict[str, Any], status: str = "success"
+) -> None:
+    """Emit an ECS-compatible JSON log line so Filebeat/Logstash populate ELK dashboards."""
+    if os.getenv("LOG_FORMAT", "json").lower() != "json":
+        return
+    duration_ms = float(stats.get("duration_ms") or 0.0)
+    env_name = os.getenv("ENVIRONMENT", "dev")
+    payload = {
+        "@timestamp": datetime.now(UTC).isoformat(),
+        "level": "INFO" if status == "success" else "ERROR",
+        "logger": "caatch.ingestion.pipeline",
+        "message": f"pipeline.{pipeline_name} completed in {duration_ms:.1f}ms",
+        "environment": env_name,
+        "service": {
+            "name": "ingestion",
+            "version": os.getenv("IMAGE_TAG", "local-dev"),
+            "environment": env_name,
+        },
+        "event": {"kind": "pipeline_run", "category": "pipeline", "outcome": status},
+        "pipeline": {
+            "name": pipeline_name,
+            "duration_ms": duration_ms,
+            "stats": stats,
+        },
+        "latency_ms": duration_ms,
+    }
+    print(json.dumps(payload, default=str, ensure_ascii=False), flush=True)
+
+
+def build_pretrained_embedding(
     *,
     title: str | None,
-    description: str | None,
-    country_code: str | None,
-    timestamp: datetime | None,
-    linked_entity_ids: Sequence[uuid.UUID] = (),
-    dim: int = PUB_VECTOR_DIM,
+    description: str | None = None,
+    country_code: str | None = None,
+    embedder: EmbeddingProvider | None = None,
 ) -> tuple[list[float], int]:
-    """Deterministic 128-dim orthogonal 3-channel hybrid embedding (pure CPU, <0.2ms)."""
-    vec = [0.0] * dim
-    title_words = [
-        w for w in _WORD_RE.findall(_fold_text(title)) if w not in _STOPWORDS
-    ]
-    desc_words = [
-        w for w in _WORD_RE.findall(_fold_text(description)) if w not in _STOPWORDS
-    ][:25]
-
-    lex_features: dict[str, float] = {}
-    for w in title_words:
-        lex_features[f"w:{w}"] = lex_features.get(f"w:{w}", 0.0) + 1.5
-        if len(w) >= 4:
-            lex_features[f"p4:{w[:4]}"] = lex_features.get(f"p4:{w[:4]}", 0.0) + 1.4
-            if len(w) >= 5:
-                lex_features[f"p5:{w[:5]}"] = lex_features.get(f"p5:{w[:5]}", 0.0) + 1.6
-            for idx in range(min(len(w) - 3, 6)):
-                ng = w[idx : idx + 4]
-                lex_features[f"c:{ng}"] = lex_features.get(f"c:{ng}", 0.0) + 0.75
-    for i in range(len(title_words) - 1):
-        bg = f"{title_words[i]}_{title_words[i + 1]}"
-        lex_features[f"b:{bg}"] = lex_features.get(f"b:{bg}", 0.0) + 1.2
-    for w in desc_words:
-        lex_features[f"w:{w}"] = lex_features.get(f"w:{w}", 0.0) + 0.6
-        if len(w) >= 4:
-            lex_features[f"p4:{w[:4]}"] = lex_features.get(f"p4:{w[:4]}", 0.0) + 0.5
-        if len(w) >= 5:
-            lex_features[f"p5:{w[:5]}"] = lex_features.get(f"p5:{w[:5]}", 0.0) + 0.6
-
-    ent_feats = {f"e:{eid}": 1.0 for eid in linked_entity_ids}
-    geo_feats: dict[str, float] = {}
-    if country_code:
-        geo_feats[f"cc:{country_code.upper()}"] = 1.0
-    if timestamp is not None:
-        day_ord = timestamp.replace(tzinfo=None).toordinal()
-        geo_feats[f"d:{day_ord // 3}"] = 1.0
-        geo_feats[f"d2:{(day_ord + 1) // 3}"] = 0.7
-
-    lex_dim = max(1, dim // 2)
-    ent_dim = max(1, (dim * 11) // 32)
-    geo_dim = max(1, dim - lex_dim - ent_dim)
-
-    def _project(
-        feats: dict[str, float], *, offset: int, width: int, energy_weight: float
-    ) -> int:
-        if not feats or width <= 0:
-            return 0
-        sub = [0.0] * width
-        for key, val in feats.items():
-            digest = hashlib.blake2b(key.encode("utf-8"), digest_size=8).digest()
-            bucket = int.from_bytes(digest[:4], "little") % width
-            sign = 1.0 if (digest[4] & 1) == 0 else -1.0
-            sub[bucket] += sign * val
-        sub_norm = math.sqrt(sum(x * x for x in sub))
-        if sub_norm <= 0.0:
-            return 0
-        scale = math.sqrt(energy_weight) / sub_norm
-        for i, val in enumerate(sub):
-            vec[offset + i] = val * scale
-        return len(feats)
-
-    fcnt = 0
-    fcnt += _project(lex_features, offset=0, width=lex_dim, energy_weight=0.50)
-    fcnt += _project(ent_feats, offset=lex_dim, width=ent_dim, energy_weight=0.35)
-    fcnt += _project(
-        geo_feats, offset=lex_dim + ent_dim, width=geo_dim, energy_weight=0.15
+    """Compute a pretrained multilingual embedding using the active exchangeable provider."""
+    text = format_embedding_text(
+        title=title, description=description, country_code=country_code
     )
+    enc = embedder or get_default_embedder()
+    vec = enc.embed_one(text)
+    token_estimate = max(1, len(text.split()))
+    return vec, token_estimate
 
-    vec_norm = math.sqrt(sum(x * x for x in vec))
-    if vec_norm > 0.0:
-        vec = [round(x / vec_norm, 5) for x in vec]
-    return vec, fcnt
+
+def _lexical_wire_vec(title: str | None, dim: int = 128) -> list[float]:
+    """Compact lexical vector used only for same-language wire-copy headline dedup."""
+    words = [w for w in _WORD_RE.findall(_fold_text(title)) if w not in _STOPWORDS]
+    vec = [0.0] * dim
+    for w in words:
+        feats = [f"w:{w}"]
+        if len(w) >= 4:
+            feats.append(f"p4:{w[:4]}")
+        for feat in feats:
+            digest = hashlib.blake2b(feat.encode("utf-8"), digest_size=8).digest()
+            bucket = int.from_bytes(digest[:4], "little") % dim
+            sign = 1.0 if (digest[4] & 1) == 0 else -1.0
+            vec[bucket] += sign
+    norm = math.sqrt(sum(x * x for x in vec))
+    if norm > 0.0:
+        return [round(x / norm, 5) for x in vec]
+    return vec
 
 
 def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
@@ -286,14 +277,14 @@ def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
 
 def _pub_event_score(
     *,
-    pub_vec: Sequence[float],
-    event_vec: Sequence[float],
+    cos_sim: float,
     pub_entities: set[uuid.UUID],
     event_entities: set[uuid.UUID],
     pub_time: datetime | None,
     event_time: datetime | None,
     max_time_gap_hours: float = 96.0,
 ) -> float:
+    """Combine pretrained semantic cosine, entity overlap, and temporal proximity."""
     if pub_time is not None and event_time is not None:
         gap_h = (
             abs(
@@ -307,15 +298,24 @@ def _pub_event_score(
             return 0.0
         time_sim = math.exp(-gap_h / 36.0)
     else:
+        gap_h = 0.0
         time_sim = 0.5
 
-    cos_sim = _cosine(pub_vec, event_vec)
-    if pub_entities and event_entities:
-        inter = len(pub_entities & event_entities)
+    clamped_cos = max(0.0, min(1.0, float(cos_sim)))
+    shared = (
+        pub_entities & event_entities if (pub_entities and event_entities) else set()
+    )
+    if shared:
+        if clamped_cos < 0.48:
+            return 0.0
         union = len(pub_entities | event_entities)
-        ent_sim = (inter / union) if union > 0 else 0.0
-        return round(0.55 * cos_sim + 0.30 * ent_sim + 0.15 * time_sim, 4)
-    return round(0.80 * cos_sim + 0.20 * time_sim, 4)
+        ent_sim = (len(shared) / union) if union > 0 else 0.0
+        return round(0.60 * clamped_cos + 0.25 * ent_sim + 0.15 * time_sim, 4)
+
+    # Pure cross-lingual semantic match (no shared entity links yet): require high precision
+    if clamped_cos < 0.72 or gap_h > 72.0:
+        return 0.0
+    return round(0.85 * clamped_cos + 0.15 * time_sim, 4)
 
 
 def _compute_person_event_utility(row: dict[str, Any]) -> float:
@@ -471,12 +471,7 @@ def _group_event_mention_rows(
 
     def _lex_vec(i: int) -> list[float]:
         if i not in lex_vecs:
-            lex_vecs[i], _ = build_hybrid_embedding(
-                title=norm_titles[i],
-                description=None,
-                country_code=None,
-                timestamp=None,
-            )
+            lex_vecs[i] = _lexical_wire_vec(norm_titles[i])
         return lex_vecs[i]
 
     for idx in range(n):
@@ -671,8 +666,12 @@ async def _cluster_active_publications(
     lookback_hours: float,
     max_publications: int,
     min_similarity: float,
+    embedder: EmbeddingProvider | None = None,
 ) -> tuple[int, int, int, set[uuid.UUID], set[uuid.UUID]]:
-    """Embed active/new publications and match them onto ±lookback_hours Events in-worker."""
+    """Embed active/new publications with the active exchangeable provider and match onto ±lookback_hours Events."""
+    enc = embedder or get_default_embedder()
+    pub_vec_ver = enc.pub_vector_version
+    ev_vec_ver = enc.event_vector_version
     now = datetime.now(UTC).replace(tzinfo=None)
     cutoff = now - timedelta(hours=lookback_hours)
 
@@ -698,7 +697,7 @@ async def _cluster_active_publications(
             ORDER BY e.published_at DESC NULLS LAST
             LIMIT $3
             """,
-            PUB_VECTOR_VERSION,
+            pub_vec_ver,
             cutoff,
             max_publications,
         )
@@ -772,7 +771,7 @@ async def _cluster_active_publications(
             else:
                 event_entities[row["source_id"]].add(row["target_id"])
 
-    # Load already-persisted event vectors
+    # Load already-persisted event vectors for the active model version
     cached_ev_vecs: dict[uuid.UUID, list[float]] = {}
     if ev_id_list:
         for off in range(0, len(ev_id_list), 1000):
@@ -783,101 +782,126 @@ async def _cluster_active_publications(
                 WHERE entity_id = ANY($1::uuid[]) AND vector_version = $2
                 """,
                 ev_id_list[off : off + 1000],
-                EVENT_VECTOR_VERSION,
+                ev_vec_ver,
             ):
                 try:
                     parsed = json.loads(vr["vector_json"])
-                    if isinstance(parsed, list) and len(parsed) == PUB_VECTOR_DIM:
+                    if isinstance(parsed, list) and len(parsed) > 0:
                         cached_ev_vecs[vr["entity_id"]] = [float(x) for x in parsed]
                 except (TypeError, ValueError):
                     continue
 
     event_vecs: dict[uuid.UUID, list[float]] = {}
     new_ev_vec_rows: list[tuple[uuid.UUID, int, str, float, int, str, datetime]] = []
-    events_by_entity: dict[uuid.UUID, list[uuid.UUID]] = defaultdict(list)
-    events_by_token: dict[str, list[uuid.UUID]] = defaultdict(list)
 
-    for ev in candidate_events:
-        eid = ev["id"]
-        if eid in cached_ev_vecs:
-            event_vecs[eid] = cached_ev_vecs[eid]
-        else:
-            vec, fcnt = build_hybrid_embedding(
+    uncached_events = [ev for ev in candidate_events if ev["id"] not in cached_ev_vecs]
+    for eid, vec in cached_ev_vecs.items():
+        event_vecs[eid] = vec
+
+    if uncached_events:
+        ev_texts = [
+            format_embedding_text(
                 title=ev["name"],
                 description=ev["description"],
                 country_code=ev["country_code"],
-                timestamp=ev["occurred_at"] or ev["published_at"] or ev["ingested_at"],
-                linked_entity_ids=list(event_entities.get(eid, ())),
             )
+            for ev in uncached_events
+        ]
+        ev_batch_vecs = enc.embed_texts(ev_texts)
+        for ev, text_val, vec in zip(
+            uncached_events, ev_texts, ev_batch_vecs, strict=True
+        ):
+            eid = ev["id"]
             event_vecs[eid] = vec
             new_ev_vec_rows.append(
                 (
                     eid,
-                    PUB_VECTOR_DIM,
+                    len(vec),
                     json.dumps(vec),
                     1.0,
-                    fcnt,
-                    EVENT_VECTOR_VERSION,
+                    max(1, len(text_val.split())),
+                    ev_vec_ver,
                     now,
                 )
             )
-        for le in event_entities.get(eid, ()):
-            events_by_entity[le].append(eid)
-        for tok in _extract_blocking_tokens(ev["name"]):
-            if len(events_by_token[tok]) < 150:
-                events_by_token[tok].append(eid)
+
+    pub_texts = [
+        format_embedding_text(
+            title=pub["name"],
+            description=pub["description"],
+            country_code=pub["country_code"],
+        )
+        for pub in target_pubs
+    ]
+    pub_batch_vecs = enc.embed_texts(pub_texts)
 
     pub_vec_rows: list[tuple[uuid.UUID, int, str, float, int, str, datetime]] = []
     new_links: list[tuple[uuid.UUID, uuid.UUID, uuid.UUID, str, datetime | None]] = []
     touched_events: set[uuid.UUID] = set()
     touched_people: set[uuid.UUID] = set()
 
-    for pub in target_pubs:
+    # Vectorized cosine similarity matrix (N_pubs x N_events) finds cross-lingual matches in ~10ms
+    pub_dim = len(pub_batch_vecs[0]) if pub_batch_vecs else enc.dim
+    ordered_ev_ids = [
+        ev["id"]
+        for ev in candidate_events
+        if ev["id"] in event_vecs and len(event_vecs[ev["id"]]) == pub_dim
+    ]
+    sim_matrix: np.ndarray | None = None
+    if ordered_ev_ids and pub_batch_vecs:
+        ev_mat = np.asarray(
+            [event_vecs[eid] for eid in ordered_ev_ids], dtype=np.float32
+        )
+        pub_mat = np.asarray(pub_batch_vecs, dtype=np.float32)
+        sim_matrix = pub_mat @ ev_mat.T
+
+    for p_idx, (pub, p_text, p_vec) in enumerate(
+        zip(target_pubs, pub_texts, pub_batch_vecs, strict=True)
+    ):
         pid = pub["id"]
         p_ents = pub_entities.get(pid, set())
         p_time = pub["published_at"] or pub["occurred_at"] or pub["ingested_at"]
-        p_vec, p_fcnt = build_hybrid_embedding(
-            title=pub["name"],
-            description=pub["description"],
-            country_code=pub["country_code"],
-            timestamp=p_time,
-            linked_entity_ids=list(p_ents),
-        )
         pub_vec_rows.append(
             (
                 pid,
-                PUB_VECTOR_DIM,
+                len(p_vec),
                 json.dumps(p_vec),
                 1.0,
-                p_fcnt,
-                PUB_VECTOR_VERSION,
+                max(1, len(p_text.split())),
+                pub_vec_ver,
                 now,
             )
         )
 
-        cand_hits: dict[uuid.UUID, int] = defaultdict(int)
-        for le in p_ents:
-            for eid in events_by_entity.get(le, ()):
-                cand_hits[eid] += 2
-        for tok in _extract_blocking_tokens(pub["name"]):
-            for eid in events_by_token.get(tok, ()):
-                cand_hits[eid] += 1
+        if sim_matrix is None:
+            continue
+
+        sim_row = sim_matrix[p_idx]
+        cand_indices = np.flatnonzero(sim_row >= 0.48)
+        if cand_indices.size == 0:
+            continue
 
         already = existing_pub_events.get(pid, set())
         matches: list[tuple[float, uuid.UUID]] = []
-        for eid, hits in cand_hits.items():
-            if hits < 2 or eid in already:
+        for c_idx in cand_indices.tolist():
+            eid = ordered_ev_ids[c_idx]
+            if eid in already:
                 continue
             ev = ev_by_id[eid]
+            e_ents = event_entities.get(eid, set())
             sim = _pub_event_score(
-                pub_vec=p_vec,
-                event_vec=event_vecs[eid],
+                cos_sim=float(sim_row[c_idx]),
                 pub_entities=p_ents,
-                event_entities=event_entities.get(eid, set()),
+                event_entities=e_ents,
                 pub_time=p_time,
                 event_time=ev["occurred_at"] or ev["published_at"] or ev["ingested_at"],
             )
-            if sim >= min_similarity:
+            eff_threshold = (
+                min_similarity
+                if (p_ents and e_ents and (p_ents & e_ents))
+                else max(min_similarity, 0.74)
+            )
+            if sim >= eff_threshold:
                 matches.append((sim, eid))
         matches.sort(key=lambda pair: pair[0], reverse=True)
 
@@ -887,7 +911,13 @@ async def _cluster_active_publications(
                 p_time or ev_by_id[eid]["occurred_at"] or ev_by_id[eid]["published_at"]
             )
             new_links.append(
-                (cid, pid, eid, f"Grouped via hybrid embedding (sim={sim:.2f})", ev_dt)
+                (
+                    cid,
+                    pid,
+                    eid,
+                    f"Grouped via pretrained multilingual embedding (sim={sim:.2f})",
+                    ev_dt,
+                )
             )
             touched_events.add(eid)
             touched_people.update(event_persons.get(eid, ()))
@@ -925,7 +955,7 @@ async def _cluster_active_publications(
     # Bulk insert deterministic MENTIONS connections
     links_created = 0
     for off in range(0, len(new_links), 500):
-        chunk = new_links[off : off + 500]
+        link_chunk = new_links[off : off + 500]
         res = await conn.execute(
             """
             INSERT INTO connection
@@ -938,16 +968,16 @@ async def _cluster_active_publications(
             ) AS u(id, src, dst, descr, eff)
             ON CONFLICT (id) DO NOTHING
             """,
-            [r[0] for r in chunk],
-            [r[1] for r in chunk],
-            [r[2] for r in chunk],
-            [r[3] for r in chunk],
-            [r[4] for r in chunk],
+            [r[0] for r in link_chunk],
+            [r[1] for r in link_chunk],
+            [r[2] for r in link_chunk],
+            [r[3] for r in link_chunk],
+            [r[4] for r in link_chunk],
         )
         try:
             links_created += int(res.split()[-1])
         except (ValueError, IndexError):
-            links_created += len(chunk)
+            links_created += len(link_chunk)
 
     return (
         len(pub_vec_rows),
@@ -1255,6 +1285,7 @@ async def run_ingestion_precompute(
     max_publications: int = 1000,
     limit_event_projections: int = 2000,
     limit_person_projections: int = 3000,
+    embedder: EmbeddingProvider | None = None,
 ) -> PrecomputeStats:
     """Execute one offline/nearline precomputation pass directly from `caatch-ingestion`."""
     t0 = time.perf_counter()
@@ -1322,7 +1353,8 @@ async def run_ingestion_precompute(
                 publication_ids=list(queued_pub_ids),
                 lookback_hours=lookback_hours,
                 max_publications=max_publications,
-                min_similarity=0.62,
+                min_similarity=0.64,
+                embedder=embedder,
             )
             pubs_emb += pe
             evs_emb += ee
@@ -1336,7 +1368,8 @@ async def run_ingestion_precompute(
                 publication_ids=None,
                 lookback_hours=lookback_hours,
                 max_publications=max_publications,
-                min_similarity=0.62,
+                min_similarity=0.64,
+                embedder=embedder,
             )
             pubs_emb += pe
             evs_emb += ee
@@ -1381,7 +1414,7 @@ async def run_ingestion_precompute(
                 now_done,
             )
 
-        return PrecomputeStats(
+        stats = PrecomputeStats(
             queue_items_drained=len(queue_ids),
             media_ratings_applied=media_applied,
             publications_embedded=pubs_emb,
@@ -1392,5 +1425,7 @@ async def run_ingestion_precompute(
             smart_ranks_updated=smart_ranks,
             duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
         )
+        _emit_ecs_pipeline_log("precompute", stats=asdict(stats), status="success")
+        return stats
     finally:
         await conn.close()

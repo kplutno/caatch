@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import signal
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -16,7 +17,7 @@ from caatch_ingestion.loader import (
     load_parquet_to_database,
 )
 from caatch_ingestion.pipeline import _known_entities_by_name, run_ingest
-from caatch_ingestion.precompute import run_ingestion_precompute
+from caatch_ingestion.precompute import _emit_ecs_pipeline_log, run_ingestion_precompute
 from caatch_ingestion.publications import fetch_rss_publications
 from caatch_ingestion.retry import RetryPolicy, retry_async
 from caatch_ingestion.sinks import DataSink, SinkMetrics, build_sink
@@ -478,6 +479,7 @@ async def run_stream_cycle(
     gdelt_client: GdeltClient | None = None,
 ) -> StreamCycleResult:
     """Execute one sturdy low-memory streaming ingestion cycle with auto-backfill."""
+    t_cycle = time.perf_counter()
     policy = retry_policy or RetryPolicy()
     resolved = cfg.filter.resolve()
     gdelt_wm_key = f"gdelt:{resolved.fingerprint()}"
@@ -668,6 +670,19 @@ async def run_stream_cycle(
             error=f"{total_failed} slice(s) queued for backfill"
             if total_failed > 0
             else None,
+        )
+        _emit_ecs_pipeline_log(
+            "ingest_stream",
+            stats={
+                "duration_ms": round((time.perf_counter() - t_cycle) * 1000.0, 2),
+                "slices_processed": total_processed,
+                "slices_failed": total_failed,
+                "events_matched": total_events,
+                "entities_emitted": ent_total,
+                "connections_emitted": conn_total,
+                "sources_emitted": src_total,
+            },
+            status="success" if total_failed == 0 else "partial_failure",
         )
         return StreamCycleResult(
             filter_summary=resolved.summary(),

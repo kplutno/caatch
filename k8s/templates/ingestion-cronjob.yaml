@@ -72,6 +72,22 @@ spec:
               {{- end }}
               - name: POLARS_MAX_THREADS
                 value: {{ .Values.ingestion.polarsMaxThreads | quote }}
+              - name: ENVIRONMENT
+                value: {{ .Values.environment | quote }}
+              - name: IMAGE_TAG
+                value: {{ .Values.ingestion.image.tag | quote }}
+              - name: LOG_FORMAT
+                value: {{ .Values.observability.logging.format | quote }}
+              - name: CAATCH_EMBEDDING_BACKEND
+                value: {{ .Values.ingestion.embeddings.backend | quote }}
+              - name: CAATCH_EMBEDDING_MODEL
+                value: {{ .Values.ingestion.embeddings.model | quote }}
+              - name: CAATCH_EMBEDDING_THREADS
+                value: {{ .Values.ingestion.embeddings.threads | quote }}
+              {{- if .Values.ingestion.embeddings.apiBase }}
+              - name: CAATCH_EMBEDDING_API_BASE
+                value: {{ .Values.ingestion.embeddings.apiBase | quote }}
+              {{- end }}
             resources:
               {{- toYaml .Values.ingestion.resources | nindent 14 }}
             securityContext:
@@ -131,6 +147,22 @@ spec:
             env:
               - name: POLARS_MAX_THREADS
                 value: {{ .Values.ingestion.polarsMaxThreads | quote }}
+              - name: ENVIRONMENT
+                value: {{ .Values.environment | quote }}
+              - name: IMAGE_TAG
+                value: {{ .Values.ingestion.image.tag | quote }}
+              - name: LOG_FORMAT
+                value: {{ .Values.observability.logging.format | quote }}
+              - name: CAATCH_EMBEDDING_BACKEND
+                value: {{ .Values.ingestion.embeddings.backend | quote }}
+              - name: CAATCH_EMBEDDING_MODEL
+                value: {{ .Values.ingestion.embeddings.model | quote }}
+              - name: CAATCH_EMBEDDING_THREADS
+                value: {{ .Values.ingestion.embeddings.threads | quote }}
+              {{- if .Values.ingestion.embeddings.apiBase }}
+              - name: CAATCH_EMBEDDING_API_BASE
+                value: {{ .Values.ingestion.embeddings.apiBase | quote }}
+              {{- end }}
             resources:
               {{- toYaml .Values.ingestion.resources | nindent 14 }}
             securityContext:
@@ -188,6 +220,22 @@ spec:
             env:
               - name: POLARS_MAX_THREADS
                 value: {{ .Values.ingestion.polarsMaxThreads | quote }}
+              - name: ENVIRONMENT
+                value: {{ .Values.environment | quote }}
+              - name: IMAGE_TAG
+                value: {{ .Values.ingestion.image.tag | quote }}
+              - name: LOG_FORMAT
+                value: {{ .Values.observability.logging.format | quote }}
+              - name: CAATCH_EMBEDDING_BACKEND
+                value: {{ .Values.ingestion.embeddings.backend | quote }}
+              - name: CAATCH_EMBEDDING_MODEL
+                value: {{ .Values.ingestion.embeddings.model | quote }}
+              - name: CAATCH_EMBEDDING_THREADS
+                value: {{ .Values.ingestion.embeddings.threads | quote }}
+              {{- if .Values.ingestion.embeddings.apiBase }}
+              - name: CAATCH_EMBEDDING_API_BASE
+                value: {{ .Values.ingestion.embeddings.apiBase | quote }}
+              {{- end }}
             resources:
               {{- toYaml .Values.ingestion.resources | nindent 14 }}
             securityContext:
@@ -556,13 +604,29 @@ spec:
             env:
               - name: DATABASE_URL
                 value: {{ $dbUrl | quote }}
+              - name: ENVIRONMENT
+                value: {{ .Values.environment | quote }}
+              - name: IMAGE_TAG
+                value: {{ .Values.ingestion.image.tag | quote }}
+              - name: LOG_FORMAT
+                value: {{ .Values.observability.logging.format | quote }}
+              - name: CAATCH_EMBEDDING_BACKEND
+                value: {{ .Values.ingestion.embeddings.backend | quote }}
+              - name: CAATCH_EMBEDDING_MODEL
+                value: {{ .Values.ingestion.embeddings.model | quote }}
+              - name: CAATCH_EMBEDDING_THREADS
+                value: {{ .Values.ingestion.embeddings.threads | quote }}
+              {{- if .Values.ingestion.embeddings.apiBase }}
+              - name: CAATCH_EMBEDDING_API_BASE
+                value: {{ .Values.ingestion.embeddings.apiBase | quote }}
+              {{- end }}
             resources:
               requests:
-                cpu: 25m
+                cpu: 100m
                 memory: 128Mi
               limits:
-                cpu: 500m
-                memory: 512Mi
+                cpu: 2000m
+                memory: 1536Mi
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:

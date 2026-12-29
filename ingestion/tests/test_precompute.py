@@ -1,43 +1,213 @@
-"""Unit tests for in-ingestion precompute embeddings, MMR ranking, and cross-page grouping."""
+"""Unit tests for in-ingestion pretrained multilingual embeddings, MMR ranking, and cross-page grouping."""
 
+import math
 import uuid
 from datetime import datetime, timedelta
 
+import httpx
+import pytest
+
+from caatch_ingestion.embeddings import (
+    DEFAULT_EMBEDDING_DIM,
+    DEFAULT_EMBEDDING_MODEL,
+    EmbeddingConfig,
+    EmbeddingProvider,
+    OpenAICompatEmbeddingProvider,
+    PretrainedMultilingualEmbedder,
+    create_embedding_provider,
+    derive_model_version_slug,
+    format_embedding_text,
+    list_embedding_providers,
+    register_embedding_provider,
+)
 from caatch_ingestion.precompute import (
+    PUB_VECTOR_DIM,
     _cosine,
     _group_event_mention_rows,
+    _pub_event_score,
     _rank_events_mmr,
-    build_hybrid_embedding,
+    build_pretrained_embedding,
 )
 
 
-def test_ingestion_hybrid_embedding_aligns_inflected_polish_and_entities() -> None:
+def test_exchangeable_embedding_providers_registry_and_version_tags() -> None:
+    """Embedding backend/model can be swapped cleanly without changing pipeline code."""
+    providers = list_embedding_providers()
+    assert {"fastembed", "openai_compat", "hash"}.issubset(set(providers))
+
+    # 1. Auto-derived version tags distinguish models so upgrades trigger clean re-embedding
+    assert (
+        derive_model_version_slug("fastembed", DEFAULT_EMBEDDING_MODEL)
+        == "paraphrase_minilm_v1"
+    )
+    assert (
+        derive_model_version_slug("openai_compat", "text-embedding-3-large")
+        == "openai_compat_text_embedding_3_large"
+    )
+
+    # 2. Hash fallback provider
+    hash_p = create_embedding_provider(
+        EmbeddingConfig(backend="hash", model_name="hash-test", dim_override=64)
+    )
+    assert isinstance(hash_p, EmbeddingProvider)
+    h_vecs = hash_p.embed_texts(["Warsaw NATO summit", "Warsaw NATO summit"])
+    assert len(h_vecs[0]) == 64
+    assert _cosine(h_vecs[0], h_vecs[1]) > 0.99
+    assert hash_p.pub_vector_version == "pub_hash_hash_test"
+
+    # 3. OpenAI-compatible remote HTTP provider (vLLM / TEI / OpenAI / Gemini / Ollama)
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/embeddings")
+        assert request.headers.get("authorization") == "Bearer test-secret"
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"index": 1, "embedding": [0.0, 3.0, 4.0]},
+                    {"index": 0, "embedding": [3.0, 4.0, 0.0]},
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(_mock_handler)
+    with httpx.Client(transport=transport) as client:
+        remote_p = OpenAICompatEmbeddingProvider(
+            EmbeddingConfig(
+                backend="openai_compat",
+                model_name="text-embedding-3-small",
+                api_base="https://embed.example.com/v1",
+                api_key="test-secret",
+            ),
+            http_client=client,
+        )
+        r_vecs = remote_p.embed_texts(["First", "Second"])
+        assert len(r_vecs) == 2
+        assert remote_p.dim == 3
+        assert abs(r_vecs[0][0] - 0.6) < 1e-4
+        assert abs(r_vecs[1][2] - 0.8) < 1e-4
+        assert remote_p.pub_vector_version == "pub_openai_compat_text_embedding_3_small"
+
+    # 4. Custom provider registration works without modifying precompute code
+    class _DummyCustomProvider:
+        backend = "custom_test"
+        model_name = "my-custom-v2"
+        dim = 4
+        pub_vector_version = "pub_custom_test_v2"
+        event_vector_version = "event_custom_test_v2"
+
+        def warm_up(self) -> int:
+            return 4
+
+        def embed_texts(self, texts, *, batch_size=None):  # type: ignore[no-untyped-def]
+            return [[0.5, 0.5, 0.5, 0.5] for _ in texts]
+
+        def embed_one(self, text: str) -> list[float]:
+            return [0.5, 0.5, 0.5, 0.5]
+
+    register_embedding_provider("custom_test", lambda _cfg: _DummyCustomProvider())
+    custom_p = create_embedding_provider(
+        EmbeddingConfig(backend="custom_test", model_name="my-custom-v2")
+    )
+    assert custom_p.embed_one("hello") == [0.5, 0.5, 0.5, 0.5]
+    assert custom_p.pub_vector_version == "pub_custom_test_v2"
+
+    with pytest.raises(ValueError, match="Unknown embedding backend"):
+        create_embedding_provider(EmbeddingConfig(backend="nonexistent_backend"))
+
+
+def test_pretrained_multilingual_embedding_aligns_cross_lingual_news() -> None:
+    """Real pretrained ONNX model aligns Polish, English, and German coverage of the same story."""
+    embedder = PretrainedMultilingualEmbedder(
+        EmbeddingConfig(model_name=DEFAULT_EMBEDDING_MODEL, backend="fastembed")
+    )
+    texts = [
+        format_embedding_text(
+            title="Tusk i Sikorski rozmawiają o bezpieczeństwie NATO w Warszawie",
+            description="Premier Polski i szef MSZ omawiają obronę wschodniej flanki.",
+            country_code="PL",
+        ),
+        format_embedding_text(
+            title="Polish PM Donald Tusk and FM Sikorski discuss NATO eastern flank defense in Warsaw",
+            description="Talks focus on European security and alliance deterrence.",
+            country_code="PL",
+        ),
+        format_embedding_text(
+            title="Polens Regierungschef Tusk spricht in Warschau über NATO-Verteidigung",
+            description="Gespräche zur europäischen Sicherheit.",
+            country_code="DE",
+        ),
+        format_embedding_text(
+            title="Local museum opens ancient pottery exhibition in Lisbon",
+            description="Culture news featuring ceramic artifacts.",
+            country_code="PT",
+        ),
+    ]
+    vecs = embedder.embed_texts(texts)
+    assert len(vecs) == 4
+    assert all(len(v) == DEFAULT_EMBEDDING_DIM == PUB_VECTOR_DIM == 384 for v in vecs)
+    # Unit-normalized vectors
+    for v in vecs:
+        assert abs(math.sqrt(sum(x * x for x in v)) - 1.0) < 1e-3
+
+    # Cross-lingual PL <-> EN and PL <-> DE same story align strongly
+    assert _cosine(vecs[0], vecs[1]) > 0.80
+    assert _cosine(vecs[0], vecs[2]) > 0.72
+    # Unrelated cultural story stays clearly separated
+    assert _cosine(vecs[0], vecs[3]) < 0.30
+
+    # Single-document helper also produces 384-dim vectors
+    v_single, tok_cnt = build_pretrained_embedding(
+        title="EU leaders meet in Brussels on defense spending",
+        description="Joint summit on European defense.",
+        country_code="BE",
+        embedder=embedder,
+    )
+    assert len(v_single) == 384
+    assert tok_cnt >= 5
+
+
+def test_pub_event_score_handles_cross_lingual_and_entity_overlap() -> None:
     now = datetime(2026, 12, 29, 10, 0, 0)
     tusk_id = uuid.uuid4()
-    v1, f1 = build_hybrid_embedding(
-        title="Tusk i Sikorski o bezpieczeństwie Europy w Warszawie",
-        description="Rozmowy o obronie Polski i NATO.",
-        country_code="PL",
-        timestamp=now,
-        linked_entity_ids=[tusk_id],
+    # Cross-lingual pure semantic match (no shared entities yet) passes high threshold
+    pure_semantic = _pub_event_score(
+        cos_sim=0.86,
+        pub_entities=set(),
+        event_entities=set(),
+        pub_time=now,
+        event_time=now + timedelta(hours=3),
     )
-    v2, f2 = build_hybrid_embedding(
-        title="Spotkanie Tuska i Sikorskiego w Warszawie w sprawie bezpieczeństwa",
-        description="Polska i NATO omawiają obronę Europy.",
-        country_code="PL",
-        timestamp=now + timedelta(hours=2),
-        linked_entity_ids=[tusk_id],
+    assert pure_semantic >= 0.80
+
+    # Low semantic similarity without shared entities is rejected
+    weak_semantic = _pub_event_score(
+        cos_sim=0.58,
+        pub_entities=set(),
+        event_entities=set(),
+        pub_time=now,
+        event_time=now + timedelta(hours=1),
     )
-    v_other, _ = build_hybrid_embedding(
-        title="Local museum opens pottery exhibition in Lisbon",
-        description="Culture news.",
-        country_code="PT",
-        timestamp=now - timedelta(days=20),
-        linked_entity_ids=[uuid.uuid4()],
+    assert weak_semantic == 0.0
+
+    # Shared entity boosts moderate cosine cleanly
+    with_entity = _pub_event_score(
+        cos_sim=0.62,
+        pub_entities={tusk_id},
+        event_entities={tusk_id},
+        pub_time=now,
+        event_time=now + timedelta(hours=4),
     )
-    assert f1 > 0 and f2 > 0
-    assert _cosine(v1, v2) > 0.65
-    assert _cosine(v1, v_other) < 0.20
+    assert with_entity >= 0.70
+
+    # Outside time horizon is always vetoed
+    stale = _pub_event_score(
+        cos_sim=0.95,
+        pub_entities={tusk_id},
+        event_entities={tusk_id},
+        pub_time=now,
+        event_time=now - timedelta(days=10),
+    )
+    assert stale == 0.0
 
 
 def test_ingestion_mmr_ranking_and_cross_page_article_grouping() -> None:
