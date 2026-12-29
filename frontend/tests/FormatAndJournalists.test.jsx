@@ -183,7 +183,7 @@ describe('PersonDetail journalist badge and smart event sort toggle', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders Journalist badge, defaults to Events tab without All tab or sort toggle', async () => {
+  it('renders Journalist badge, defaults to Current tab without All tab or sort toggle', async () => {
     render(<PersonDetailPage />);
 
     expect(
@@ -195,7 +195,10 @@ describe('PersonDetail journalist badge and smart event sort toggle', () => {
       screen.queryByRole('group', { name: 'Sort events' })
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole('tab', { name: 'Events', selected: true })
+      screen.getByRole('tab', { name: 'Current', selected: true })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('tab', { name: 'Historical', selected: false })
     ).toBeInTheDocument();
   });
 });

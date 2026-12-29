@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import Link from 'next/link';
 import { LoadingSpinner } from '../components/LoadingSpinner';
 import {
@@ -9,6 +9,7 @@ import {
   fetchCurrentUser,
   isAdminOrModerator,
 } from '../lib/auth';
+import { safeExternalUrl } from '../lib/format';
 
 type AdminTab = 'health' | 'feedback' | 'pipelines';
 type MediaVisibilityFilter = 'visible' | 'filtered' | 'all';
@@ -365,7 +366,8 @@ function readInitialTab(): AdminTab {
 export default function AdminDashboardPage() {
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
-  const [activeTab, setActiveTab] = useState<AdminTab>(readInitialTab);
+  const [activeTab, setActiveTab] = useState<AdminTab>('health');
+  const tabSwitchSeqRef = useRef(0);
 
   // Tab 1: Data Health
   const [overview, setOverview] = useState<AdminOverview | null>(null);
@@ -687,30 +689,45 @@ export default function AdminDashboardPage() {
   useEffect(() => {
     let cancelled = false;
     const initialTab = readInitialTab();
-    fetchCurrentUser().then(async (u) => {
-      if (cancelled) return;
-      setCurrentUser(u);
-      setAuthChecked(true);
-      if (!isAdminOrModerator(u)) {
-        setIsLoading(false);
-        return;
-      }
-      try {
-        if (initialTab === 'feedback') {
-          await loadFeedbackTab({ biosP: 1, dupP: 1, mediaP: 1, mediaVis: 'all', mediaQ: '' });
-        } else if (initialTab === 'pipelines') {
-          await loadPipelinesTab();
-        } else {
-          await loadHealthTab();
+    fetchCurrentUser()
+      .then(async (u) => {
+        if (cancelled) return;
+        setActiveTab(initialTab);
+        setCurrentUser(u);
+        setAuthChecked(true);
+        if (!isAdminOrModerator(u)) {
+          setIsLoading(false);
+          return;
         }
-      } catch {
+        try {
+          if (initialTab === 'feedback') {
+            await loadFeedbackTab({
+              biosP: 1,
+              dupP: 1,
+              mediaP: 1,
+              mediaVis: 'all',
+              mediaQ: '',
+            });
+          } else if (initialTab === 'pipelines') {
+            await loadPipelinesTab();
+          } else {
+            await loadHealthTab();
+          }
+        } catch {
+          if (!cancelled) {
+            setError('Unable to load data quality information right now.');
+          }
+        } finally {
+          if (!cancelled) setIsLoading(false);
+        }
+      })
+      .catch(() => {
         if (!cancelled) {
-          setError('Unable to load data quality information right now.');
+          setAuthChecked(true);
+          setIsLoading(false);
+          setError('Unable to verify session right now.');
         }
-      } finally {
-        if (!cancelled) setIsLoading(false);
-      }
-    });
+      });
     return () => {
       cancelled = true;
     };
@@ -732,14 +749,19 @@ export default function AdminDashboardPage() {
       (nextTab === 'feedback' && !feedbackLoaded) ||
       (nextTab === 'pipelines' && !pipelinesLoaded);
     if (needsLoad && isAdminOrModerator(currentUser)) {
+      const seq = ++tabSwitchSeqRef.current;
       setTabLoading(true);
       setError(null);
       void loadActiveTab(nextTab, false)
         .catch(() => {
-          setError('Unable to load this admin section right now.');
+          if (tabSwitchSeqRef.current === seq) {
+            setError('Unable to load this admin section right now.');
+          }
         })
         .finally(() => {
-          setTabLoading(false);
+          if (tabSwitchSeqRef.current === seq) {
+            setTabLoading(false);
+          }
         });
     }
   };
@@ -747,11 +769,14 @@ export default function AdminDashboardPage() {
   const handleBiosPageChange = async (nextPage: number) => {
     if (nextPage < 1 || biosLoading) return;
     setBiosLoading(true);
+    setError(null);
     try {
       const data = await fetchMissingBiosPage(nextPage);
       setMissingBios(data.items || []);
       setBiosPage(Number(data.page || 1));
       setBiosHasMore(Boolean(data.has_more));
+    } catch {
+      setError('Unable to load missing biographies right now.');
     } finally {
       setBiosLoading(false);
     }
@@ -760,9 +785,12 @@ export default function AdminDashboardPage() {
   const handleDuplicatePageChange = async (nextPage: number) => {
     if (nextPage < 1 || nextPage > dupTotalPages || dupLoading) return;
     setDupLoading(true);
+    setError(null);
     try {
       const data = await fetchDuplicatePeoplePage(nextPage);
       applyDuplicatePayload(data);
+    } catch {
+      setError('Unable to load duplicate candidates right now.');
     } finally {
       setDupLoading(false);
     }
@@ -775,10 +803,13 @@ export default function AdminDashboardPage() {
   ) => {
     if (nextPage < 1 || mediaLoading) return;
     setMediaLoading(true);
+    setError(null);
     try {
       const data = await fetchMediaOutletsPage(nextPage, vis, searchTerm);
       setMediaVisibility(vis);
       applyMediaPayload(data);
+    } catch {
+      setError('Unable to load media outlets right now.');
     } finally {
       setMediaLoading(false);
     }
@@ -795,7 +826,7 @@ export default function AdminDashboardPage() {
     method: 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     body: unknown,
     onDone: () => Promise<void>
-  ) => {
+  ): Promise<boolean> => {
     setBusyAction(label);
     setNotice(null);
     setError(null);
@@ -810,8 +841,10 @@ export default function AdminDashboardPage() {
       }
       await onDone();
       setNotice(`${label} completed.`);
+      return true;
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : `${label} failed.`);
+      return false;
     } finally {
       setBusyAction(null);
     }
@@ -903,7 +936,7 @@ export default function AdminDashboardPage() {
     e.preventDefault();
     if (!newMediaDomain.trim()) return;
     const isVisible = !newMediaFilteredOut;
-    await runSectionAction(
+    const ok = await runSectionAction(
       'Media outlet saved',
       '/api/admin/media-outlets',
       'PUT',
@@ -927,11 +960,13 @@ export default function AdminDashboardPage() {
         applyMediaPayload(mediaData);
       }
     );
-    setNewMediaDomain('');
-    setNewMediaName('');
-    setNewMediaCountry('');
-    setNewMediaFilteredOut(false);
-    setShowAddMedia(false);
+    if (ok) {
+      setNewMediaDomain('');
+      setNewMediaName('');
+      setNewMediaCountry('');
+      setNewMediaFilteredOut(false);
+      setShowAddMedia(false);
+    }
   };
 
   const handleTogglePipelineRuns = async (pipelineName: string) => {
@@ -1236,7 +1271,8 @@ export default function AdminDashboardPage() {
                           >
                             <div className="flex items-baseline justify-between gap-2">
                               <Link
-                                href={`/person?id=${p.id}`}
+                                href={`/person?id=${encodeURIComponent(p.id)}`}
+                                prefetch={false}
                                 className="font-medium text-[#181817] hover:underline"
                               >
                                 {p.name}
@@ -1333,7 +1369,8 @@ export default function AdminDashboardPage() {
                                 <div className="border border-[#ECEAE4] bg-[#FAF9F6] px-3 py-2 space-y-1">
                                   <div className="flex items-baseline justify-between gap-2">
                                     <Link
-                                      href={`/person?id=${pa.id}`}
+                                      href={`/person?id=${encodeURIComponent(pa.id)}`}
+                                      prefetch={false}
                                       className="font-medium text-[#181817] hover:underline truncate"
                                     >
                                       {pa.name}
@@ -1354,7 +1391,8 @@ export default function AdminDashboardPage() {
                                 <div className="border border-[#ECEAE4] bg-[#FAF9F6] px-3 py-2 space-y-1">
                                   <div className="flex items-baseline justify-between gap-2">
                                     <Link
-                                      href={`/person?id=${pb.id}`}
+                                      href={`/person?id=${encodeURIComponent(pb.id)}`}
+                                      prefetch={false}
                                       className="font-medium text-[#181817] hover:underline truncate"
                                     >
                                       {pb.name}
@@ -1817,9 +1855,12 @@ export default function AdminDashboardPage() {
                             {/* Right-edge action rail: Kibana logs link (if failed) + flat chevron */}
                             <div className="flex items-center gap-2 pr-3 pl-2 border-l border-[#F0EFEA] shrink-0">
                               {latest?.status === 'failed' &&
-                                latest.kibana_logs_url && (
+                                safeExternalUrl(latest.kibana_logs_url) && (
                                   <a
-                                    href={latest.kibana_logs_url}
+                                    href={
+                                      safeExternalUrl(latest.kibana_logs_url) ||
+                                      undefined
+                                    }
                                     target="_blank"
                                     rel="noopener noreferrer"
                                     className="text-[11px] font-medium text-[#9B2C2C] hover:underline whitespace-nowrap"
@@ -1905,9 +1946,15 @@ export default function AdminDashboardPage() {
                                                   : 'Error trace'}
                                               </button>
                                             )}
-                                            {run.kibana_dashboard_url && (
+                                            {safeExternalUrl(
+                                              run.kibana_dashboard_url
+                                            ) && (
                                               <a
-                                                href={run.kibana_dashboard_url}
+                                                href={
+                                                  safeExternalUrl(
+                                                    run.kibana_dashboard_url
+                                                  ) || undefined
+                                                }
                                                 target="_blank"
                                                 rel="noopener noreferrer"
                                                 className="text-[#6B6965] hover:text-[#181817] hover:underline"
@@ -1915,9 +1962,15 @@ export default function AdminDashboardPage() {
                                                 Run dashboard
                                               </a>
                                             )}
-                                            {run.kibana_logs_url && (
+                                            {safeExternalUrl(
+                                              run.kibana_logs_url
+                                            ) && (
                                               <a
-                                                href={run.kibana_logs_url}
+                                                href={
+                                                  safeExternalUrl(
+                                                    run.kibana_logs_url
+                                                  ) || undefined
+                                                }
                                                 target="_blank"
                                                 rel="noopener noreferrer"
                                                 className={`hover:underline font-medium ${

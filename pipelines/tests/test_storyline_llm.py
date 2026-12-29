@@ -95,16 +95,18 @@ def test_newsroom_validation_rejects_noise_and_verbatim_copies() -> None:
         is None
     )
 
-    # Clean neutral synthetic headline + 1-sentence summary passes and strips outlet/extra sentences
+    # Clean neutral synthetic headline + up to 3 sentences passes and strips outlet/4th sentence
     ok = parse_storyline_llm_json(
-        '```json\n{"title": "US-Cuba Military Strikes - Reuters", "description": "US forces launched strikes against Cuban sites, prompting international condemnation. Second extra sentence dropped."}\n```',
+        '```json\n{"title": "US-Cuba Military Strikes - Reuters", "description": "US forces launched strikes against Cuban sites, prompting international condemnation. European diplomats called for restraint. Regional allies convened emergency talks. Fourth extra sentence dropped."}\n```',
         member_headlines=headlines,
         provider_name="ollama:qwen2.5:0.5b",
     )
     assert ok is not None
     assert ok.title == "US-Cuba Military Strikes"
     assert ok.description == (
-        "US forces launched strikes against Cuban sites, prompting international condemnation."
+        "US forces launched strikes against Cuban sites, prompting international condemnation. "
+        "European diplomats called for restraint. "
+        "Regional allies convened emergency talks."
     )
     assert ok.provider == "ollama:qwen2.5:0.5b"
 
@@ -195,3 +197,32 @@ async def test_ollama_cpu_provider_parses_structured_json_and_falls_back_on_erro
             http_client=client,
         )
         assert await prov.generate(sample_input) is None
+
+
+def test_rich_multi_sentence_description_preserved_and_generic_descriptions_rejected() -> (
+    None
+):
+    rich = sanitize_and_validate_naming(
+        "Russian Missile Violation Prompts Emergency NATO Consultations in Finland",
+        (
+            "Finnish radar tracked a Russian missile crossing into eastern airspace near the border. "
+            "Helsinki summoned the Russian ambassador and requested consultations with NATO allies. "
+            "Moscow blamed a technical malfunction while Baltic leaders demanded stronger air defenses."
+        ),
+        member_headlines=("Missile incident in Finland",),
+        provider_name="ollama:qwen2.5:1.5b",
+    )
+    assert rich is not None
+    assert rich.description is not None
+    assert "Finnish radar" in rich.description
+    assert "Moscow blamed a technical malfunction" in rich.description
+    assert rich.description.endswith(".")
+
+    generic = sanitize_and_validate_naming(
+        "Warsaw Parliament Debates Judicial Reform Bill",
+        "12 related events across 2 countries involving Donald Tusk and Andrzej Duda.",
+        member_headlines=("Judicial reform bill debated in Warsaw",),
+        provider_name="ollama:qwen2.5:1.5b",
+    )
+    assert generic is not None
+    assert generic.description is None

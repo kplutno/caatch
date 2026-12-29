@@ -69,8 +69,10 @@ spec:
                 value: {{ .Values.pipelines.embeddings.model | quote }}
               - name: CAATCH_EMBEDDING_THREADS
                 value: {{ .Values.pipelines.embeddings.threads | quote }}
+              # Keep nearline projections lightweight & sub-minute: never wake Ollama here
+              # (Qwen storyline enrichment runs on staggered `live-sync` / dedicated jobs).
               - name: CAATCH_STORYLINE_LLM_PROVIDER
-                value: {{ .Values.pipelines.storylineLlm.provider | quote }}
+                value: "heuristic"
               - name: CAATCH_STORYLINE_LANGUAGE
                 value: {{ .Values.pipelines.storylineLlm.language | default "en" | quote }}
               - name: CAATCH_STORYLINE_LLM_MODEL
@@ -298,8 +300,10 @@ spec:
                 value: {{ .Values.pipelines.embeddings.model | quote }}
               - name: CAATCH_EMBEDDING_THREADS
                 value: {{ .Values.pipelines.embeddings.threads | quote }}
+              # Keep nearline projections lightweight & sub-minute: never wake Ollama here
+              # (Qwen storyline enrichment runs on staggered `live-sync` / dedicated jobs).
               - name: CAATCH_STORYLINE_LLM_PROVIDER
-                value: {{ .Values.pipelines.storylineLlm.provider | quote }}
+                value: "heuristic"
               - name: CAATCH_STORYLINE_LANGUAGE
                 value: {{ .Values.pipelines.storylineLlm.language | default "en" | quote }}
               - name: CAATCH_STORYLINE_LLM_MODEL

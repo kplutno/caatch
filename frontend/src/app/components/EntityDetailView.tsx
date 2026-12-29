@@ -1,6 +1,6 @@
 'use client';
 
-import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
@@ -23,6 +23,7 @@ import {
   getEntityDetailHref,
   safeExternalUrl,
 } from '../lib/format';
+import { fetchWithTimeout, isAbortError } from '../lib/fetch';
 
 export type SupportedDetailKind = 'publication' | 'organization' | 'place';
 
@@ -149,9 +150,9 @@ function EntityDetailInner({ kind }: { kind: SupportedDetailKind }) {
 
     const loadEntity = async () => {
       try {
-        const res = await fetch(
+        const res = await fetchWithTimeout(
           `${API_URL}${cfg.apiBase}/${encodeURIComponent(entityId)}?include_sources=true`,
-          { signal: controller.signal }
+          { signal: controller.signal, cache: 'no-store' }
         );
         if (res.status === 404) {
           throw new Error('not_found');
@@ -164,10 +165,7 @@ function EntityDetailInner({ kind }: { kind: SupportedDetailKind }) {
         setEntity(data);
         setEntityError(null);
       } catch (err: unknown) {
-        if (
-          cancelled ||
-          (err instanceof DOMException && err.name === 'AbortError')
-        ) {
+        if (cancelled || isAbortError(err)) {
           return;
         }
         if (err instanceof Error && err.message === 'not_found') {
@@ -198,7 +196,7 @@ function EntityDetailInner({ kind }: { kind: SupportedDetailKind }) {
 
     const loadConnections = async () => {
       try {
-        const res = await fetch(
+        const res = await fetchWithTimeout(
           buildConnectionsUrl(entityId, activeTab, currentPage),
           { signal: controller.signal, cache: 'no-store' }
         );
@@ -212,10 +210,7 @@ function EntityDetailInner({ kind }: { kind: SupportedDetailKind }) {
         setTotalPages(data.total_pages);
         setConnectionsError(null);
       } catch (err: unknown) {
-        if (
-          cancelled ||
-          (err instanceof DOMException && err.name === 'AbortError')
-        ) {
+        if (cancelled || isAbortError(err)) {
           return;
         }
         setConnectionsError(
@@ -242,6 +237,9 @@ function EntityDetailInner({ kind }: { kind: SupportedDetailKind }) {
   ]);
 
   const navigateWithParams = (nextTab: string, nextPage: number) => {
+    if (nextTab === activeTab && nextPage === currentPage) {
+      return;
+    }
     const params = new URLSearchParams();
     if (entityId) params.set('id', entityId);
     if (fromPersonId) params.set('from_person', fromPersonId);
@@ -526,6 +524,7 @@ function EntityDetailInner({ kind }: { kind: SupportedDetailKind }) {
                         {detailHref ? (
                           <Link
                             href={detailHref}
+                            prefetch={false}
                             className="group block px-4 py-3 hover:bg-[#FAF9F7] focus:outline-none focus:bg-[#FAF9F7] transition-colors cursor-pointer"
                           >
                             {tileContent}

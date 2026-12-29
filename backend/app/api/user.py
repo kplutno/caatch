@@ -20,7 +20,7 @@ from app.models.user import (
 )
 from app.observability import log_security_event
 from app.services.security import (
-    hash_password,
+    hash_password_async,
     normalize_email,
     require_admin,
     user_role_name,
@@ -47,7 +47,7 @@ async def create_user(
     db_user = User(
         name=clean_name,
         email=normalize_email(str(user_in.email)),
-        password_hash=hash_password(user_in.password),
+        password_hash=await hash_password_async(user_in.password),
         role=user_in.role,
         is_active=True,
         token_version=1,

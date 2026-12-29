@@ -90,8 +90,11 @@ spec:
         - name: LOG_LEVEL
           value: {{ .Values.observability.logging.level | default "INFO" | quote }}
         {{- if and .Values.observability.enabled .Values.observability.elk.enabled }}
+        {{- if not .Values.observability.elk.filebeat.enabled }}
+        # Only ship over HTTP when Filebeat container log tailing is disabled (avoids duplicate shipping)
         - name: LOGSTASH_HTTP_URL
           value: {{ printf "http://%s-logstash:8080" (include "caatch.fullname" .) | quote }}
+        {{- end }}
         - name: KIBANA_DATA_VIEW_ID
           value: {{ printf "%s-%s" (.Values.observability.indexPrefix | default "caatch-logs") .Values.environment | quote }}
         {{- if .Values.observability.elk.kibana.publicUrl }}
@@ -135,14 +138,18 @@ spec:
           httpGet:
             path: /api/health
             port: {{ .Values.backend.service.port }}
-          initialDelaySeconds: 2
-          periodSeconds: 3
+          initialDelaySeconds: 3
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 5
         livenessProbe:
           httpGet:
             path: /api/health
             port: {{ .Values.backend.service.port }}
-          initialDelaySeconds: 5
-          periodSeconds: 5
+          initialDelaySeconds: 10
+          periodSeconds: 15
+          timeoutSeconds: 5
+          failureThreshold: 5
 ---
 apiVersion: v1
 kind: Service

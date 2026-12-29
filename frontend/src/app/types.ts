@@ -144,3 +144,40 @@ export interface PaginatedEventsResponse {
 }
 
 export type EntityDetail = EventDetail;
+
+export type TimelineGranularity = 'daily' | 'weekly' | 'monthly';
+
+export interface TimelineEventItem {
+  id: string;
+  name: string;
+  description?: string | null;
+  occurred_at?: string | null;
+  ended_at?: string | null;
+  country_code?: string | null;
+  country_name?: string | null;
+  is_parent_event: boolean;
+  event_size?: string | null;
+  event_scope?: string | null;
+  subevent_count: number;
+  connection_count: number;
+  relevance_score: number;
+  weight: number;
+  importance_score: number;
+}
+
+export interface TimelineBucket {
+  bucket_key: string;
+  bucket_start: string;
+  bucket_label: string;
+  total_events_in_bucket: number;
+  events: TimelineEventItem[];
+}
+
+export interface PersonTimelineResponse {
+  person_id: string;
+  granularity: TimelineGranularity;
+  buckets: TimelineBucket[];
+  next_before?: string | null;
+  has_more: boolean;
+  total_buckets: number;
+}

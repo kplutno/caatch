@@ -25,9 +25,8 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
-from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
-from starlette.requests import Request
-from starlette.responses import Response
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 request_id_ctx: ContextVar[str | None] = ContextVar("request_id", default=None)
 
@@ -600,13 +599,19 @@ def log_backend_error(
     )
 
 
-class ObservabilityMiddleware(BaseHTTPMiddleware):
-    """Attaches X-Request-ID and emits non-blocking structured HTTP request telemetry logs."""
+class ObservabilityMiddleware:
+    """Pure ASGI middleware attaching X-Request-ID and emitting non-blocking HTTP telemetry logs."""
 
-    async def dispatch(
-        self, request: Request, call_next: RequestResponseEndpoint
-    ) -> Response:
-        raw_req_id = (request.headers.get("x-request-id") or "").strip()
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        req_headers = Headers(scope=scope)
+        raw_req_id = (req_headers.get("x-request-id") or "").strip()
         req_id = (
             raw_req_id
             if raw_req_id and _SAFE_REQUEST_ID_RE.match(raw_req_id)
@@ -616,11 +621,17 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
         t0 = time.perf_counter()
         status_code = 500
         error_info: dict[str, str] | None = None
+
+        async def send_with_request_id(message: Message) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message.get("status", 200))
+                headers = MutableHeaders(scope=message)
+                headers["X-Request-ID"] = req_id
+            await send(message)
+
         try:
-            response = await call_next(request)
-            status_code = response.status_code
-            response.headers["X-Request-ID"] = req_id
-            return response
+            await self.app(scope, receive, send_with_request_id)
         except Exception as exc:
             error_info = {
                 "type": type(exc).__name__,
@@ -630,8 +641,16 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
             raise
         finally:
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            route_obj = request.scope.get("route")
-            route_path = getattr(route_obj, "path", None) or request.url.path
+            method = str(scope.get("method", "GET"))
+            path = str(scope.get("path", "/"))
+            raw_qs = scope.get("query_string", b"")
+            query_str = (
+                raw_qs.decode("latin-1")
+                if isinstance(raw_qs, (bytes, bytearray))
+                else str(raw_qs or "")
+            )
+            route_obj = scope.get("route")
+            route_path = getattr(route_obj, "path", None) or path
             status_cls = _status_class(status_code)
             is_slow = latency_ms >= _SLOW_REQUEST_WARN_MS
             level = (
@@ -639,24 +658,30 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
                 if status_code >= 500
                 else ("WARNING" if (status_code >= 400 or is_slow) else "INFO")
             )
+            client_tuple = scope.get("client")
+            client_ip = (
+                str(client_tuple[0])
+                if isinstance(client_tuple, (tuple, list)) and client_tuple
+                else None
+            )
             fields: dict[str, Any] = {
                 "event": {"kind": "http_request", "category": "web"},
                 "http": {
-                    "method": request.method,
-                    "path": request.url.path,
+                    "method": method,
+                    "path": path,
                     "route": route_path,
-                    "query": request.url.query,
+                    "query": query_str,
                     "status_code": status_code,
                     "status_class": status_cls,
                 },
                 "latency_ms": latency_ms,
-                "client_ip": request.client.host if request.client else None,
-                "user_agent": request.headers.get("user-agent"),
+                "client_ip": client_ip,
+                "user_agent": req_headers.get("user-agent"),
             }
             if error_info:
                 fields["error"] = error_info
 
-            msg = f"{request.method} {route_path} -> {status_code} ({latency_ms}ms)"
+            msg = f"{method} {route_path} -> {status_code} ({latency_ms}ms)"
             if level == "ERROR":
                 obs_logger.error(msg, extra=fields)
             elif level == "WARNING":

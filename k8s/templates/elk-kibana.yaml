@@ -63,7 +63,7 @@ metadata:
     app: kibana
     component: observability
 spec:
-  type: LoadBalancer
+  type: ClusterIP
   ports:
   - name: http
     port: {{ .Values.observability.elk.kibana.port }}

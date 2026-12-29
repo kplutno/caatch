@@ -1945,11 +1945,8 @@ async def precompute_person_feed_scope_rankings(
             pids.append(pid)
             payloads.append(json.dumps(card, ensure_ascii=False))
 
-        # Replace this scope's ranked rows cleanly in chunks (no entity table touches)
-        await conn.execute(
-            "DELETE FROM person_feed_scope_rank WHERE scope_key = $1",
-            scope_key,
-        )
+        # Atomically upsert this scope's ranked rows BEFORE trimming excess trailing ranks,
+        # so live homepage readers NEVER observe an empty `person_feed_scope_rank` table.
         for off in range(0, len(ranks), 200):
             sl = slice(off, off + 200)
             await conn.execute(
@@ -1958,6 +1955,10 @@ async def precompute_person_feed_scope_rankings(
                     (scope_key, rank_order, person_id, payload_json, updated_at)
                 SELECT $1::text, u.rk, u.pid, u.js, $5::timestamp
                 FROM unnest($2::int4[], $3::uuid[], $4::text[]) AS u(rk, pid, js)
+                ON CONFLICT (scope_key, rank_order) DO UPDATE SET
+                    person_id = EXCLUDED.person_id,
+                    payload_json = EXCLUDED.payload_json,
+                    updated_at = EXCLUDED.updated_at
                 """,
                 scope_key,
                 ranks[sl],
@@ -1966,6 +1967,11 @@ async def precompute_person_feed_scope_rankings(
                 now,
             )
             total_written += len(ranks[sl])
+        await conn.execute(
+            "DELETE FROM person_feed_scope_rank WHERE scope_key = $1 AND rank_order > $2",
+            scope_key,
+            len(ranks),
+        )
 
         await conn.execute(
             """
@@ -2096,7 +2102,7 @@ async def run_ingestion_precompute(
     """Execute one offline/nearline precomputation pass directly from `caatch-pipelines`."""
     t0 = time.perf_counter()
     dsn = _normalize_dsn(database_url)
-    conn = await asyncpg.connect(dsn)
+    conn = await asyncpg.connect(dsn, timeout=10.0, command_timeout=90.0)
     run_id = await start_pipeline_run_sql(conn, pipeline_name) if record_run else None
     try:
         with pipeline_log_context(
@@ -2556,7 +2562,7 @@ async def _run_ingestion_precompute_once(
                 meta_cnt < len(FEED_SCOPE_COUNTRIES)
                 or oldest_meta is None
                 or oldest_meta
-                < datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=10)
+                < datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=15)
             ):
                 should_refresh_scopes = True
 
@@ -2604,7 +2610,7 @@ async def _run_ingestion_precompute_once(
             )
             if admin_ts is None or admin_ts < datetime.now(UTC).replace(
                 tzinfo=None
-            ) - timedelta(minutes=2):
+            ) - timedelta(minutes=15):
                 should_refresh_admin = True
     if should_refresh_admin:
         t_st = time.perf_counter()

@@ -382,8 +382,9 @@ async def _list_typed_entities_once(
     conditions = [col(Entity.type) == entity_type]
     if entity_type == EntityType.publication and not include_hidden_media:
         conditions.append(col(Entity.media_hidden) == False)
-    if search:
-        conditions.append(col(Entity.name).ilike(f"%{search}%"))
+    search_trimmed = (search or "").strip()
+    if search_trimmed:
+        conditions.append(col(Entity.name).ilike(f"%{search_trimmed}%"))
     country_codes = await resolve_country_codes_from_db(
         session, scope=scope, country=country
     )
@@ -403,7 +404,6 @@ async def _list_typed_entities_once(
         conditions.append(col(Entity.is_journalist) == is_journalist)
 
     base_filter = and_(*conditions)
-    search_trimmed = (search or "").strip()
     use_trigram_cte = len(search_trimmed) >= 3 and not (cursor and sort == "name")
 
     if use_trigram_cte:
@@ -1192,42 +1192,10 @@ async def _list_entity_connections_paginated_once(
             total_pages=1,
         )
 
-    # Check whether this entity's connections have denormalized source_type/target_type populated.
-    null_checks: list[Any] = []
-    if can_out:
-        null_checks.append(
-            sa_select(col(Connection.id)).where(
-                and_(
-                    col(Connection.source_id) == entity_id,
-                    col(Connection.target_type).is_(None),
-                )
-            )
-        )
-    if can_in:
-        null_checks.append(
-            sa_select(col(Connection.id)).where(
-                and_(
-                    col(Connection.target_id) == entity_id,
-                    col(Connection.source_type).is_(None),
-                )
-            )
-        )
-    if len(null_checks) == 2:
-        null_stmt: Any = union_all(*null_checks).limit(1)
-    else:
-        null_stmt = null_checks[0].limit(1)
-    unbackfilled = (await session.execute(null_stmt)).first()
-    # Publications require SQL-level `media_hidden = false` filtering so unrated / filtered-out
-    # media outlets remain stored and processed in the graph while stay hidden from the UI.
-    use_denorm_fast_path = (
-        unbackfilled is None and counterpart_type != EntityType.publication
-    )
-
     offset = (page - 1) * page_size
 
     # Fast SQL-native Storylines-only / Big-events path for Person Detail Events tab:
-    # Single indexed join returning Storylines only (when storylines_only=True) or top-level
-    # storylines + big events (when major_events_only=True).
+    # Placed BEFORE the `unbackfilled` check so default person detail loads skip an extra query.
     if (
         (storylines_only or major_events_only)
         and entity_type == EntityType.person
@@ -1497,6 +1465,44 @@ async def _list_entity_connections_paginated_once(
                 total_pages=max(1, math.ceil(p_total / page_size)),
             )
 
+    # Person->Event listings collapse child sub-events under any attached parent Storyline
+    # directly inside SQL so OFFSET/LIMIT and COUNT(*) are 100% exact without Python filtering.
+    collapse_person_subevents = (
+        entity_type == EntityType.person and counterpart_type == EntityType.event
+    )
+
+    # Publications require SQL-level `media_hidden = false` filtering so unrated / filtered-out
+    # media outlets remain stored and processed in the graph while staying hidden from the UI.
+    # Only check for unbackfilled denormalized edge types when the fast path can actually be used.
+    use_denorm_fast_path = False
+    if not collapse_person_subevents and counterpart_type != EntityType.publication:
+        null_checks: list[Any] = []
+        if can_out:
+            null_checks.append(
+                sa_select(col(Connection.id)).where(
+                    and_(
+                        col(Connection.source_id) == entity_id,
+                        col(Connection.target_type).is_(None),
+                    )
+                )
+            )
+        if can_in:
+            null_checks.append(
+                sa_select(col(Connection.id)).where(
+                    and_(
+                        col(Connection.target_id) == entity_id,
+                        col(Connection.source_type).is_(None),
+                    )
+                )
+            )
+        null_stmt: Any = (
+            union_all(*null_checks).limit(1)
+            if len(null_checks) == 2
+            else null_checks[0].limit(1)
+        )
+        unbackfilled = (await session.execute(null_stmt)).first()
+        use_denorm_fast_path = unbackfilled is None
+
     use_precomputed_smart_rank = False
     if (
         entity_type == EntityType.person
@@ -1524,13 +1530,6 @@ async def _list_entity_connections_paginated_once(
         and counterpart_type == EntityType.event
         and event_sort == "recent"
     )
-    # Person->Event listings collapse child sub-events under any attached parent Storyline
-    # directly inside SQL so OFFSET/LIMIT and COUNT(*) are 100% exact without Python filtering.
-    collapse_person_subevents = (
-        entity_type == EntityType.person and counterpart_type == EntityType.event
-    )
-    if collapse_person_subevents:
-        use_denorm_fast_path = False
 
     fetch_offset = offset
     fetch_limit = page_size
@@ -2020,41 +2019,40 @@ async def delete_typed_entity(
     entity_id: uuid.UUID,
     label: str,
 ) -> dict[str, str]:
-    db_obj = await get_typed_entity(session, entity_type, entity_id, label)
+    async def _delete_and_collect() -> list[uuid.UUID]:
+        db_obj = await get_typed_entity(session, entity_type, entity_id, label)
 
-    # Collect neighbor IDs before cascade delete so their relevance scores stay accurate
-    neighbor_conns = (
-        await session.exec(
-            select(Connection).where(
-                or_(
-                    col(Connection.source_id) == entity_id,
-                    col(Connection.target_id) == entity_id,
+        # Two separate index-backed lookups avoid CockroachDB OR full-table scans on `connection`.
+        out_ids = (
+            await session.exec(
+                select(col(Connection.target_id)).where(
+                    col(Connection.source_id) == entity_id
                 )
             )
-        )
-    ).all()
-    affected_neighbors = list(
-        {
-            c.target_id if c.source_id == entity_id else c.source_id
-            for c in neighbor_conns
-        }
-        - {entity_id}
-    )
-
-    # Cascade delete connections and provenance links in set-based SQL
-    await session.exec(
-        delete(Connection).where(
-            or_(
-                col(Connection.source_id) == entity_id,
-                col(Connection.target_id) == entity_id,
+        ).all()
+        in_ids = (
+            await session.exec(
+                select(col(Connection.source_id)).where(
+                    col(Connection.target_id) == entity_id
+                )
             )
+        ).all()
+        affected = list((set(out_ids) | set(in_ids)) - {entity_id})
+
+        await session.exec(
+            delete(Connection).where(col(Connection.source_id) == entity_id)
         )
-    )
-    await session.exec(
-        delete(SourceReference).where(col(SourceReference.target_id) == entity_id)
-    )
-    await session.delete(db_obj)
-    await session.commit()
+        await session.exec(
+            delete(Connection).where(col(Connection.target_id) == entity_id)
+        )
+        await session.exec(
+            delete(SourceReference).where(col(SourceReference.target_id) == entity_id)
+        )
+        await session.delete(db_obj)
+        await session.commit()
+        return affected
+
+    affected_neighbors = await run_with_db_retry(session, _delete_and_collect)
     if affected_neighbors:
         await enqueue_dirty_work(
             session,

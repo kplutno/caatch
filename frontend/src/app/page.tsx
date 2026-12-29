@@ -1,6 +1,6 @@
 'use client';
 
-import { Suspense, useState, useEffect, useCallback } from 'react';
+import { Suspense, useState, useEffect, useCallback, useRef } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { MagnifyingGlassIcon, XMarkIcon } from '@heroicons/react/24/outline';
@@ -12,6 +12,7 @@ import {
   formatEventDateSpan,
   formatFullDate,
 } from './lib/format';
+import { fetchWithTimeout, isAbortError } from './lib/fetch';
 import {
   AuthUser,
   fetchCurrentUser,
@@ -52,6 +53,8 @@ function PeopleFeedContent() {
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
+  const loadMoreControllerRef = useRef<AbortController | null>(null);
+  const lastSyncedQueryRef = useRef<string | null>(null);
 
   const isSearchPending = searchInput.trim() !== debouncedSearch;
   const showFilterSpinner = !isLoading && (isUpdating || isSearchPending);
@@ -78,11 +81,15 @@ function PeopleFeedContent() {
     if (activeScope) params.set('scope', activeScope);
     if (debouncedSearch) params.set('q', debouncedSearch);
     const qs = params.toString();
-    const currentQs = searchParams.toString();
-    if (qs !== currentQs) {
+    if (lastSyncedQueryRef.current === null) {
+      lastSyncedQueryRef.current = qs;
+      return;
+    }
+    if (qs !== lastSyncedQueryRef.current) {
+      lastSyncedQueryRef.current = qs;
       router.replace(qs ? `/?${qs}` : '/', { scroll: false });
     }
-  }, [activeScope, debouncedSearch, router, searchParams]);
+  }, [activeScope, debouncedSearch, router]);
 
   const buildUrl = useCallback(
     (targetPage: number, query: string, scope: string) => {
@@ -108,16 +115,22 @@ function PeopleFeedContent() {
   );
 
   useEffect(() => {
+    loadMoreControllerRef.current?.abort();
+    loadMoreControllerRef.current = null;
     const controller = new AbortController();
     let cancelled = false;
 
     const loadInitial = async () => {
       setIsUpdating(true);
+      setIsLoadingMore(false);
       try {
-        const res = await fetch(buildUrl(1, debouncedSearch, activeScope), {
-          signal: controller.signal,
-          cache: 'no-store',
-        });
+        const res = await fetchWithTimeout(
+          buildUrl(1, debouncedSearch, activeScope),
+          {
+            signal: controller.signal,
+            cache: 'no-store',
+          }
+        );
         if (!res.ok) {
           throw new Error('Unable to load people right now. Please try again.');
         }
@@ -128,10 +141,7 @@ function PeopleFeedContent() {
         setTotalPages(data.total_pages);
         setError(null);
       } catch (err: unknown) {
-        if (
-          cancelled ||
-          (err instanceof DOMException && err.name === 'AbortError')
-        ) {
+        if (cancelled || isAbortError(err)) {
           return;
         }
         setError('Unable to load people right now. Please try again.');
@@ -147,28 +157,41 @@ function PeopleFeedContent() {
     return () => {
       cancelled = true;
       controller.abort();
+      loadMoreControllerRef.current?.abort();
     };
   }, [debouncedSearch, activeScope, buildUrl, reloadTick]);
 
   const handleLoadMore = async () => {
     if (isLoadingMore || page >= totalPages) return;
+    loadMoreControllerRef.current?.abort();
+    const controller = new AbortController();
+    loadMoreControllerRef.current = controller;
     setIsLoadingMore(true);
     setError(null);
     try {
-      const res = await fetch(buildUrl(page + 1, debouncedSearch, activeScope), {
-        cache: 'no-store',
-      });
+      const res = await fetchWithTimeout(
+        buildUrl(page + 1, debouncedSearch, activeScope),
+        {
+          signal: controller.signal,
+          cache: 'no-store',
+        }
+      );
       if (!res.ok) {
         throw new Error('Unable to load more people right now. Please try again.');
       }
       const data: PaginatedPeopleResponse = await res.json();
+      if (controller.signal.aborted) return;
       setPeople((prev) => [...prev, ...data.items]);
       setPage(data.page);
       setTotalPages(data.total_pages);
-    } catch {
+    } catch (err: unknown) {
+      if (isAbortError(err)) return;
       setError('Unable to load more people right now. Please try again.');
     } finally {
-      setIsLoadingMore(false);
+      if (loadMoreControllerRef.current === controller) {
+        loadMoreControllerRef.current = null;
+        setIsLoadingMore(false);
+      }
     }
   };
 
@@ -344,6 +367,7 @@ function PeopleFeedContent() {
                   {/* Entire person tile is clickable to open the detail page */}
                   <Link
                     href={personHref}
+                    prefetch={false}
                     aria-label={person.name}
                     className="group block px-4 py-3.5 hover:bg-[#FAF9F7] focus:outline-none focus:bg-[#FAF9F7] transition-colors space-y-2 cursor-pointer"
                   >

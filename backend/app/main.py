@@ -96,14 +96,18 @@ async def _http_exception_handler(
 async def _validation_exception_handler(
     request: Request, exc: RequestValidationError
 ) -> JSONResponse:
+    # Strip raw `input` payloads so passwords or sensitive form fields are never echoed or logged
+    sanitized_errors = [
+        {k: v for k, v in err.items() if k != "input"} for err in exc.errors()
+    ]
     log_backend_error(
         method=request.method,
         path=request.url.path,
         status_code=422,
         exc=exc,
-        detail=str(exc.errors())[:600],
+        detail=str(sanitized_errors)[:600],
     )
-    return JSONResponse(status_code=422, content={"detail": exc.errors()})
+    return JSONResponse(status_code=422, content={"detail": sanitized_errors})
 
 
 @app.exception_handler(Exception)

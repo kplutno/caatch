@@ -89,7 +89,11 @@ export default function AccountPage() {
           setDirTotal(Number(data.total || 0));
           setDirPage(Number(data.page || targetPage));
           setDirTotalPages(Math.max(1, Number(data.total_pages || 1)));
+        } else {
+          setError('Unable to load user directory right now.');
         }
+      } catch {
+        setError('Unable to load user directory right now.');
       } finally {
         setDirLoading(false);
       }
@@ -106,6 +110,11 @@ export default function AccountPage() {
         if (u) {
           setProfileName(u.name);
           await loadDirectory(u, 1, '');
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setError('Unable to load account details right now.');
         }
       })
       .finally(() => {

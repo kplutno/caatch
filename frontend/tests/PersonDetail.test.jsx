@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import PersonDetailPage from '../src/app/person/page';
+import PersonTimelineSubpage from '../src/app/person/timeline/page';
 
 const mockReplace = vi.fn();
 const mockPush = vi.fn();
@@ -114,6 +115,14 @@ describe('PersonDetailPage', () => {
 
     // "All" tab and sort toggle pills are removed; entity type badge is not shown
     expect(screen.queryByRole('tab', { name: 'All' })).not.toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Current' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    );
+    expect(screen.getByRole('tab', { name: 'Historical' })).toHaveAttribute(
+      'aria-selected',
+      'false'
+    );
     expect(screen.queryByRole('button', { name: 'Recent' })).not.toBeInTheDocument();
     expect(screen.queryByText('Event')).not.toBeInTheDocument();
 
@@ -129,6 +138,28 @@ describe('PersonDetailPage', () => {
     expect(mockReplace).toHaveBeenCalledWith('/person?id=p-1&tab=publication', {
       scroll: false,
     });
+  });
+
+  it('does not freeze on the loading skeleton when clicking the already-active tab', async () => {
+    const user = userEvent.setup();
+    render(<PersonDetailPage />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText('European Council Summit 2025')
+      ).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('tab', { name: 'Current' }));
+
+    // Must remain interactive with content visible (never stuck on loading skeleton)
+    expect(mockReplace).not.toHaveBeenCalled();
+    expect(
+      screen.getByText('European Council Summit 2025')
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByLabelText('Loading linked items')
+    ).not.toBeInTheDocument();
   });
 
   it('hides the entity type badge on tiles when a specific category tab is active', async () => {
@@ -391,5 +422,194 @@ describe('PersonDetailPage', () => {
     expect(
       screen.queryByRole('link', { name: 'Details' })
     ).not.toBeInTheDocument();
+  });
+
+  it('switches to Historical tab, changes granularity, and loads older timeline buckets on scroll/click', async () => {
+    const user = userEvent.setup();
+    const TIMELINE_PAGE_1 = {
+      person_id: 'p-1',
+      granularity: 'monthly',
+      major_only: true,
+      max_per_bucket: 4,
+      total_buckets: 2,
+      has_more: true,
+      next_before: '2025-10-01',
+      buckets: [
+        {
+          bucket_key: '2025-10',
+          bucket_label: 'October 2025',
+          bucket_start: '2025-10-01',
+          bucket_end: '2025-10-31',
+          total_events_in_bucket: 6,
+          events: [
+            {
+              id: 'ev-hist-1',
+              name: 'EU Defence Summit in Brussels',
+              description: 'Major EU leadership summit on defence funding.',
+              occurred_at: '2025-10-20T00:00:00',
+              ended_at: null,
+              country_code: 'BE',
+              country_name: 'Belgium',
+              is_parent_event: true,
+              event_size: 'major',
+              event_scope: 'regional',
+              subevent_count: 5,
+              importance_score: 9.5,
+            },
+          ],
+        },
+      ],
+    };
+
+    const TIMELINE_PAGE_2 = {
+      person_id: 'p-1',
+      granularity: 'monthly',
+      major_only: true,
+      max_per_bucket: 4,
+      total_buckets: 2,
+      has_more: false,
+      next_before: null,
+      buckets: [
+        {
+          bucket_key: '2023-12',
+          bucket_label: 'December 2023',
+          bucket_start: '2023-12-01',
+          bucket_end: '2023-12-31',
+          total_events_in_bucket: 1,
+          events: [
+            {
+              id: 'ev-hist-2',
+              name: 'Sworn in as Prime Minister of Poland',
+              description: 'Third cabinet takes office in Warsaw.',
+              occurred_at: '2023-12-13T00:00:00',
+              ended_at: null,
+              country_code: 'PL',
+              country_name: 'Poland',
+              is_parent_event: false,
+              event_size: 'major',
+              event_scope: 'national',
+              subevent_count: 0,
+              importance_score: 8.2,
+            },
+          ],
+        },
+      ],
+    };
+
+    mockSearchParams = new URLSearchParams('id=p-1&tab=timeline');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((url) => {
+        const s = String(url);
+        if (s.includes('/timeline')) {
+          if (s.includes('before=2025-10-01')) {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              json: () => Promise.resolve(TIMELINE_PAGE_2),
+            });
+          }
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve(TIMELINE_PAGE_1),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve(PERSON_DETAIL),
+        });
+      })
+    );
+
+    render(<PersonDetailPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText('October 2025')).toBeInTheDocument();
+      expect(
+        screen.getByRole('link', { name: /EU Defence Summit in Brussels/i })
+      ).toHaveAttribute('href', '/event?id=ev-hist-1&from_person=p-1');
+    });
+
+    // Connections API should NOT be called while on the Historical timeline tab
+    expect(
+      global.fetch.mock.calls.some(([u]) => String(u).includes('/connections'))
+    ).toBe(false);
+    expect(screen.getByText('Top 1 of 6 events')).toBeInTheDocument();
+
+    // Load older buckets via cursor pagination
+    await user.click(
+      screen.getByRole('button', { name: /Load earlier events/i })
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('December 2023')).toBeInTheDocument();
+      expect(
+        screen.getByText('Sworn in as Prime Minister of Poland')
+      ).toBeInTheDocument();
+    });
+    expect(global.fetch).toHaveBeenCalledWith(
+      expect.stringContaining(
+        '/api/persons/p-1/timeline?granularity=monthly&major_only=true&max_per_bucket=4&limit=10&before=2025-10-01'
+      ),
+      expect.objectContaining({ cache: 'no-store' })
+    );
+    expect(screen.getByText('End of recorded timeline')).toBeInTheDocument();
+
+    // Switching granularity updates URL param
+    await user.click(screen.getByRole('button', { name: 'Weekly' }));
+    expect(mockReplace).toHaveBeenCalledWith(
+      '/person?id=p-1&tab=timeline&granularity=weekly',
+      { scroll: false }
+    );
+    await user.click(screen.getByRole('button', { name: 'Daily' }));
+    expect(mockReplace).toHaveBeenCalledWith(
+      '/person?id=p-1&tab=timeline&granularity=daily',
+      { scroll: false }
+    );
+  });
+
+  it('opens directly on Historical timeline via /person/timeline subpage', async () => {
+    mockSearchParams = new URLSearchParams('id=p-1');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((url) => {
+        if (String(url).includes('/timeline')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () =>
+              Promise.resolve({
+                person_id: 'p-1',
+                granularity: 'monthly',
+                major_only: true,
+                max_per_bucket: 4,
+                total_buckets: 0,
+                has_more: false,
+                next_before: null,
+                buckets: [],
+              }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve(PERSON_DETAIL),
+        });
+      })
+    );
+
+    render(<PersonTimelineSubpage />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: 'Historical' })).toHaveAttribute(
+        'aria-selected',
+        'true'
+      );
+      expect(
+        screen.getByText(/No dated major historical events recorded yet/i)
+      ).toBeInTheDocument();
+    });
   });
 });

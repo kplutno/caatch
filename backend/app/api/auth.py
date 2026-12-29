@@ -24,7 +24,7 @@ from app.services.security import (
     clear_auth_cookies,
     create_access_token,
     get_optional_current_user,
-    hash_password,
+    hash_password_async,
     is_account_locked,
     normalize_email,
     record_failed_login,
@@ -33,8 +33,8 @@ from app.services.security import (
     set_auth_cookies,
     user_role_name,
     validate_password_strength,
-    verify_password,
-    verify_timing_consistent_fallback,
+    verify_password_async,
+    verify_timing_consistent_fallback_async,
 )
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -61,7 +61,7 @@ async def register_user(
     user = User(
         name=clean_name,
         email=email,
-        password_hash=hash_password(payload.password),
+        password_hash=await hash_password_async(payload.password),
         role=UserRole.USER,
         is_active=True,
         token_version=1,
@@ -108,7 +108,7 @@ async def login_user(
 
     user = (await session.exec(select(User).where(col(User.email) == email))).first()
     if user is None:
-        verify_timing_consistent_fallback(payload.password)
+        await verify_timing_consistent_fallback_async(payload.password)
         log_security_event(
             "login_failed",
             outcome="failure",
@@ -122,7 +122,7 @@ async def login_user(
         )
 
     if not user.is_active:
-        verify_timing_consistent_fallback(payload.password)
+        await verify_timing_consistent_fallback_async(payload.password)
         log_security_event(
             "login_failed",
             outcome="failure",
@@ -147,7 +147,7 @@ async def login_user(
             detail="Account temporarily locked due to too many failed attempts. Please try again in 15 minutes.",
         )
 
-    if not verify_password(payload.password, user.password_hash):
+    if not await verify_password_async(payload.password, user.password_hash):
         record_failed_login(user)
         session.add(user)
         await session.commit()
@@ -263,13 +263,13 @@ async def change_my_password(
         window_seconds=900,
         subject=f"user:{user.id}",
     )
-    if not verify_password(payload.current_password, user.password_hash):
+    if not await verify_password_async(payload.current_password, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Current password is incorrect.",
         )
     validate_password_strength(payload.new_password)
-    user.password_hash = hash_password(payload.new_password)
+    user.password_hash = await hash_password_async(payload.new_password)
     user.token_version = int(user.token_version) + 1
     session.add(user)
     await session.commit()

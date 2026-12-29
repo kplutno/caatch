@@ -1,4 +1,5 @@
 import { API_URL } from './format';
+import { fetchWithTimeout } from './fetch';
 
 export type UserRole = 'user' | 'moderator' | 'admin';
 
@@ -21,10 +22,11 @@ export function setCsrfToken(token: string | null): void {
 export function getCsrfToken(): string | null {
   if (cachedCsrfToken) return cachedCsrfToken;
   if (typeof document === 'undefined') return null;
+  const prefix = 'caatch_csrf=';
   const match = document.cookie
     .split('; ')
-    .find((row) => row.startsWith('caatch_csrf='));
-  return match ? decodeURIComponent(match.split('=')[1] || '') : null;
+    .find((row) => row.startsWith(prefix));
+  return match ? decodeURIComponent(match.slice(prefix.length)) : null;
 }
 
 export function isAdminOrModerator(user: AuthUser | null): boolean {
@@ -46,10 +48,11 @@ export async function apiFetch(
       headers.set('X-CSRF-Token', csrf);
     }
   }
-  return fetch(`${API_URL}${path}`, {
+  return fetchWithTimeout(`${API_URL}${path}`, {
     ...init,
     headers,
     credentials: 'include',
+    cache: init.cache ?? 'no-store',
   });
 }
 

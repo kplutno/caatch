@@ -59,26 +59,37 @@ _GENERIC_TEMPLATE_RE = re.compile(
     r"Developments\.?$",
     re.IGNORECASE,
 )
+_GENERIC_DESC_RE = re.compile(
+    r"(?:\b\d+\s+related\s+events?\s+across\b|"
+    r"\bdiscuss(?:es|ing)?\s+major\s+developments\b|"
+    r"\bongoing\s+(?:political|regional)\s+developments\b|"
+    r"\brecent\s+news\s+coverage\b|"
+    r"\bkey\s+developments\s+involving\b)",
+    re.IGNORECASE,
+)
+
+STORYLINE_LLM_PROMPT_VERSION = "v2_rich_desc"
 
 
 def build_storyline_system_prompt(
     target_language: str = DEFAULT_STORYLINE_LANGUAGE,
 ) -> str:
-    """Build the system prompt instructing any pluggable LLM to write distinct 1-2 sentence Storyline titles."""
+    """Build the system prompt instructing any pluggable LLM to write distinct Storyline titles & rich descriptions."""
     code = resolve_storyline_language(target_language)
     lang_name = LANGUAGE_DISPLAY_NAMES.get(code, "English")
     return (
         "You are a neutral international newsroom editor.\n"
-        "Given related article headlines (possibly in multiple languages), key people, and countries,\n"
+        "Given related article headlines (possibly in multiple languages), snippets, key people, and countries,\n"
         f"write ONE specific, distinctive Storyline title (1-2 short factual {lang_name} sentences) "
-        f"and ONE concise 1-sentence {lang_name} summary.\n\n"
+        f"and ONE informative 2-3 sentence {lang_name} description.\n\n"
         "Return STRICT JSON only:\n"
         f'{{"title": "<specific neutral {lang_name} title, 1-2 crisp sentences, 50-200 chars>", '
-        f'"description": "<one factual plain-{lang_name} summary sentence, max 150 chars>"}}\n\n'
+        f'"description": "<2-3 concrete factual {lang_name} sentences explaining who is involved, what happened, and why it matters, 120-380 chars>"}}\n\n'
         "Rules:\n"
         f"- Write strictly in clear, neutral {lang_name} even when input headlines are in Polish, Russian, Spanish, German, French, Greek, or other languages.\n"
-        "- Be concrete and distinctive: state WHO did WHAT, WHERE, and the key issue or outcome.\n"
-        "- NEVER write generic labels like 'Poland Political & Regional Developments', 'Key Developments', or 'Regional Developments'.\n"
+        "- Be concrete and distinctive: state WHO did WHAT, WHERE, and the key issue, reaction, or consequence.\n"
+        "- The description MUST add real factual context beyond the title (actors, cause, stakes, reactions) and end on complete sentences.\n"
+        "- NEVER write generic labels or filler like 'Poland Political & Regional Developments', 'Key Developments', 'Major Developments in 2026', or 'N related events across M countries'.\n"
         "- NEVER copy any single source headline verbatim when multiple headlines are provided.\n"
         "- NEVER include clickbait, exclamation marks, news outlet names, or trailing ellipses.\n"
     )
@@ -122,7 +133,7 @@ class StorylineLLMConfig:
     api_key_env: str | None = None
     model_path: str | None = None
     temperature: float = 0.15
-    max_output_tokens: int = 180
+    max_output_tokens: int = 260
     timeout_seconds: float = 45.0
     max_llm_calls_per_run: int = 80
     min_subevents_for_llm: int = 1
@@ -262,14 +273,40 @@ def sanitize_and_validate_naming(
     desc: str | None = None
     if raw_description:
         cand = re.sub(r"\s+", " ", raw_description).strip().strip("\"'“”„`")
-        if 18 <= len(cand) <= 260 and not _NOISE_RE.search(cand):
-            # Enforce single concise sentence <= 170 chars
-            first_sent = re.split(r"(?<=[.!?])\s+", cand, maxsplit=1)[0].strip()
-            if len(first_sent) > 170:
-                first_sent = first_sent[:167].rsplit(" ", 1)[0].rstrip(",;:- ") + "."
-            elif not first_sent.endswith((".", "!", "?")):
-                first_sent += "."
-            desc = first_sent
+        if (
+            24 <= len(cand) <= 600
+            and not _NOISE_RE.search(cand)
+            and not _GENERIC_DESC_RE.search(cand)
+            and not _TRUNCATED_RE.search(cand)
+        ):
+            # Keep up to 3 complete sentences cleanly within 420 chars (never chop mid-clause!)
+            desc_sents = [
+                s.strip() for s in re.split(r"(?<=[.!?])\s+", cand) if s.strip()
+            ]
+            chosen_sents: list[str] = []
+            for sent in desc_sents[:3]:
+                if not sent.endswith((".", "!", "?")):
+                    sent += "."
+                candidate_join = " ".join((*chosen_sents, sent))
+                if len(candidate_join) <= 420:
+                    chosen_sents.append(sent)
+                elif not chosen_sents:
+                    chosen_sents.append(
+                        sent[:417].rsplit(" ", 1)[0].rstrip(",;:- ") + "."
+                    )
+                    break
+                else:
+                    break
+            assembled = " ".join(chosen_sents).strip()
+            if assembled and assembled.rstrip(".").lower() != title.rstrip(".").lower():
+                if resolve_storyline_language(target_language) == "en":
+                    desc_probe = _strip_proper_names_for_lang_check(
+                        assembled, allowed_proper_names
+                    )
+                    if not desc_probe or is_likely_english(desc_probe):
+                        desc = assembled
+                else:
+                    desc = assembled
 
     return StorylineNamingOutput(
         title=title,

@@ -31,15 +31,46 @@ SEJM_API_BASE = "https://api.sejm.gov.pl/sejm"
 
 _CLUB_FULL_NAMES: dict[str, str] = {
     "KO": "Civic Coalition (Koalicja Obywatelska)",
+    "PO": "Civic Platform (Platforma Obywatelska)",
+    "PO-KO": "Civic Platform – Civic Coalition (PO-KO)",
     "PiS": "Law and Justice (Prawo i Sprawiedliwość)",
     "Polska2050": "Poland 2050 (Polska 2050)",
     "Polska2050-TD": "Poland 2050 – Third Way",
+    "PSL": "Polish People's Party (Polskie Stronnictwo Ludowe)",
     "PSL-TD": "Polish People's Party – Third Way (PSL-TD)",
+    "PSL-KP": "Polish People's Party – Polish Coalition (PSL-KP)",
+    "KP": "Polish Coalition (Koalicja Polska)",
+    "KP-PSL": "Polish Coalition – PSL (KP-PSL)",
     "Lewica": "The Left (Lewica)",
+    "SLD": "Democratic Left Alliance (Sojusz Lewicy Demokratycznej)",
+    "LiD": "Left and Democrats (Lewica i Demokraci)",
     "Konfederacja": "Confederation (Konfederacja)",
+    "Kukiz15": "Kukiz'15",
+    "Kukiz'15": "Kukiz'15",
+    "N": "Modern (.Nowoczesna)",
+    ".Nowoczesna": "Modern (.Nowoczesna)",
+    "RP": "Palikot's Movement (Ruch Palikota)",
+    "TR": "Your Movement (Twój Ruch)",
+    "SP": "United Poland (Solidarna Polska)",
+    "PJN": "Poland Comes First (Polska Jest Najważniejsza)",
+    "LPR": "League of Polish Families (Liga Polskich Rodzin)",
+    "Samoobrona": "Self-Defence of the Republic of Poland (Samoobrona RP)",
     "Razem": "Left Together (Razem)",
     "Republikanie": "Free Republicans (Wolni Republikanie)",
     "niez.": "Independent MPs (Niezrzeszeni)",
+}
+
+SEJM_TERM_DATES: dict[int, tuple[datetime, datetime | None]] = {
+    1: (datetime(1991, 11, 25), datetime(1993, 5, 31)),
+    2: (datetime(1993, 10, 14), datetime(1997, 10, 19)),
+    3: (datetime(1997, 10, 20), datetime(2001, 10, 18)),
+    4: (datetime(2001, 10, 19), datetime(2005, 10, 18)),
+    5: (datetime(2005, 10, 19), datetime(2007, 11, 4)),
+    6: (datetime(2007, 11, 5), datetime(2011, 11, 7)),
+    7: (datetime(2011, 11, 8), datetime(2015, 11, 11)),
+    8: (datetime(2015, 11, 12), datetime(2019, 11, 11)),
+    9: (datetime(2019, 11, 12), datetime(2023, 11, 12)),
+    10: (datetime(2023, 11, 13), None),
 }
 
 
@@ -476,7 +507,7 @@ def transform_sejm_data(
         sitting_events.append((ev_id, start_dt, f"{proc_url}#s{num}"))
 
     # 5. Polish Members of Parliament (Persons + Clubs + Committees + Constituencies + Sittings)
-    term_start = datetime(2023, 11, 13) if term == 10 else None
+    term_start, term_end = SEJM_TERM_DATES.get(term, (None, None))
     for mp in mps:
         mp_num = mp.get("id")
         full_name = str(mp.get("firstLastName") or "").strip()
@@ -565,26 +596,60 @@ def transform_sejm_data(
                 }
             )
 
-        # Member of Sejm RP
+        # Member of Sejm RP (dated with exact term boundaries for multi-decade timelines)
         _add_conn(
             person_id,
             sejm_org_id,
             "MEMBER_OF",
             f"Deputy ({term}th term)",
             start_time=term_start,
+            end_time=term_end,
             source_url=mp_url,
             source_title=f"Sejm RP: {full_name}",
         )
 
-        # Member of Parliamentary Club / Party
-        if club_code and club_code in club_id_by_code:
+        # Member of Parliamentary Club / Party (synthesizes club org on historical terms where /clubs is empty)
+        if club_code:
+            if club_code not in club_id_by_code:
+                club_name = _CLUB_FULL_NAMES.get(
+                    club_code, f"Parliamentary Club {club_code} (Sejm RP)"
+                )
+                club_url = f"https://www.sejm.gov.pl/Sejm{term}.nsf/kluby.xsp"
+                cid, _ = _upsert_entity(
+                    entity_type="organization",
+                    name=club_name,
+                    source_prefix="sejm_club",
+                    external_key=f"club:{club_code.lower()}",
+                    description=f"Parliamentary club in the Sejm of the Republic of Poland ({club_code}).",
+                    region="Mazowieckie",
+                    city="Warsaw",
+                )
+                club_id_by_code[club_code] = cid
+                _add_conn(cid, warsaw_id, "LOCATED_IN", "Parliamentary seat")
+                source_records.append(
+                    {
+                        "id": source_uuid("organization", cid, "sejm_rp", club_url),
+                        "target_type": "organization",
+                        "target_id": cid,
+                        "source_name": "sejm_rp",
+                        "external_id": f"term{term}:club:{club_code}",
+                        "url": club_url,
+                        "title": f"Sejm RP: {club_name}",
+                        "revision_id": None,
+                        "published_at": term_start,
+                        "source_updated_at": None,
+                        "fetched_at": now,
+                        "ingest_date": ingest_date,
+                    }
+                )
             join_dt, role = club_join_by_mp.get((mp_num, club_code), (term_start, None))
             _add_conn(
                 person_id,
                 club_id_by_code[club_code],
                 "MEMBER_OF",
-                role or "Club member",
+                role or f"Club member ({term}th term)",
                 start_time=join_dt or term_start,
+                end_time=term_end,
                 source_url=mp_url,
                 source_title=f"Sejm RP: {full_name}",
             )
@@ -597,6 +662,7 @@ def transform_sejm_data(
                 "MEMBER_OF",
                 c_role or "Committee member",
                 start_time=c_join or term_start,
+                end_time=term_end,
                 source_url=mp_url,
                 source_title=f"Sejm RP: {full_name}",
             )

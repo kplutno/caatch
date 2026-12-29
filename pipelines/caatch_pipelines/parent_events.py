@@ -51,6 +51,7 @@ from caatch_pipelines.storyline_i18n import (
     resolve_storyline_language,
 )
 from caatch_pipelines.storyline_llm import (
+    STORYLINE_LLM_PROMPT_VERSION,
     StorylineLLMConfig,
     StorylineNamingInput,
     StorylineNamingOutput,
@@ -3922,6 +3923,7 @@ async def regenerate_storyline_titles_llm_sql(
                 not force
                 and meta.get("llm_model") == llm_config.model
                 and meta.get("llm_lang") == lang
+                and meta.get("llm_prompt_version") == STORYLINE_LLM_PROMPT_VERSION
             ):
                 skipped_already_llm += 1
                 continue
@@ -4014,9 +4016,22 @@ async def regenerate_storyline_titles_llm_sql(
             seen_h: set[str] = set()
             for m in members:
                 h = str(m.get("name") or "").strip()
-                if h and h.lower() not in seen_h:
-                    headlines.append(h)
-                    seen_h.add(h.lower())
+                d_txt = str(m.get("description") or "").strip()
+                # Append non-boilerplate sub-event snippet so Qwen has factual substance for rich descriptions
+                if (
+                    d_txt
+                    and len(d_txt) >= 24
+                    and d_txt.lower() != h.lower()
+                    and not d_txt.lower().startswith(
+                        ("historical event in ", "recent news event", "related events")
+                    )
+                ):
+                    item_txt = f"{h} — {d_txt[:120]}"
+                else:
+                    item_txt = h
+                if item_txt and item_txt.lower() not in seen_h:
+                    headlines.append(item_txt)
+                    seen_h.add(item_txt.lower())
             # Enrich with linked publication titles when few sub-event headlines exist
             if len(headlines) < 6:
                 for ev_ref in [sid, *(m["id"] for m in members[:4])]:
@@ -4069,6 +4084,7 @@ async def regenerate_storyline_titles_llm_sql(
                 i18n_data["llm_provider"] = out.provider
                 i18n_data["llm_model"] = llm_config.model
                 i18n_data["llm_lang"] = lang
+                i18n_data["llm_prompt_version"] = STORYLINE_LLM_PROMPT_VERSION
                 i18n_data["llm_subevent_count"] = int(st.get("subevent_count") or 1)
                 new_i18n_json = json.dumps(i18n_data, ensure_ascii=False)
 

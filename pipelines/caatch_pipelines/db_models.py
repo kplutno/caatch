@@ -438,7 +438,24 @@ def create_pipeline_engine(database_url: str) -> AsyncEngine:
         url = url.replace("cockroachdb://", "cockroachdb+asyncpg://", 1)
     elif url.startswith("postgresql://"):
         url = url.replace("postgresql://", "postgresql+asyncpg://", 1)
-    return create_async_engine(url, echo=False, pool_pre_ping=True)
+    if url.startswith("sqlite"):
+        return create_async_engine(url, echo=False)
+    return create_async_engine(
+        url,
+        echo=False,
+        pool_size=4,
+        max_overflow=4,
+        pool_timeout=10.0,
+        pool_pre_ping=True,
+        pool_recycle=1800,
+        connect_args={
+            "timeout": 10.0,
+            "command_timeout": 90.0,
+            "server_settings": {
+                "application_name": "caatch-pipelines",
+            },
+        },
+    )
 
 
 def create_pipeline_session_factory(

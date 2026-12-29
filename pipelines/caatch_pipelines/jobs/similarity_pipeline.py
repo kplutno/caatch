@@ -25,7 +25,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import delete, or_, text
+from sqlalchemy import delete, text
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -184,19 +184,26 @@ async def run_people_similarity_pipeline(
     person_ids = [p.id for p in people]
     person_id_set = set(person_ids)
 
-    # Load all connections touching any person in one indexed scan
-    conns = list(
-        (
+    # Load person connections in chunked single-column index lookups (avoids CockroachDB
+    # OR full-table scans and asyncpg's 32,767 parameter limit).
+    conns_by_id: dict[uuid.UUID, Connection] = {}
+    for offset in range(0, len(person_ids), batch_size):
+        chunk_pids = person_ids[offset : offset + batch_size]
+        out_rows = (
             await session.exec(
-                select(Connection).where(
-                    or_(
-                        col(Connection.source_id).in_(person_ids),
-                        col(Connection.target_id).in_(person_ids),
-                    )
-                )
+                select(Connection).where(col(Connection.source_id).in_(chunk_pids))
             )
         ).all()
-    )
+        in_rows = (
+            await session.exec(
+                select(Connection).where(col(Connection.target_id).in_(chunk_pids))
+            )
+        ).all()
+        for c in out_rows:
+            conns_by_id[c.id] = c
+        for c in in_rows:
+            conns_by_id[c.id] = c
+    conns = list(conns_by_id.values())
     counterpart_ids = list(
         {c.target_id if c.source_id in person_id_set else c.source_id for c in conns}
         - person_id_set
@@ -209,6 +216,10 @@ async def run_people_similarity_pipeline(
         ).all()
         for ent in rows:
             counterparts[ent.id] = ent
+
+    # End the read transaction before CPU-heavy TF-IDF / cosine computation so zero
+    # database read locks or open transaction timestamps are held during compute.
+    await session.commit()
 
     # Build per-person raw channel signals
     raw_graph: dict[uuid.UUID, dict[uuid.UUID, float]] = defaultdict(dict)
@@ -451,13 +462,14 @@ async def run_people_similarity_pipeline(
                 )
             )
 
-    # Persist vectors & similarities via UNNEST bulk upserts on CockroachDB/Postgres
+    # Persist vectors & similarities via committed UNNEST bulk upserts on CockroachDB/Postgres
+    # so live readers never see an empty table and write locks stay short.
     dialect_name = session.get_bind().dialect.name
-    await session.exec(delete(EntitySimilarity))
+    write_chunk = min(batch_size, 500)
 
     if dialect_name in {"cockroachdb", "postgresql"}:
-        for offset in range(0, len(vector_rows), batch_size):
-            chunk = vector_rows[offset : offset + batch_size]
+        for offset in range(0, len(vector_rows), write_chunk):
+            chunk = vector_rows[offset : offset + write_chunk]
             await session.execute(
                 text(
                     """
@@ -496,9 +508,10 @@ async def run_people_similarity_pipeline(
                     "updateds": [r[6] for r in chunk],
                 },
             )
+            await session.commit()
 
-        for offset in range(0, len(sim_rows), batch_size):
-            chunk_s = sim_rows[offset : offset + batch_size]
+        for offset in range(0, len(sim_rows), write_chunk):
+            chunk_s = sim_rows[offset : offset + write_chunk]
             await session.execute(
                 text(
                     """
@@ -551,7 +564,15 @@ async def run_people_similarity_pipeline(
                     "updateds": [r[10] for r in chunk_s],
                 },
             )
+            await session.commit()
+
+        # Trim stale pairs left over from previous runs without blanking the table first
+        await session.exec(
+            delete(EntitySimilarity).where(col(EntitySimilarity.updated_at) < ref_now)
+        )
+        await session.commit()
     else:
+        await session.exec(delete(EntitySimilarity))
         await session.exec(delete(EntityVector))
         for r in vector_rows:
             session.add(
@@ -581,8 +602,7 @@ async def run_people_similarity_pipeline(
                     updated_at=rs[10],
                 )
             )
-
-    await session.commit()
+        await session.commit()
     duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return SimilarityPipelineStats(
         people_processed=n_people,

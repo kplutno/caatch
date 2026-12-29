@@ -235,6 +235,7 @@ async def run_live_sync_pipeline(
                         store,
                         sink_specs=effective_sinks,
                         retry_policy=retry_policy or RetryPolicy(),
+                        auto_load=auto_load,
                         database_url=database_url if auto_load else None,
                     )
                 promo = await run_batch_stage(
@@ -386,7 +387,9 @@ async def run_graph_maintenance_pipeline(
                     "feed_refresh": proj_stats,
                 }
 
-            return await record_pipeline_run(session, "graph_maintenance", _op)
+            return await record_pipeline_run(
+                session, "graph_maintenance", _op, retry_on_conflict=False
+            )
     finally:
         await engine.dispose()
 

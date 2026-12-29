@@ -42,9 +42,9 @@ pipelines:
     language: "en"
     model: "qwen2.5:1.5b"
     apiBase: "http://caatch-ollama:11434"
-    maxCallsPerRun: "80"
+    maxCallsPerRun: "30"
     minSubevents: "1"
-    threads: "6"
+    threads: "3"
     concurrency: "1"
     timeoutSeconds: "60"
   storage:
@@ -55,10 +55,17 @@ ollama:
   enabled: true
   model: "qwen2.5:1.5b"
   numParallel: "1"
-  keepAlive: "5m"
+  keepAlive: "60s"
   storage:
     enabled: true
     size: 8Gi
+  resources:
+    requests:
+      cpu: 250m
+      memory: 1024Mi
+    limits:
+      cpu: "3"
+      memory: 2048Mi
 
 # Dev-only full self-hosted ELK stack + pre-provisioned Kibana observability dashboard
 observability:

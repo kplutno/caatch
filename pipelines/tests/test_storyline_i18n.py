@@ -120,5 +120,5 @@ def test_storyline_titles_unify_foreign_single_and_multi_events_to_english_and_l
     assert en_title == "US Senate passes bipartisan border security bill"
 
     # 5. LLM prompt dynamically reflects target language
-    assert "plain-English" in build_storyline_system_prompt("en")
-    assert "plain-Polish" in build_storyline_system_prompt("pl")
+    assert "factual English" in build_storyline_system_prompt("en")
+    assert "factual Polish" in build_storyline_system_prompt("pl")

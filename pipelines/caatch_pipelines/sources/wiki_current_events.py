@@ -228,15 +228,30 @@ def transform_portal_events(
                 c_code, c_name = _COUNTRY_BY_NORM[norm]
                 break
 
-        if allowed_countries and c_code and c_code not in allowed_countries:
-            # Keep events that link directly to a known person/org in our scoped catalog
-            has_known_actor = any(
-                (et, normalize_entity_name(t)) in name_index
-                for t in ev.wiki_titles
-                for et in ("person", "organization")
+        if allowed_countries and (c_code is None or c_code not in allowed_countries):
+            # When scoped to specific countries (e.g. PL), drop unscoped or out-of-scope
+            # global events unless the headline explicitly mentions an allowed country
+            # or a known actor when c_code matches.
+            hl_low = ev.headline.lower()
+            mentions_allowed_country = any(
+                (norm in hl_low and code in allowed_countries and len(norm) >= 4)
+                for norm, (code, _cname) in _COUNTRY_BY_NORM.items()
+            ) or (
+                "PL" in allowed_countries
+                and any(
+                    kw in hl_low
+                    for kw in ("polish", "warsaw", "krakow", "gdansk", "sejm")
+                )
             )
-            if not has_known_actor:
+            if not mentions_allowed_country:
                 continue
+            if c_code is None and len(allowed_countries) == 1:
+                only_cc = next(iter(allowed_countries))
+                c_code = only_cc
+                c_name = next(
+                    (cn for cc, cn in _COUNTRY_BY_NORM.values() if cc == only_cc),
+                    only_cc,
+                )
 
         day_str = ev.event_date.isoformat()
         ev_dt = datetime(ev.event_date.year, ev.event_date.month, ev.event_date.day)

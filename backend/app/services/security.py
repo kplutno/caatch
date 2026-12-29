@@ -13,6 +13,7 @@ Security controls implemented:
 - Security response headers middleware (`nosniff`, `DENY`, `Referrer-Policy`, `Permissions-Policy`).
 """
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -27,7 +28,8 @@ from typing import Annotated, Any
 from fastapi import Depends, HTTPException, Request, Response, status
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
-from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.database import get_session
 from app.models.user import User, UserRole
@@ -241,6 +243,21 @@ def verify_timing_consistent_fallback(password: str) -> None:
         dklen=_SCRYPT_DKLEN,
     )
     hmac.compare_digest(derived, _TIMING_PAD_KEY)
+
+
+async def hash_password_async(password: str) -> str:
+    """Run memory-hard scrypt password hashing off the asyncio event loop."""
+    return await asyncio.to_thread(hash_password, password)
+
+
+async def verify_password_async(password: str, stored_hash: str) -> bool:
+    """Run constant-time scrypt verification off the asyncio event loop."""
+    return await asyncio.to_thread(verify_password, password, stored_hash)
+
+
+async def verify_timing_consistent_fallback_async(password: str) -> None:
+    """Run constant-time timing-pad scrypt off the asyncio event loop."""
+    await asyncio.to_thread(verify_timing_consistent_fallback, password)
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -507,7 +524,7 @@ async def ensure_bootstrap_admin(session: AsyncSession) -> None:
     admin = User(
         name=name,
         email=email,
-        password_hash=hash_password(password),
+        password_hash=await hash_password_async(password),
         role=UserRole.ADMIN,
         is_active=True,
         token_version=1,
@@ -537,31 +554,42 @@ def record_successful_login(user: User, *, now: datetime | None = None) -> None:
     user.last_login_at = ref
 
 
-class SecurityHeadersMiddleware(BaseHTTPMiddleware):
-    """Attach OWASP-recommended defense-in-depth HTTP response headers."""
+class SecurityHeadersMiddleware:
+    """Pure ASGI middleware attaching OWASP-recommended HTTP response security headers."""
 
-    async def dispatch(
-        self, request: Request, call_next: RequestResponseEndpoint
-    ) -> Response:
-        response = await call_next(request)
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("X-Permitted-Cross-Domain-Policies", "none")
-        response.headers.setdefault(
-            "Referrer-Policy", "strict-origin-when-cross-origin"
-        )
-        response.headers.setdefault(
-            "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
-        )
-        if not request.url.path.startswith(("/docs", "/redoc", "/openapi.json")):
-            response.headers.setdefault(
-                "Content-Security-Policy",
-                "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
-            )
-        if _cookie_secure():
-            response.headers.setdefault(
-                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
-            )
-        if request.url.path.startswith(("/api/auth", "/api/admin", "/api/users")):
-            response.headers.setdefault("Cache-Control", "no-store")
-        return response
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path", ""))
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers.setdefault("X-Content-Type-Options", "nosniff")
+                headers.setdefault("X-Frame-Options", "DENY")
+                headers.setdefault("X-Permitted-Cross-Domain-Policies", "none")
+                headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+                headers.setdefault(
+                    "Permissions-Policy",
+                    "camera=(), microphone=(), geolocation=()",
+                )
+                if not path.startswith(("/docs", "/redoc", "/openapi.json")):
+                    headers.setdefault(
+                        "Content-Security-Policy",
+                        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+                    )
+                if _cookie_secure():
+                    headers.setdefault(
+                        "Strict-Transport-Security",
+                        "max-age=31536000; includeSubDomains",
+                    )
+                if path.startswith(("/api/auth", "/api/admin", "/api/users")):
+                    headers.setdefault("Cache-Control", "no-store")
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)

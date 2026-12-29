@@ -94,6 +94,10 @@ from caatch_pipelines.snapshot import (
     restore_db_snapshot,
     verify_snapshot,
 )
+from caatch_pipelines.sources.poland_history import (
+    ALL_HISTORY_SOURCES,
+    run_poland_history_backfill,
+)
 from caatch_pipelines.sources.wiki_current_events import WikiCurrentEventsClient
 from caatch_pipelines.storage import ParquetStore
 from caatch_pipelines.storyline_llm import (
@@ -893,6 +897,43 @@ def _build_parser() -> argparse.ArgumentParser:
     p_regen_sl.add_argument("--timeout", type=float, default=60.0)
     p_regen_sl.add_argument("--refresh-every", type=int, default=80)
     p_regen_sl.add_argument("--force", action="store_true")
+
+    # poland-history (20-30 year Polish historical timeline & press backfill)
+    p_pl_hist = subparsers.add_parser(
+        "poland-history",
+        help="Ingest 20-30 years of Polish historical timelines & press (Sejm Terms 3-10, EN/PL Wikipedia, Portal:Current_events, GDELT 1.0).",
+    )
+    p_pl_hist.add_argument(
+        "--start-year",
+        type=int,
+        default=2006,
+        help="First year to backfill (default: 2006; supports back to 1996).",
+    )
+    p_pl_hist.add_argument(
+        "--end-year",
+        type=int,
+        default=2026,
+        help="Last year to backfill (default: 2026).",
+    )
+    p_pl_hist.add_argument(
+        "--sources",
+        type=str,
+        default=",".join(ALL_HISTORY_SOURCES),
+        help=f"Comma-separated sources from {','.join(ALL_HISTORY_SOURCES)} (default: all).",
+    )
+    p_pl_hist.add_argument(
+        "--gdelt-step-days",
+        type=int,
+        default=7,
+        help="Sample 1 GDELT 1.0 daily archive every N days from 2013-04..end-year (default: 7).",
+    )
+    p_pl_hist.add_argument("--gdelt-min-mentions", type=int, default=8)
+    p_pl_hist.add_argument("--gdelt-max-events-per-day", type=int, default=50)
+    p_pl_hist.add_argument("--sejm-enrich-wikipedia", action="store_true")
+    p_pl_hist.add_argument("--skip-precompute", action="store_true")
+    _add_storage_target_args(
+        p_pl_hist, default_target="both", include_database_url=True
+    )
 
     # run (consolidated 4-pipeline K8s CronJob entrypoint)
     p_run = subparsers.add_parser(
@@ -2106,6 +2147,75 @@ def _main_impl(argv: list[str] | None = None) -> int:
                 status="succeeded",
             )
         print(json.dumps(rout, default=str), flush=True)
+        return 0
+
+    if args.command == "poland-history":
+        run_uid = str(uuid.uuid4())
+        mode, _fmt = resolve_storage_target(args.target, args.disk_format)
+        target_db = mode in ("cockroach", "both")
+        target_parquet = mode in ("disk", "both")
+        src_list = [s.strip() for s in args.sources.split(",") if s.strip()]
+        with pipeline_log_context("poland_history", run_id=run_uid):
+            hstats = asyncio.run(
+                run_poland_history_backfill(
+                    start_year=args.start_year,
+                    end_year=args.end_year,
+                    data_dir=args.data_dir,
+                    database_url=args.database_url if target_db else None,
+                    sources=src_list,
+                    gdelt_step_days=args.gdelt_step_days,
+                    gdelt_min_mentions=args.gdelt_min_mentions,
+                    gdelt_max_events_per_day=args.gdelt_max_events_per_day,
+                    sejm_enrich_wikipedia=args.sejm_enrich_wikipedia,
+                    target_db=target_db,
+                    target_parquet=target_parquet,
+                )
+            )
+            payload = {
+                "start_year": hstats.start_year,
+                "end_year": hstats.end_year,
+                "sources_run": hstats.sources_run,
+                "wiki_en_events": hstats.wiki_en_events,
+                "wiki_pl_events": hstats.wiki_pl_events,
+                "wiki_portal_events": hstats.wiki_portal_events,
+                "sejm_terms_loaded": hstats.sejm_terms_loaded,
+                "sejm_mps_loaded": hstats.sejm_mps_loaded,
+                "gdelt1_days_processed": hstats.gdelt1_days_processed,
+                "gdelt1_events_loaded": hstats.gdelt1_events_loaded,
+                "total_entities_loaded": hstats.total_entities_loaded,
+                "total_connections_loaded": hstats.total_connections_loaded,
+                "total_sources_loaded": hstats.total_sources_loaded,
+                "parquet_slices_written": hstats.parquet_slices_written,
+                "duration_ms": hstats.duration_ms,
+            }
+            if target_db and not args.skip_precompute:
+                p_stats = asyncio.run(
+                    run_ingestion_precompute(
+                        args.database_url,
+                        drain_queue=True,
+                        cluster_unembedded=False,
+                        limit_event_projections=2500,
+                        limit_person_projections=2500,
+                        group_parent_events=True,
+                        force_refresh_feed_scopes=True,
+                        pipeline_name="poland_history_precompute",
+                        record_run=False,
+                    )
+                )
+                payload["precompute_person_projections"] = (
+                    p_stats.person_projections_written
+                )
+                payload["precompute_event_projections"] = (
+                    p_stats.event_projections_written
+                )
+                payload["precompute_feed_scope_rows"] = p_stats.feed_scope_rows_written
+            emit_pipeline_run_log(
+                "poland_history",
+                run_id=run_uid,
+                stats=payload,
+                status="succeeded",
+            )
+        print(json.dumps(payload, default=str, ensure_ascii=False), flush=True)
         return 0
 
     if args.command == "run":

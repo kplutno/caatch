@@ -1,4 +1,5 @@
 import uuid
+from typing import Literal
 
 from pydantic import BaseModel, Field, NaiveDatetime
 
@@ -60,3 +61,41 @@ class PersonRead(EntityBase):
     connection_breakdown: dict[str, int] = Field(default_factory=dict)
     top_connections: list[WeightedConnectionRead] = Field(default_factory=list)
     sources: list[SourceReferenceRead] = Field(default_factory=list)
+
+
+TimelineGranularity = Literal["daily", "weekly", "monthly"]
+
+
+class TimelineEventRead(BaseModel):
+    id: uuid.UUID
+    name: str
+    description: str | None = None
+    occurred_at: NaiveDatetime | None = None
+    ended_at: NaiveDatetime | None = None
+    country_code: str | None = None
+    country_name: str | None = None
+    is_parent_event: bool = False
+    event_size: str | None = None
+    event_scope: str | None = None
+    subevent_count: int = 0
+    connection_count: int = 0
+    relevance_score: float = 0.0
+    weight: float = 0.0
+    importance_score: float = 0.0
+
+
+class TimelineBucketRead(BaseModel):
+    bucket_key: str
+    bucket_start: str
+    bucket_label: str
+    total_events_in_bucket: int
+    events: list[TimelineEventRead] = Field(default_factory=list)
+
+
+class PersonTimelineResponse(BaseModel):
+    person_id: uuid.UUID
+    granularity: TimelineGranularity
+    buckets: list[TimelineBucketRead] = Field(default_factory=list)
+    next_before: str | None = None
+    has_more: bool = False
+    total_buckets: int = 0

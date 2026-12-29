@@ -1,6 +1,6 @@
 'use client';
 
-import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
@@ -23,6 +23,7 @@ import {
   formatSourceLabel,
   safeExternalUrl,
 } from '../lib/format';
+import { fetchWithTimeout, isAbortError } from '../lib/fetch';
 
 const MENTIONS_PAGE_SIZE = 15;
 const SUBEVENTS_PAGE_SIZE = 10;
@@ -83,9 +84,9 @@ function EventDetailContent() {
 
     const loadEvent = async () => {
       try {
-        const res = await fetch(
+        const res = await fetchWithTimeout(
           `${API_URL}/api/events/${encodeURIComponent(eventId)}?include_sources=true`,
-          { signal: controller.signal }
+          { signal: controller.signal, cache: 'no-store' }
         );
         if (res.status === 404) {
           throw new Error('not_found');
@@ -98,10 +99,7 @@ function EventDetailContent() {
         setEvent(data);
         setEventError(null);
       } catch (err: unknown) {
-        if (
-          cancelled ||
-          (err instanceof DOMException && err.name === 'AbortError')
-        ) {
+        if (cancelled || isAbortError(err)) {
           return;
         }
         if (err instanceof Error && err.message === 'not_found') {
@@ -132,10 +130,13 @@ function EventDetailContent() {
 
     const loadMentions = async () => {
       try {
-        const res = await fetch(buildMentionsUrl(eventId, currentPage), {
-          signal: controller.signal,
-          cache: 'no-store',
-        });
+        const res = await fetchWithTimeout(
+          buildMentionsUrl(eventId, currentPage),
+          {
+            signal: controller.signal,
+            cache: 'no-store',
+          }
+        );
         if (!res.ok) {
           throw new Error('server_error');
         }
@@ -146,10 +147,7 @@ function EventDetailContent() {
         setTotalPages(data.total_pages);
         setMentionsError(null);
       } catch (err: unknown) {
-        if (
-          cancelled ||
-          (err instanceof DOMException && err.name === 'AbortError')
-        ) {
+        if (cancelled || isAbortError(err)) {
           return;
         }
         setMentionsError(
@@ -182,7 +180,7 @@ function EventDetailContent() {
           page: String(subeventsPage),
           page_size: String(SUBEVENTS_PAGE_SIZE),
         });
-        const res = await fetch(
+        const res = await fetchWithTimeout(
           `${API_URL}/api/events/${encodeURIComponent(eventId)}/subevents?${params.toString()}`,
           { signal: controller.signal, cache: 'no-store' }
         );
@@ -209,6 +207,9 @@ function EventDetailContent() {
   }, [eventId, event?.is_parent_event, subeventsPage]);
 
   const navigateToPage = (nextPage: number) => {
+    if (nextPage === currentPage) {
+      return;
+    }
     const params = new URLSearchParams();
     if (eventId) params.set('id', eventId);
     if (fromPersonId) params.set('from_person', fromPersonId);
@@ -400,6 +401,7 @@ function EventDetailContent() {
                         <li key={sub.id}>
                           <Link
                             href={subHref}
+                            prefetch={false}
                             className="group block px-4 py-2.5 hover:bg-[#FAF9F7] focus:outline-none focus:bg-[#FAF9F7] transition-colors"
                           >
                             <div className="flex items-baseline justify-between gap-3">

@@ -20,9 +20,9 @@ router = APIRouter(prefix="/api")
 async def get_entity_network(
     entity_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
-    depth: int = Query(default=2, ge=1, le=5),
-    max_nodes: int = Query(default=200, ge=1, le=2000),
-    max_edges: int = Query(default=2000, ge=1, le=5000),
+    depth: int = Query(default=2, ge=1, le=3),
+    max_nodes: int = Query(default=200, ge=1, le=500),
+    max_edges: int = Query(default=1000, ge=1, le=2000),
 ):
     # Verify anchor entity exists (single PK lookup)
     entity = await get_entity_by_id(session, entity_id)

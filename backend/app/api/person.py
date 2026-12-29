@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
@@ -18,11 +18,18 @@ from app.api._entity_crud import (
 from app.database import get_session
 from app.models.entity import EntityType
 from app.models.pagination import PaginatedResponse
-from app.models.person import PersonCreate, PersonRead, WeightedConnectionRead
+from app.models.person import (
+    PersonCreate,
+    PersonRead,
+    PersonTimelineResponse,
+    TimelineGranularity,
+    WeightedConnectionRead,
+)
 from app.models.similarity import SimilarPersonRead
 from app.models.user import User
 from app.services.security import require_moderator_or_admin
 from app.services.similar_read import get_similar_people
+from app.services.timeline_read import get_person_historical_timeline
 
 router = APIRouter(prefix="/api/persons", tags=["persons"])
 
@@ -198,6 +205,59 @@ async def read_person_connections(
         lang=lang,
         page=page,
         page_size=page_size,
+    )
+
+
+@router.get("/{person_id}/timeline", response_model=PersonTimelineResponse)
+async def read_person_timeline(
+    person_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    granularity: Annotated[
+        TimelineGranularity,
+        Query(
+            description="Timeline grouping granularity: 'daily', 'weekly', or 'monthly'"
+        ),
+    ] = "monthly",
+    major_only: Annotated[
+        bool,
+        Query(description="Show only major/biggest events per period"),
+    ] = True,
+    max_per_bucket: int = Query(
+        default=3,
+        ge=1,
+        le=10,
+        description="Maximum biggest events returned per time period",
+    ),
+    before: Annotated[
+        date | None,
+        Query(
+            description="ISO date cursor (YYYY-MM-DD) to load earlier periods on scroll"
+        ),
+    ] = None,
+    limit: int = Query(
+        default=12,
+        ge=1,
+        le=40,
+        description="Number of timeline periods per scroll page",
+    ),
+    lang: Annotated[
+        str | None,
+        Query(
+            max_length=12,
+            description="Optional ISO-639-1 language code for localized Storyline fields",
+        ),
+    ] = None,
+):
+    """Return cursor-paginated chronological timeline buckets of a person's biggest events."""
+    return await get_person_historical_timeline(
+        session,
+        person_id,
+        granularity=granularity,
+        major_only=major_only,
+        max_per_bucket=max_per_bucket,
+        before=before,
+        limit=limit,
+        lang=lang,
     )
 
 
