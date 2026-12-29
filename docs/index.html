@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>catch — How It Works</title>
+    <title>catch — Product &amp; Business Logic Guide</title>
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
@@ -12,14 +12,14 @@
         <div class="brand">
           <span>catch</span>
           <span class="brand-sep">/</span>
-          <span class="brand-sub">How It Works</span>
+          <span class="brand-sub">Documentation</span>
         </div>
         <nav class="topbar-links" aria-label="Primary links">
-          <a href="#knowledge-graph">Knowledge Graph</a>
-          <a href="#how-data-flows">Data Flow</a>
-          <a href="#ranking">Freshness &amp; Ranking</a>
-          <a href="#objectivity">Objectivity</a>
-          <a href="#human-review">Human Review</a>
+          <a href="#user-value">User Value</a>
+          <a href="#data-model">Data Model</a>
+          <a href="#business-logic">Business Logic</a>
+          <a href="#scoring">How Scores Work</a>
+          <a href="#governance">Governance</a>
           <a href="https://github.com/kplutno/caatch" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
         </nav>
       </div>
@@ -27,298 +27,218 @@
 
     <div class="layout">
       <aside class="sidebar" aria-label="Documentation sections">
-        <p class="nav-heading">Guide</p>
+        <p class="nav-heading">Contents</p>
         <ul class="nav-list">
-          <li><a href="#overview">1. Overview &amp; Mission</a></li>
-          <li><a href="#knowledge-graph">2. The Knowledge Graph</a></li>
-          <li><a href="#how-data-flows">3. How Data Flows In</a></li>
-          <li><a href="#understanding-articles">4. Understanding Articles</a></li>
-          <li><a href="#ranking">5. Freshness &amp; Relevance</a></li>
-          <li><a href="#objectivity">6. Objectivity &amp; Media Balance</a></li>
-          <li><a href="#human-review">7. Human Review &amp; Editorial Control</a></li>
-          <li><a href="#quality">8. Continuous Quality Checks</a></li>
-          <li><a href="#architecture">9. High-Level Architecture &amp; Trust</a></li>
+          <li><a href="#user-value">1. User Value (TL;DR)</a></li>
+          <li><a href="#data-model">2. Data Model</a></li>
+          <li><a href="#business-logic">3. Ingestion &amp; Linking Logic</a></li>
+          <li><a href="#scoring">4. Freshness, Weights &amp; Ranking</a></li>
+          <li><a href="#governance">5. Objectivity &amp; Human Review</a></li>
+          <li><a href="#overview-diagram">6. End-to-End Flow</a></li>
         </ul>
       </aside>
 
       <main class="content">
-        <!-- 1. OVERVIEW -->
-        <section id="overview" class="hero">
-          <span class="hero-tag">Open Public-Affairs Knowledge Graph</span>
-          <h1>Understand who is doing what, where, and according to whom</h1>
+        <!-- 1. USER VALUE / TL;DR -->
+        <section id="user-value" class="hero">
+          <span class="hero-tag">Open Public-Affairs Graph</span>
+          <h1>Follow who is doing what — backed by primary sources</h1>
           <p>
-            <strong>catch</strong> is an open platform that helps people follow public figures, political events,
-            institutions, places, and news coverage across Poland, Europe, and the wider world. Instead of showing
-            isolated headlines or opinionated summaries, catch connects public records and multi-spectrum reporting
-            into a transparent graph where every claim leads directly back to its original sources.
+            <strong>catch</strong> turns fragmented news and parliamentary records into a clean, navigable timeline of
+            public figures, events, organizations, places, and press coverage across Poland, Europe, and the world.
           </p>
+
+          <div class="tldr-box">
+            <strong>TL;DR:</strong> Pick a region or search a person → see their bio and freshest real-world events →
+            click any event, publication, organization, or place to inspect who is connected and verify the original
+            reporting directly.
+          </div>
 
           <div class="concept-grid">
             <div class="concept-card">
-              <strong>Source-Backed Transparency</strong>
-              <p>
-                Every profile, event, and relationship links back to the articles, parliamentary proceedings, or
-                public records that established it, so readers can always verify the original reporting themselves.
-              </p>
+              <strong>Zero Unverified Claims</strong>
+              <p>Every event and relationship links straight back to the original articles or official records.</p>
             </div>
             <div class="concept-card">
-              <strong>European &amp; Global Perspective</strong>
-              <p>
-                Coverage combines official civic records with multilingual press across Poland, European Union
-                institutions, national European newsrooms, and major international broadcasters.
-              </p>
+              <strong>Europe-First Coverage</strong>
+              <p>Balances native-language European and Polish press alongside English feeds so local news isn't drowned out.</p>
             </div>
             <div class="concept-card">
-              <strong>Balanced Across the Spectrum</strong>
-              <p>
-                News sources are evaluated openly for factual reliability and editorial leaning so consensus reporting
-                rises naturally above single-outlet spin or sensationalism.
-              </p>
+              <strong>Signal Over Syndication</strong>
+              <p>Rewards independent corroboration, outlet reliability, and breaking spikes over repetitive wire reprints.</p>
             </div>
             <div class="concept-card">
-              <strong>Automation Guided by Humans</strong>
-              <p>
-                Automated pipelines handle continuous discovery and organization at scale, while human reviewers step
-                in for biographies, ambiguous identities, and media ratings — and their decisions are never overwritten.
-              </p>
+              <strong>Humans Own Judgment Calls</strong>
+              <p>Automation handles scale; moderators lock biographies, outlet ratings, and ambiguous identities permanently.</p>
             </div>
           </div>
         </section>
 
-        <!-- 2. THE KNOWLEDGE GRAPH -->
-        <section id="knowledge-graph" class="section">
-          <h2>2. The Knowledge Graph</h2>
+        <!-- 2. DATA MODEL -->
+        <section id="data-model" class="section">
+          <h2>2. Data Model</h2>
           <p>
-            At the heart of catch is a connected map of public life. Rather than treating every news story as a flat
-            document, the system organizes information into <strong>five core entity types</strong> and connects them
-            through clear, well-defined relationships. Every entity has its own dedicated detail view, allowing readers
-            to move effortlessly from a person to an event, to the publications that reported it, and to the
-            organizations or places involved.
+            Everything in catch is modeled as a strict typed graph with five entity types, four allowed relationship
+            labels, and immutable provenance metadata.
           </p>
 
+          <pre class="diagram">                         ┌──────────────┐
+                         │ Publication  │  (article / press release)
+                         └──────┬───────┘
+                                │ MENTIONS
+        ┌───────────────────────┼───────────────────────┬────────────────────┐
+        ▼                       ▼                       ▼                    ▼
+┌──────────────┐  ATTENDED  ┌─────────┐  LOCATED_IN  ┌───────┐          ┌──────────────┐
+│    Person    ├───────────▶│  Event  ├─────────────▶│ Place │◀─────────┤ Organization │
+│ is_fictional │            │         │              │       │LOCATED_IN│              │
+└──────┬───────┘            └─────────┘              └───▲───┘          └──────▲───────┘
+       │                                                 │                     │
+       │ LOCATED_IN                                      │ LOCATED_IN          │
+       └─────────────────────────────────────────────────┘                     │
+       │                                                                       │
+       └─────────────────────────── MEMBER_OF ─────────────────────────────────┘
+
+Supporting tables:
+  • SourceReference  → clickable external URLs + original publish/update dates on any entity or edge
+  • MediaOutlet      → factual reliability (0–1) + political leaning (left → right) per news domain
+  • EntityAlias      → permanent redirect tombstones so merged duplicates never resurrect</pre>
+
+          <h3>Key Business Fields</h3>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Entity Type</th>
-                  <th>What It Represents</th>
-                  <th>What You Can Explore</th>
+                  <th>Concept</th>
+                  <th>Why It Matters to Users</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <td><strong>People</strong></td>
-                  <td>Politicians, public officials, civic leaders, and other public figures. Fictional characters mentioned in culture or news are explicitly labeled as <em>Fiction</em> so they are never confused with real people.</td>
-                  <td>Biography, life dates, recent events (showing exact times for events happening today), affiliated organizations, places, and press mentions.</td>
+                  <td><code>occurred_at</code> vs. <code>published_at</code></td>
+                  <td>Keeps <em>when an event happened</em> separate from <em>when an article was published</em>, so historical retrospectives never masquerade as breaking news.</td>
                 </tr>
                 <tr>
-                  <td><strong>Events</strong></td>
-                  <td>Summits, parliamentary sittings, diplomatic talks, elections, policy decisions, and breaking news developments.</td>
-                  <td>A concise summary of what happened, when it occurred, and a clean list of clickable press mentions covering the story.</td>
+                  <td><code>is_fictional</code></td>
+                  <td>Explicitly badges fictional characters (e.g., <em>Fiction</em>) and dampens them in default public-affairs ranking while keeping them searchable.</td>
                 </tr>
                 <tr>
-                  <td><strong>Publications</strong></td>
-                  <td>Individual news articles, official press releases, and reports from national and international outlets.</td>
-                  <td>Publisher, publication date, direct link to the original article, and every person, event, organization, or place mentioned inside it.</td>
+                  <td><code>origin = manual</code> / <code>human_verified</code></td>
+                  <td>Locks human-edited biographies and media ratings so future automated refreshes never overwrite editorial corrections.</td>
                 </tr>
                 <tr>
-                  <td><strong>Organizations</strong></td>
-                  <td>Political parties, governments, parliaments, international alliances, ministries, companies, and civic bodies.</td>
-                  <td>Description, headquarters or country, members, linked places, and publications discussing the organization.</td>
-                </tr>
-                <tr>
-                  <td><strong>Places</strong></td>
-                  <td>Countries, regions, and cities where events take place or where people and organizations operate.</td>
-                  <td>Geographic context alongside linked events, organizations, public figures, and coverage tied to that location.</td>
+                  <td>Dedicated detail pages</td>
+                  <td>Every <strong>Person</strong>, <strong>Event</strong>, <strong>Publication</strong>, <strong>Organization</strong>, and <strong>Place</strong> has its own cross-linked detail view with category tabs and pagination.</td>
                 </tr>
               </tbody>
             </table>
           </div>
-
-          <h3>How Entities Connect</h3>
-          <p>
-            Connections follow strict, meaningful rules so the graph stays coherent and trustworthy. A person can
-            <em>attend or be involved in</em> an event, be a <em>member of</em> an organization, or be <em>located in</em>
-            a place. Events and organizations link to the places where they happen or operate. Publications link
-            outward via <em>mentions</em> to the events, people, organizations, and places they report on. Keeping
-            these relationship types explicit prevents tangled or meaningless links and lets the interface filter cleanly
-            by category.
-          </p>
         </section>
 
-        <!-- 3. HOW DATA FLOWS IN -->
-        <section id="how-data-flows" class="section">
-          <h2>3. How Data Flows In</h2>
+        <!-- 3. BUSINESS LOGIC: INGESTION & LINKING -->
+        <section id="business-logic" class="section">
+          <h2>3. Ingestion &amp; Linking Logic</h2>
           <p>
-            Public affairs move continuously, so catch runs on a steady rhythm that blends authoritative civic records
-            with live multilingual journalism. Every incoming record passes through a repeatable pipeline that cleans
-            text, resolves identities, attaches provenance, and prevents duplicates.
+            Data enters continuously from official civic sources (parliaments such as Poland's Sejm, structured
+            encyclopedic catalogs) and live news (multilingual global streams plus dozens of multi-spectrum Polish and
+            European newsrooms).
           </p>
 
           <div class="flow-steps">
             <div class="flow-step">
-              <span class="flow-step-num">Step 1</span>
-              <strong>Collect</strong>
+              <span class="flow-step-num">1 · Collect &amp; Balance</span>
+              <strong>Europe-First Intake</strong>
               <p>
-                Gather structured records from parliaments and encyclopedic catalogs alongside live European and global
-                news feeds.
+                Pulls both English and translated native-language European news, capping US syndication share so
+                European coverage leads every cycle.
               </p>
             </div>
             <div class="flow-step">
-              <span class="flow-step-num">Step 2</span>
-              <strong>Clean &amp; Normalize</strong>
+              <span class="flow-step-num">2 · Sanitize &amp; Deduplicate</span>
+              <strong>Clean Canonical Text</strong>
               <p>
-                Decode encoded characters, strip stray formatting, canonicalize URLs, and separate when an article was
-                published from when an event actually happened.
+                Decodes nested HTML entities before truncation, strips stray tags and CSV quote artifacts, normalizes
+                URLs, and folds syndicated reprints.
               </p>
             </div>
             <div class="flow-step">
-              <span class="flow-step-num">Step 3</span>
-              <strong>Resolve &amp; Link</strong>
+              <span class="flow-step-num">3 · Resolve &amp; Promote</span>
+              <strong>Multilingual Linking</strong>
               <p>
-                Match names across languages and grammatical inflections to existing canonical profiles so the same
-                person or story isn't duplicated.
-              </p>
-            </div>
-            <div class="flow-step">
-              <span class="flow-step-num">Step 4</span>
-              <strong>Enrich &amp; Verify</strong>
-              <p>
-                Attach neutral biographies, tag outlets with reliability and leaning ratings, and filter out common
-                misclassifications such as countries mistaken for people.
-              </p>
-            </div>
-            <div class="flow-step">
-              <span class="flow-step-num">Step 5</span>
-              <strong>Score &amp; Rank</strong>
-              <p>
-                Evaluate freshness, source credibility, and multi-outlet corroboration so active, verified stories rise
-                naturally to the top.
-              </p>
-            </div>
-            <div class="flow-step">
-              <span class="flow-step-num">Step 6</span>
-              <strong>Review &amp; Publish</strong>
-              <p>
-                Surface clean profiles and event feeds to readers while routing edge cases and missing bios to human
-                reviewers.
+                Matches names across diacritics and Polish/European inflections, promotes person-linked stories to
+                Events, and blocks non-person NER noise.
               </p>
             </div>
           </div>
 
-          <h3>Source Families</h3>
+          <h3>Core Extraction Rules</h3>
           <ul>
-            <li>
-              <strong>Civic &amp; Parliamentary Records</strong>: Official legislative data (such as Poland's Sejm
-              members, committees, parliamentary clubs, and sittings) provides authoritative, primary-source grounding
-              for who holds office and what legislative actions took place.
-            </li>
-            <li>
-              <strong>Structured Encyclopedic Knowledge</strong>: Verified biographical catalogs and curated current
-              events supply stable identities, birth and death dates, institutional memberships, geographic hierarchy,
-              and concise, neutral biographies.
-            </li>
-            <li>
-              <strong>Live Multilingual European &amp; Global News Streams</strong>: Continuous global news monitoring
-              captures both English-language reporting and translated native-language journalism across Europe, with
-              regional balancing so European developments receive strong visibility rather than being drowned out by
-              English-language syndication volume.
-            </li>
-            <li>
-              <strong>Multi-Spectrum European &amp; Polish Newsrooms</strong>: Direct feeds from national public
-              broadcasters, wire agencies, major daily newspapers, EU institutions, and independent investigative
-              newsrooms across Poland and Europe bring timely, locally grounded coverage directly into the graph.
-            </li>
+            <li><strong>Deterministic first, AI optional:</strong> Most links come from official IDs and fast multilingual name/inflection matching. An optional language-model stage only runs on ambiguous articles and requires verbatim quote evidence.</li>
+            <li><strong>Non-person &amp; homonym guards:</strong> Rejects countries, newsrooms, and organizations mistakenly tagged as people, and avoids overwriting distinct figures who share a name.</li>
+            <li><strong>Safe deduplication:</strong> Only high-confidence matches (same normalized identity plus corroborating context and no date/country conflict) merge automatically; permanent aliases prevent re-creation.</li>
           </ul>
         </section>
 
-        <!-- 4. UNDERSTANDING ARTICLES -->
-        <section id="understanding-articles" class="section">
-          <h2>4. How Articles Are Understood</h2>
+        <!-- 4. HOW SCORES ARE COMPUTED -->
+        <section id="scoring" class="section">
+          <h2>4. How Freshness, Weights &amp; Relevance Are Computed</h2>
           <p>
-            Turning raw news headlines and articles into reliable graph connections requires balancing accuracy,
-            multilingual nuance, and strict grounding in facts. catch uses a layered, three-stage approach:
+            Ranking answers one question: <strong>who is genuinely active in credible news right now, without letting
+            syndication spam or static biographies hijack the feed?</strong>
           </p>
-          <ul>
-            <li>
-              <strong>Stage 1 — Cleaning &amp; Wire Deduplication</strong>: Articles are stripped of page clutter,
-              broken HTML entities, and tracking parameters. Near-identical syndicated wire reprints are detected and
-              folded together so the same wire story does not flood a person's timeline repeatedly.
-            </li>
-            <li>
-              <strong>Stage 2 — Deterministic &amp; Multilingual Matching</strong>: Titles and summaries are matched
-              against known people, organizations, and events using diacritic-aware normalization and multilingual
-              inflection handling. This allows headlines in Polish, German, French, Italian, Spanish, and other
-              European languages — including inflected surnames and localized spellings — to connect reliably to the
-              exact same canonical profile.
-            </li>
-            <li>
-              <strong>Stage 3 — Grounded AI Extraction (Optional)</strong>: When deterministic matching is not
-              confident enough, an interchangeable language-model layer can extract candidate relationships from the
-              article's lead paragraphs. Every extracted link must obey the graph's relationship rules and cite a
-              verbatim quote from the source text; anything ungrounded is automatically discarded.
-            </li>
-          </ul>
-          <p>
-            Additional safety guards prevent common automated-extraction pitfalls — for example, rejecting country
-            names, newspapers, or organizations that automated recognizers occasionally mistake for people, and
-            distinguishing real public figures from fictional characters.
-          </p>
-        </section>
 
-        <!-- 5. FRESHNESS & RELEVANCE -->
-        <section id="ranking" class="section">
-          <h2>5. How Freshness &amp; Relevance Work</h2>
+          <h3>Step 1 — Dual-Horizon Link Freshness</h3>
           <p>
-            A knowledge graph spanning years of history and thousands of daily articles needs a thoughtful way to
-            decide what appears first when someone opens the People feed or filters by region. catch combines three
-            complementary ideas:
+            News links (<code>ATTENDED</code>, <code>MENTIONS</code>) combine a <strong>fast breaking-news curve</strong>
+            (18h) with a <strong>weekly news-cycle curve</strong> (7 days), so today's stories lead while major summits
+            from 3–7 days ago stay visible instead of vanishing overnight:
           </p>
+          <div class="formula">freshness_time(t) = 0.04 + 0.96 × (0.58 × e^(-t / 18h) + 0.42 × e^(-t / 168h))
+freshness         = freshness_time(t) × min(1.0, 0.45 + 0.60 × reliability)</div>
           <ul>
-            <li>
-              <strong>Time-Aware Freshness</strong>: Recent events carry the highest freshness while older events
-              decay smoothly over time toward a small archival floor. That way, today's breaking developments surface
-              immediately (displaying their exact time when they occurred today), recent stories remain visible across
-              the news cycle, and historical milestones stay preserved on a person's profile without cluttering live
-              feeds.
-            </li>
-            <li>
-              <strong>Context-Dependent Decay</strong>: Not every relationship ages at the same pace. News events and
-              press mentions age quickly over days, whereas organizational memberships and geographic ties evolve over
-              months or years and reflect whether a role is currently ongoing or has ended.
-            </li>
-            <li>
-              <strong>Provenance &amp; Credibility Weighting</strong>: A connection's overall weight reflects not just
-              when it happened, but also how strongly it is supported — combining the type of relationship, the number
-              of independent sources confirming it, the factual reliability of those outlets, and whether multiple
-              political viewpoints report the same fact.
-            </li>
+            <li><strong>Neutral prior for unrated domains (<code>0.62</code>):</strong> Unknown blogs never outscore verified newsrooms (e.g., Reuters/PAP/BBC/TVN24/Le Monde), while low-reliability tabloids are discounted below both.</li>
+            <li><strong>Structural links decay slowly and stay modest:</strong> Ongoing <code>MEMBER_OF</code> roles sit at a fixed <code>0.42</code> freshness (not <code>1.0</code>) so parliamentary committee counts never outrank active news.</li>
           </ul>
 
-          <div class="callout">
-            <strong>Event dates vs. publication dates:</strong> catch deliberately tracks <em>when an event happened</em>
-            separately from <em>when an article about it was published or updated</em>. If a newspaper publishes an
-            analysis today referencing a treaty from years ago, the analysis is dated today while the historical treaty
-            keeps its true historical date.
-          </div>
+          <h3>Step 2 — Link Weight (Credibility &amp; Corroboration)</h3>
+          <div class="formula">weight = base_weight × freshness × provenance_multiplier
+
+provenance_multiplier =
+    outlet_diversity(distinct_domains)          # 1.00 .. 1.30 (ignores same-domain reprints)
+  × credibility(reliability)                    # 0.58 + 0.67 × reliability
+  × cross_spectrum_bonus(left / center / right) # +6% for 2 poles, +12% for all 3 poles
+  × multi_country_bonus(distinct_countries ≥ 2) # +8% for cross-border reach</div>
+          <ul>
+            <li><strong>Post-mortem dampener (<code>0.25×</code>):</strong> If an event occurs more than 30 days after a person's death date, it is scored as a historical reference rather than live attendance.</li>
+          </ul>
+
+          <h3>Step 3 — Entity Relevance Score (People Feed Order)</h3>
+          <p>
+            Instead of an uncapped sum (where high-volume syndication creates 100:1 runaway scores), each entity rolls up
+            weights by <strong>saturated category</strong> and applies a <strong>trending burst multiplier</strong>:
+          </p>
+          <div class="formula">S_events     = 18 × ln(1 + sum_event_weights / 10)               # sub-linear event volume
+S_mentions   = factor × 12 × ln(1 + sum_mention_weights / 10)    # 0.35 if events exist (no 2× counting)
+S_structural = 3.0 × (sum_structural / (sum_structural + 4.0))   # hard cap below 3.0
+
+velocity     = weight_last_24h / (daily_avg_prev_13d + 1.5)
+trend_mult   = min(1.45, 1.0 + 0.16 × ln(1 + velocity))          # lifts breaking spikes
+
+relevance    = (S_events + S_mentions + S_structural) × trend_mult × (0.35 if is_fictional else 1.0)</div>
+
+          <h3>Step 4 — Event Previews on People Cards</h3>
+          <ul>
+            <li>Each person card ranks events by blended <code>0.65 × freshness + 0.35 × weight</code> and shows active stories within the ~7-day window (<code>freshness ≥ 0.18</code>), falling back cleanly to up to 2 top historical milestones when no recent news exists.</li>
+            <li>Events occurring <strong>today</strong> display their local time (<code>Today, HH:MM</code>); older events show only the date.</li>
+          </ul>
         </section>
 
-        <!-- 6. OBJECTIVITY & MEDIA BALANCE -->
-        <section id="objectivity" class="section">
-          <h2>6. Objectivity &amp; Media Balance</h2>
+        <!-- 5. OBJECTIVITY & HUMAN REVIEW -->
+        <section id="governance" class="section">
+          <h2>5. Objectivity &amp; Human-in-the-Loop Governance</h2>
           <p>
-            No single newsroom is perfectly neutral, and treating tabloids or press releases identically to verified
-            reporting quickly distorts public information. catch approaches objectivity through structure and
-            transparency rather than hidden editorial rules:
-          </p>
-
-          <h3>Separating Factuality from Political Leaning</h3>
-          <p>
-            Media outlets in the registry are evaluated along two independent axes: <strong>factual reliability</strong>
-            (how consistently accurate and well-sourced their reporting is) and <strong>editorial leaning</strong>
-            (where their perspective sits across the Left, Center, and Right spectrum). Ratings cover Polish, European,
-            and international newsrooms across the full spectrum and can be audited and refined by human reviewers as
-            editorial lines evolve.
+            Objectivity is enforced structurally: <strong>factuality</strong> and <strong>political leaning</strong> are
+            tracked separately, cross-spectrum agreement is rewarded, and human moderators remain the final authority on
+            judgment calls.
           </p>
           <div class="spectrum-bar" aria-label="Political spectrum coverage">
             <div class="spectrum-left" style="width: 34%"></div>
@@ -326,152 +246,57 @@
             <div class="spectrum-right" style="width: 15%"></div>
           </div>
 
-          <h3>Rewarding Cross-Spectrum Consensus</h3>
-          <p>
-            When an event or connection is independently reported by outlets from <strong>different parts of the
-            political spectrum</strong> (for example, Left-leaning, Center, and Right-leaning newsrooms reporting the
-            same development), it receives a corroboration boost. Broadly verified facts rise naturally above partisan
-            echo-chamber claims, while low-reliability outlets carry reduced weight.
-          </p>
-
-          <h3>Ongoing Balance Monitoring</h3>
-          <p>
-            Automated checks continuously watch the overall ideological distribution of incoming coverage and highlight
-            when too much reporting comes from a single side or from unrated domains. Above all, every claim links back
-            to the original articles so readers never have to take the platform's word on faith.
-          </p>
-        </section>
-
-        <!-- 7. HUMAN REVIEW -->
-        <section id="human-review" class="section">
-          <h2>7. Human Review &amp; Editorial Control</h2>
-          <p>
-            Full automation is great for scale, speed, and consistency — but public affairs always involves nuance,
-            evolving roles, and borderline cases where human judgment matters. catch pairs automated pipelines with a
-            dedicated moderation workflow where reviewers can inspect flagged items and make targeted corrections.
-          </p>
-
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Area</th>
-                  <th>Approach</th>
-                  <th>Why It Works This Way</th>
+                  <th>Handled Automatically</th>
+                  <th>Reviewed &amp; Locked by Humans</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <td>Official parliamentary &amp; catalog records</td>
-                  <td><span class="badge badge-auto">Automated</span></td>
-                  <td>Authoritative public identifiers make identity and dates unambiguous.</td>
+                  <td>Official parliamentary &amp; Wikidata ID linking</td>
+                  <td>Missing or ambiguous top-person biographies</td>
                 </tr>
                 <tr>
-                  <td>High-confidence duplicate merging</td>
-                  <td><span class="badge badge-auto">Automated</span></td>
-                  <td>Clear duplicates are merged safely with permanent aliases so they do not reappear on future imports.</td>
+                  <td>Freshness decay, outlet diversity &amp; burst scoring</td>
+                  <td>Media outlet reliability &amp; political leaning overrides</td>
                 </tr>
                 <tr>
-                  <td>Freshness &amp; corroboration scoring</td>
-                  <td><span class="badge badge-auto">Automated</span></td>
-                  <td>Consistent, transparent rules applied uniformly across the entire graph.</td>
+                  <td>High-confidence deduplication with alias tombstones</td>
+                  <td>Borderline namesakes, non-person flags &amp; fictional tags</td>
                 </tr>
                 <tr>
-                  <td>Biographies for emerging public figures</td>
-                  <td><span class="badge badge-hitl">Human Review</span></td>
-                  <td>Reviewers write or refine concise, neutral descriptions when automated summaries are missing or unclear.</td>
-                </tr>
-                <tr>
-                  <td>Outlet reliability &amp; leaning ratings</td>
-                  <td><span class="badge badge-hitl">Human Review</span></td>
-                  <td>Newsrooms change ownership and editorial direction over time; human oversight keeps classifications fair.</td>
-                </tr>
-                <tr>
-                  <td>Borderline names, homonyms &amp; fictional flags</td>
-                  <td><span class="badge badge-hitl">Human Review</span></td>
-                  <td>Namesakes (such as two politicians sharing a name) or ambiguous entities are resolved thoughtfully instead of guessed.</td>
-                </tr>
-                <tr>
-                  <td>Golden truth checks</td>
-                  <td><span class="badge badge-curated">Human Authored</span></td>
-                  <td>A curated set of well-known political facts acts as a continuous sanity check on the whole system.</td>
+                  <td>Scheduled quality &amp; ideological-skew health checks</td>
+                  <td>Golden truth anchors verifying key political facts</td>
                 </tr>
               </tbody>
             </table>
           </div>
-
-          <div class="callout">
-            <strong>Human decisions stay protected:</strong> Whenever a reviewer edits a biography, marks an entity, or
-            verifies a media outlet rating, that record is marked as human-verified so future automated refreshes never
-            overwrite it.
-          </div>
         </section>
 
-        <!-- 8. CONTINUOUS QUALITY CHECKS -->
-        <section id="quality" class="section">
-          <h2>8. Continuous Quality Checks</h2>
+        <!-- 6. END-TO-END FLOW -->
+        <section id="overview-diagram" class="section">
+          <h2>6. End-to-End Architecture</h2>
+          <pre class="diagram">┌─────────────────────────┐    ┌─────────────────────────┐    ┌─────────────────────────┐
+│  Civic &amp; Press Sources  │───▶│  Ingestion &amp; Cleansing  │───▶│     Knowledge Graph     │
+│  Sejm · Wikidata · News │    │  Dedupe · Link · Guard  │    │  Entities · Edges · Src │
+└─────────────────────────┘    └─────────────────────────┘    └────────────┬────────────┘
+                                                                           │
+                                                                           ▼
+                               ┌─────────────────────────┐    ┌─────────────────────────┐
+                               │   Web App &amp; Moderation  │◀───│   API &amp; Scoring Engine  │
+                               │  Feeds · Details · HITL │    │  Freshness · Relevance  │
+                               └─────────────────────────┘    └─────────────────────────┘</pre>
           <p>
-            Rather than assuming ingested data stays clean forever, catch runs a comprehensive suite of automated
-            quality checks on a regular schedule and summarizes the health of the knowledge graph into clear,
-            human-readable diagnostics. These checks continuously verify:
+            Public browsing requires no account. Editorial actions and system controls are isolated behind role-based
+            access (<em>Reader</em>, <em>Moderator</em>, <em>Admin</em>) with full audit logging of every manual change.
           </p>
-          <ul>
-            <li><strong>Factual anchors</strong>: Well-known political leaders remain properly linked to their parties, offices, and countries.</li>
-            <li><strong>Identity hygiene</strong>: Names are clean and readable, duplicates are minimized, and non-person entries (such as countries or news outlets) are kept out of the people directory.</li>
-            <li><strong>Profile completeness</strong>: Prominent public figures carry clear biographies, accurate dates, and verifiable source links.</li>
-            <li><strong>Timeliness &amp; regional breadth</strong>: Fresh news is flowing continuously across Poland, Europe, and global scopes, with balanced and properly rated media sources.</li>
-          </ul>
-        </section>
-
-        <!-- 9. HIGH-LEVEL ARCHITECTURE & TRUST -->
-        <section id="architecture" class="section">
-          <h2>9. High-Level Architecture &amp; Trust</h2>
-          <p>
-            Under the hood, catch is organized into four clean, independent layers so data collection, ranking,
-            moderation, and reading can evolve smoothly without interfering with one another:
-          </p>
-
-          <pre class="diagram">  Public Records &amp; Newsrooms
-              │
-              ▼
-  ┌──────────────────────────────┐
-  │  Continuous Ingestion Layer  │  Collects, cleans, deduplicates, and links data
-  └──────────────┬───────────────┘
-                 ▼
-  ┌──────────────────────────────┐
-  │   Structured Knowledge Store │  Stores entities, relationships, sources &amp; ratings
-  └──────────────┬───────────────┘
-                 ▼
-  ┌──────────────────────────────┐
-  │    API &amp; Ranking Service     │  Filters by region/search, scores freshness &amp; relevance
-  └──────────────┬───────────────┘
-                 ▼
-  ┌──────────────────────────────┐
-  │        Web Experience        │  People feed, entity detail pages &amp; moderation console
-  └──────────────────────────────┘</pre>
-
-          <ul>
-            <li>
-              <strong>Reader Experience</strong>: A clean, distraction-free feed of public figures with regional
-              filtering and search, plus dedicated detail pages for every person, event, publication, organization, and
-              place.
-            </li>
-            <li>
-              <strong>Role-Based Access &amp; Safety</strong>: Public browsing requires no account. Registered accounts
-              are protected with modern password hashing, session controls, and abuse safeguards, while editorial and
-              administrative tools are strictly separated by role (<em>Reader</em>, <em>Moderator</em>, and
-              <em>Administrator</em>).
-            </li>
-            <li>
-              <strong>Observability &amp; Accountability</strong>: Automated pipelines, quality scores, and moderation
-              changes are logged centrally so operators can spot broken feeds, quality regressions, or unusual activity
-              quickly.
-            </li>
-          </ul>
         </section>
 
         <footer class="footer">
-          catch · Open Public-Affairs Knowledge Graph · Source code on
+          catch · Open Public-Affairs Knowledge Graph ·
           <a href="https://github.com/kplutno/caatch" target="_blank" rel="noopener noreferrer">GitHub</a>
         </footer>
       </main>

@@ -451,6 +451,30 @@ th {
   line-height: 1.55;
 }
 
+.formula {
+  background: #faf9f7;
+  border: 1px solid #e5e3dd;
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin: 12px 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--ink);
+  overflow-x: auto;
+}
+
+.tldr-box {
+  background: #faf9f7;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--ink);
+  border-radius: 0 8px 8px 0;
+  padding: 12px 16px;
+  margin: 16px 0 0;
+  font-size: 13.5px;
+  color: var(--ink);
+}
+
 code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 12px;
