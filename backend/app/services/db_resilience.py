@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import random
 import time
 import uuid
@@ -9,6 +10,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any, TypeVar
 
+from sqlalchemy import func
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -175,6 +177,43 @@ async def list_pipeline_runs(
     stmt = select(PipelineRun)
     if pipeline_name:
         stmt = stmt.where(col(PipelineRun.pipeline_name) == pipeline_name)
-    stmt = stmt.order_by(col(PipelineRun.started_at).desc()).limit(limit)
+    stmt = stmt.order_by(
+        col(PipelineRun.started_at).desc(), col(PipelineRun.id).desc()
+    ).limit(limit)
     rows = (await session.exec(stmt)).all()
     return [_serialize_pipeline_run(row) for row in rows]
+
+
+async def list_pipeline_runs_paginated(
+    session: AsyncSession,
+    *,
+    pipeline_name: str | None = None,
+    page: int = 1,
+    page_size: int = 15,
+) -> dict[str, Any]:
+    """Return SQL-paginated persisted pipeline runs newest-first."""
+    stmt_count = select(func.count()).select_from(PipelineRun)
+    stmt_rows = select(PipelineRun)
+    if pipeline_name:
+        cond = col(PipelineRun.pipeline_name) == pipeline_name
+        stmt_count = stmt_count.where(cond)
+        stmt_rows = stmt_rows.where(cond)
+
+    total = int((await session.exec(stmt_count)).one())
+    total_pages = max(1, math.ceil(total / page_size))
+    rows = (
+        await session.exec(
+            stmt_rows.order_by(
+                col(PipelineRun.started_at).desc(), col(PipelineRun.id).desc()
+            )
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+    ).all()
+    return {
+        "items": [_serialize_pipeline_run(row) for row in rows],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+    }

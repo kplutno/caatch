@@ -155,3 +155,28 @@ async def test_media_seed_enrichment_and_admin_hitl_workflow(
     del_resp = await client.delete(f"/api/admin/entities/{junk_person.id}")
     assert del_resp.status_code == 200
     assert (await client.get(f"/api/persons/{junk_person.id}")).status_code == 404
+
+    # 5. Verify SQL pagination metadata across media outlets, HITL queues, and pipeline runs
+    media_p1 = (await client.get("/api/admin/media-outlets?page=1&page_size=5")).json()
+    media_p2 = (await client.get("/api/admin/media-outlets?page=2&page_size=5")).json()
+    assert media_p1["page"] == 1
+    assert media_p1["page_size"] == 5
+    assert media_p1["total"] >= 40
+    assert media_p1["total_pages"] >= 8
+    assert len(media_p1["items"]) == 5
+    assert {o["domain"] for o in media_p1["items"]}.isdisjoint(
+        {o["domain"] for o in media_p2["items"]}
+    )
+
+    hitl_pg = (await client.get("/api/admin/hitl-queue?limit=5")).json()
+    assert "pagination" in hitl_pg
+    assert hitl_pg["pagination"]["unclassified_media"]["page"] == 1
+    assert hitl_pg["pagination"]["missing_top_bios"]["page"] == 1
+    assert hitl_pg["pagination"]["ner_junk_candidates"]["page"] == 1
+
+    runs_p1 = (await client.get("/api/system/pipeline-runs?page=1&page_size=1")).json()
+    assert runs_p1["page"] == 1
+    assert runs_p1["page_size"] == 1
+    assert runs_p1["total"] >= 2
+    assert runs_p1["total_pages"] >= 2
+    assert len(runs_p1["items"]) == 1

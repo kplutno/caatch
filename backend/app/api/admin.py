@@ -139,9 +139,26 @@ async def get_admin_overview(
 async def get_hitl_moderation_queue(
     session: Annotated[AsyncSession, Depends(get_session)],
     _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
-    limit: int = Query(default=15, ge=1, le=50),
+    limit: int = Query(default=10, ge=1, le=50),
+    unclassified_page: int = Query(default=1, ge=1),
+    missing_bios_page: int = Query(default=1, ge=1),
+    junk_page: int = Query(default=1, ge=1),
 ) -> dict[str, Any]:
-    """Return concrete items needing human review (no static filler text)."""
+    """Return SQL-paginated concrete items needing human review."""
+    unclassified_cond = and_(
+        col(Entity.type) == EntityType.publication,
+        col(Entity.media_leaning).is_(None),
+        col(Entity.publisher).is_not(None),
+    )
+    unclassified_total = int(
+        (
+            await session.exec(
+                select(func.count(func.distinct(col(Entity.publisher)))).where(
+                    unclassified_cond
+                )
+            )
+        ).one()
+    )
     unclassified_rows = (
         await session.exec(
             select(
@@ -149,15 +166,10 @@ async def get_hitl_moderation_queue(
                 func.count().label("cnt"),
                 func.max(col(Entity.url)),
             )
-            .where(
-                and_(
-                    col(Entity.type) == EntityType.publication,
-                    col(Entity.media_leaning).is_(None),
-                    col(Entity.publisher).is_not(None),
-                )
-            )
+            .where(unclassified_cond)
             .group_by(col(Entity.publisher))
-            .order_by(func.count().desc())
+            .order_by(func.count().desc(), col(Entity.publisher).asc())
+            .offset((unclassified_page - 1) * limit)
             .limit(limit)
         )
     ).all()
@@ -180,11 +192,19 @@ async def get_hitl_moderation_queue(
             col(Entity.description).like("Public figure mentioned in %"),
         ),
     )
+    missing_bio_total = int(
+        (
+            await session.exec(
+                select(func.count()).select_from(Entity).where(placeholder_or_missing)
+            )
+        ).one()
+    )
     missing_bio_rows = (
         await session.exec(
             select(Entity)
             .where(placeholder_or_missing)
             .order_by(col(Entity.relevance_score).desc(), col(Entity.id).asc())
+            .offset((missing_bios_page - 1) * limit)
             .limit(limit)
         )
     ).all()
@@ -208,11 +228,19 @@ async def get_hitl_moderation_queue(
             func.lower(func.trim(col(Entity.name))).in_(list(_NON_PERSON_EXACT)),
         ),
     )
+    junk_total = int(
+        (
+            await session.exec(
+                select(func.count()).select_from(Entity).where(junk_cond)
+            )
+        ).one()
+    )
     junk_rows = (
         await session.exec(
             select(Entity)
             .where(junk_cond)
             .order_by(col(Entity.relevance_score).desc(), col(Entity.id).asc())
+            .offset((junk_page - 1) * limit)
             .limit(limit)
         )
     ).all()
@@ -248,6 +276,26 @@ async def get_hitl_moderation_queue(
             "ner_junk_candidates": ner_junk_candidates,
             "golden_link_gaps": golden_gaps,
         },
+        "pagination": {
+            "unclassified_media": {
+                "total": unclassified_total,
+                "page": unclassified_page,
+                "page_size": limit,
+                "total_pages": max(1, math.ceil(unclassified_total / limit)),
+            },
+            "missing_top_bios": {
+                "total": missing_bio_total,
+                "page": missing_bios_page,
+                "page_size": limit,
+                "total_pages": max(1, math.ceil(missing_bio_total / limit)),
+            },
+            "ner_junk_candidates": {
+                "total": junk_total,
+                "page": junk_page,
+                "page_size": limit,
+                "total_pages": max(1, math.ceil(junk_total / limit)),
+            },
+        },
     }
     return payload
 
@@ -258,27 +306,51 @@ async def list_media_outlets(
     _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
     leaning: PoliticalLeaning | None = None,
     tier: ReliabilityTier | None = None,
-    search: str | None = None,
+    search: Annotated[str | None, Query(max_length=120)] = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=15, ge=1, le=200),
 ) -> dict[str, Any]:
-    """List rated media outlets with political leaning and factual reliability."""
-    stmt = select(MediaOutlet)
+    """List SQL-paginated rated media outlets with political leaning and factual reliability."""
+    conditions = []
     if leaning is not None:
-        stmt = stmt.where(col(MediaOutlet.political_leaning) == leaning.value)
+        conditions.append(col(MediaOutlet.political_leaning) == leaning.value)
     if tier is not None:
-        stmt = stmt.where(col(MediaOutlet.reliability_tier) == tier.value)
-    if search:
-        pattern = f"%{search}%"
-        stmt = stmt.where(
+        conditions.append(col(MediaOutlet.reliability_tier) == tier.value)
+    if search and search.strip():
+        pattern = f"%{search.strip()}%"
+        conditions.append(
             or_(
                 col(MediaOutlet.domain).ilike(pattern),
                 col(MediaOutlet.name).ilike(pattern),
             )
         )
-    stmt = stmt.order_by(
-        col(MediaOutlet.reliability_score).desc(), col(MediaOutlet.domain).asc()
-    )
-    rows = (await session.exec(stmt)).all()
-    return {"items": [r.model_dump() for r in rows], "total": len(rows)}
+
+    stmt_count = select(func.count()).select_from(MediaOutlet)
+    stmt_rows = select(MediaOutlet)
+    if conditions:
+        clause = and_(*conditions)
+        stmt_count = stmt_count.where(clause)
+        stmt_rows = stmt_rows.where(clause)
+
+    total = int((await session.exec(stmt_count)).one())
+    total_pages = max(1, math.ceil(total / page_size))
+    rows = (
+        await session.exec(
+            stmt_rows.order_by(
+                col(MediaOutlet.reliability_score).desc(),
+                col(MediaOutlet.domain).asc(),
+            )
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+    ).all()
+    return {
+        "items": [r.model_dump() for r in rows],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+    }
 
 
 @router.post("/media-outlets/seed")

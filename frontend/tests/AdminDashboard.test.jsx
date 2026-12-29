@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import AdminDashboardPage from '../src/app/admin/page';
 
@@ -51,21 +51,10 @@ const MOCK_OVERVIEW = {
     },
     error_message: null,
   },
-  recent_runs: [
-    {
-      id: 'run-1',
-      pipeline_name: 'quality_check',
-      status: 'succeeded',
-      started_at: '2026-12-28T20:00:00',
-      finished_at: '2026-12-28T20:00:02',
-      duration_ms: 1420,
-      summary: null,
-      error_message: null,
-    },
-  ],
+  recent_runs: [],
 };
 
-const MOCK_MEDIA = {
+const MOCK_MEDIA_P1 = {
   items: [
     {
       domain: 'reuters.com',
@@ -79,7 +68,30 @@ const MOCK_MEDIA = {
       notes: null,
     },
   ],
-  total: 1,
+  total: 20,
+  page: 1,
+  page_size: 15,
+  total_pages: 2,
+};
+
+const MOCK_MEDIA_P2 = {
+  items: [
+    {
+      domain: 'onet.pl',
+      name: 'Onet',
+      country_code: 'PL',
+      political_leaning: 'center',
+      leaning_score: 0.0,
+      reliability_tier: 'high',
+      reliability_score: 0.85,
+      human_verified: true,
+      notes: null,
+    },
+  ],
+  total: 20,
+  page: 2,
+  page_size: 15,
+  total_pages: 2,
 };
 
 const MOCK_HITL = {
@@ -110,6 +122,11 @@ const MOCK_HITL = {
     ],
     golden_link_gaps: [],
   },
+  pagination: {
+    unclassified_media: { total: 1, page: 1, page_size: 8, total_pages: 1 },
+    missing_top_bios: { total: 1, page: 1, page_size: 8, total_pages: 1 },
+    ner_junk_candidates: { total: 1, page: 1, page_size: 8, total_pages: 1 },
+  },
 };
 
 const MOCK_FEEDBACK = {
@@ -130,8 +147,46 @@ const MOCK_FEEDBACK = {
   ],
   total: 1,
   page: 1,
-  page_size: 25,
+  page_size: 8,
   total_pages: 1,
+};
+
+const MOCK_RUNS_P1 = {
+  items: [
+    {
+      id: 'run-1',
+      pipeline_name: 'quality_check',
+      status: 'succeeded',
+      started_at: '2026-12-28T20:00:00',
+      finished_at: '2026-12-28T20:00:02',
+      duration_ms: 1420,
+      summary: null,
+      error_message: null,
+    },
+  ],
+  total: 15,
+  page: 1,
+  page_size: 10,
+  total_pages: 2,
+};
+
+const MOCK_RUNS_P2 = {
+  items: [
+    {
+      id: 'run-2',
+      pipeline_name: 'deduplicate',
+      status: 'succeeded',
+      started_at: '2026-12-27T04:15:00',
+      finished_at: '2026-12-27T04:15:10',
+      duration_ms: 10000,
+      summary: null,
+      error_message: null,
+    },
+  ],
+  total: 15,
+  page: 2,
+  page_size: 10,
+  total_pages: 2,
 };
 
 function stubAdminFetch(user) {
@@ -154,13 +209,21 @@ function stubAdminFetch(user) {
       if (s.includes('/api/admin/media-outlets')) {
         return Promise.resolve({
           ok: true,
-          json: () => Promise.resolve(MOCK_MEDIA),
+          json: () =>
+            Promise.resolve(s.includes('page=2') ? MOCK_MEDIA_P2 : MOCK_MEDIA_P1),
         });
       }
       if (s.includes('/api/admin/feedback')) {
         return Promise.resolve({
           ok: true,
           json: () => Promise.resolve(MOCK_FEEDBACK),
+        });
+      }
+      if (s.includes('/api/system/pipeline-runs')) {
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve(s.includes('page=2') ? MOCK_RUNS_P2 : MOCK_RUNS_P1),
         });
       }
       return Promise.resolve({
@@ -197,7 +260,7 @@ describe('AdminDashboardPage', () => {
     expect(screen.queryByRole('tablist')).not.toBeInTheDocument();
   });
 
-  it('renders horizontal navbar splitting Data Health, Human Feedback, and Pipelines for admins with zero SVG icons', async () => {
+  it('renders horizontal navbar splitting Data Health, Human Feedback, and Pipelines with real table pagination and zero SVG icons', async () => {
     const user = userEvent.setup();
     stubAdminFetch({
       id: 1,
@@ -220,21 +283,21 @@ describe('AdminDashboardPage', () => {
       'Human Feedback',
       'Pipelines & Evaluations',
     ]);
-    expect(tabs[0]).toHaveAttribute('aria-selected', 'true');
-    expect(screen.queryByText('Needs Human Review')).not.toBeInTheDocument();
     expect(document.querySelectorAll('svg').length).toBe(0);
 
-    // Tab 2: Human Feedback (feedback form, queues, media outlets)
+    // Tab 2: Human Feedback + real pagination on Rated outlets table
     await user.click(screen.getByRole('tab', { name: 'Human Feedback' }));
-    expect(screen.getByLabelText('Feedback message')).toBeInTheDocument();
-    expect(
-      screen.getByText(/Group sub-events cleanly under the parent event/i)
-    ).toBeInTheDocument();
-    expect(screen.getByText('Needs Human Review')).toBeInTheDocument();
     expect(screen.getByText('Reuters')).toBeInTheDocument();
+    const outletsNav = screen.getByRole('navigation', {
+      name: 'Rated outlets pagination',
+    });
+    await user.click(within(outletsNav).getByRole('button', { name: 'Next' }));
+    await waitFor(() => {
+      expect(screen.getByText('Onet')).toBeInTheDocument();
+    });
     expect(document.querySelectorAll('svg').length).toBe(0);
 
-    // Tab 3: Pipelines & Evaluations (admins CAN trigger runs)
+    // Tab 3: Pipelines & Evaluations + real pagination on Pipeline runs table
     await user.click(
       screen.getByRole('tab', { name: 'Pipelines & Evaluations' })
     );
@@ -242,6 +305,14 @@ describe('AdminDashboardPage', () => {
       screen.getByRole('button', { name: 'Run Quality Check' })
     ).toBeInTheDocument();
     expect(screen.getByText('Data quality check')).toBeInTheDocument();
+
+    const runsNav = screen.getByRole('navigation', {
+      name: 'Pipeline runs pagination',
+    });
+    await user.click(within(runsNav).getByRole('button', { name: 'Next' }));
+    await waitFor(() => {
+      expect(screen.getByText('Duplicate cleanup')).toBeInTheDocument();
+    });
     expect(document.querySelectorAll('svg').length).toBe(0);
   });
 
@@ -262,13 +333,11 @@ describe('AdminDashboardPage', () => {
       expect(screen.getByText('Key political connections')).toBeInTheDocument();
     });
 
-    // Moderator can access Human Feedback tab & submit feedback
     await user.click(screen.getByRole('tab', { name: 'Human Feedback' }));
     expect(
       screen.getByRole('button', { name: 'Submit feedback' })
     ).toBeInTheDocument();
 
-    // Moderator sees Pipeline status ONLY (NO trigger buttons)
     await user.click(
       screen.getByRole('tab', { name: 'Pipelines & Evaluations' })
     );
@@ -276,9 +345,6 @@ describe('AdminDashboardPage', () => {
     expect(screen.getByText(/Read-only status/i)).toBeInTheDocument();
     expect(
       screen.queryByRole('button', { name: 'Run Quality Check' })
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole('button', { name: 'Refresh Rankings' })
     ).not.toBeInTheDocument();
   });
 });

@@ -18,6 +18,7 @@ from app.services.db_resilience import (
     create_pipeline_run,
     get_pipeline_run,
     list_pipeline_runs,
+    list_pipeline_runs_paginated,
     record_pipeline_run,
 )
 from app.services.dedup_pipeline import run_deduplication_pipeline
@@ -284,14 +285,18 @@ async def get_pipeline_runs(
     session: Annotated[AsyncSession, Depends(get_session)],
     _actor: Annotated[User | None, Depends(require_moderator_or_admin)],
     pipeline_name: str | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int | None = Query(default=None, ge=1, le=200),
     limit: int = Query(default=25, ge=1, le=200),
 ):
-    """Return audit history of recent backend pipeline executions."""
-    return {
-        "items": await list_pipeline_runs(
-            session, pipeline_name=pipeline_name, limit=limit
-        )
-    }
+    """Return SQL-paginated audit history of backend pipeline executions."""
+    effective_page_size = page_size if page_size is not None else limit
+    return await list_pipeline_runs_paginated(
+        session,
+        pipeline_name=pipeline_name,
+        page=page,
+        page_size=effective_page_size,
+    )
 
 
 @router.get("/system/pipeline-runs/{run_id}")

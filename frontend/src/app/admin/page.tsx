@@ -12,6 +12,19 @@ import {
 
 type AdminTab = 'health' | 'feedback' | 'pipelines';
 
+const CHECKS_PAGE_SIZE = 8;
+const FEEDBACK_PAGE_SIZE = 8;
+const HITL_PAGE_SIZE = 8;
+const MEDIA_PAGE_SIZE = 15;
+const RUNS_PAGE_SIZE = 10;
+
+interface PaginationMeta {
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
 interface QualityCheck {
   name: string;
   category: string;
@@ -44,6 +57,10 @@ interface PipelineRunItem {
   error_message: string | null;
 }
 
+interface PaginatedPipelineRunsResponse extends PaginationMeta {
+  items: PipelineRunItem[];
+}
+
 interface AdminOverview {
   graph: {
     total_entities: number;
@@ -73,6 +90,10 @@ interface MediaOutletItem {
   notes: string | null;
 }
 
+interface PaginatedMediaOutletsResponse extends PaginationMeta {
+  items: MediaOutletItem[];
+}
+
 interface HitlResponse {
   queues: {
     unclassified_media: {
@@ -95,6 +116,11 @@ interface HitlResponse {
     }[];
     golden_link_gaps: string[];
   };
+  pagination?: {
+    unclassified_media: PaginationMeta;
+    missing_top_bios: PaginationMeta;
+    ner_junk_candidates: PaginationMeta;
+  };
 }
 
 interface EditorialFeedbackItem {
@@ -109,6 +135,10 @@ interface EditorialFeedbackItem {
   created_at: string;
   resolved_at: string | null;
   resolved_by_email: string | null;
+}
+
+interface PaginatedFeedbackResponse extends PaginationMeta {
+  items: EditorialFeedbackItem[];
 }
 
 const ADMIN_TABS: { id: AdminTab; label: string }[] = [
@@ -183,6 +213,53 @@ function StatusLabel({ status }: { status: string }) {
   return <span className="text-[11px] font-medium text-[#9B2C2C]">Issue</span>;
 }
 
+function TablePagination({
+  page,
+  totalPages,
+  total,
+  loading,
+  label,
+  onPageChange,
+}: {
+  page: number;
+  totalPages: number;
+  total?: number;
+  loading?: boolean;
+  label: string;
+  onPageChange: (nextPage: number) => void;
+}) {
+  if (totalPages <= 1) return null;
+  return (
+    <nav
+      aria-label={label}
+      className="px-3.5 py-2 border-b border-[#E6E4DE] bg-[#FAF9F6] flex items-center justify-between gap-3 text-[11px] text-[#6B6965]"
+    >
+      <span className="tabular-nums">
+        Page {page} of {totalPages}
+        {typeof total === 'number' ? ` (${total.toLocaleString()} total)` : ''}
+      </span>
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          disabled={page <= 1 || Boolean(loading)}
+          onClick={() => onPageChange(page - 1)}
+          className="h-6 px-2.5 rounded border border-[#D4D1C9] bg-white hover:bg-[#F3F2EE] disabled:opacity-40 text-[11px] font-medium text-[#181817] cursor-pointer disabled:cursor-default"
+        >
+          Previous
+        </button>
+        <button
+          type="button"
+          disabled={page >= totalPages || Boolean(loading)}
+          onClick={() => onPageChange(page + 1)}
+          className="h-6 px-2.5 rounded border border-[#D4D1C9] bg-white hover:bg-[#F3F2EE] disabled:opacity-40 text-[11px] font-medium text-[#181817] cursor-pointer disabled:cursor-default"
+        >
+          Next
+        </button>
+      </div>
+    </nav>
+  );
+}
+
 function formatDurationSeconds(ms: number | null): string | null {
   if (ms === null || !Number.isFinite(ms)) return null;
   const sec = ms / 1000;
@@ -202,11 +279,37 @@ export default function AdminDashboardPage() {
   const [activeTab, setActiveTab] = useState<AdminTab>(readInitialTab);
 
   const [overview, setOverview] = useState<AdminOverview | null>(null);
+  const [checksPage, setChecksPage] = useState(1);
+
+  // Media outlets paginated state
   const [outlets, setOutlets] = useState<MediaOutletItem[]>([]);
+  const [mediaPage, setMediaPage] = useState(1);
+  const [mediaTotal, setMediaTotal] = useState(0);
+  const [mediaTotalPages, setMediaTotalPages] = useState(1);
+  const [mediaLoading, setMediaLoading] = useState(false);
+
+  // HITL review queues paginated state
   const [hitl, setHitl] = useState<HitlResponse | null>(null);
+  const [missingBiosPage, setMissingBiosPage] = useState(1);
+  const [junkPage, setJunkPage] = useState(1);
+  const [unclassifiedPage, setUnclassifiedPage] = useState(1);
+  const [hitlLoading, setHitlLoading] = useState(false);
+
+  // Editorial feedback paginated state
   const [feedbackItems, setFeedbackItems] = useState<EditorialFeedbackItem[]>(
     []
   );
+  const [fbPage, setFbPage] = useState(1);
+  const [fbTotal, setFbTotal] = useState(0);
+  const [fbTotalPages, setFbTotalPages] = useState(1);
+  const [fbLoading, setFbLoading] = useState(false);
+
+  // Pipeline runs paginated state
+  const [pipelineRuns, setPipelineRuns] = useState<PipelineRunItem[]>([]);
+  const [runsPage, setRunsPage] = useState(1);
+  const [runsTotal, setRunsTotal] = useState(0);
+  const [runsTotalPages, setRunsTotalPages] = useState(1);
+  const [runsLoading, setRunsLoading] = useState(false);
 
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -219,7 +322,7 @@ export default function AdminDashboardPage() {
   const [fbTargetName, setFbTargetName] = useState('');
   const [fbMessage, setFbMessage] = useState('');
 
-  // Media outlet form
+  // Media outlet form & search
   const [mediaDomain, setMediaDomain] = useState('');
   const [mediaName, setMediaName] = useState('');
   const [mediaCountry, setMediaCountry] = useState('');
@@ -244,38 +347,172 @@ export default function AdminDashboardPage() {
     }
   };
 
-  const fetchDashboardData = useCallback(async () => {
-    const [ovRes, mediaRes, hitlRes, fbRes] = await Promise.all([
-      apiFetch('/api/admin/overview'),
-      apiFetch('/api/admin/media-outlets'),
-      apiFetch('/api/admin/hitl-queue'),
-      apiFetch('/api/admin/feedback?page=1&page_size=25'),
-    ]);
-    if (!ovRes.ok || !mediaRes.ok || !hitlRes.ok) {
-      throw new Error('Unable to load data quality & review dashboard.');
+  const fetchMediaOutletsPage = useCallback(
+    async (targetPage: number, searchTerm: string) => {
+      const params = new URLSearchParams({
+        page: String(targetPage),
+        page_size: String(MEDIA_PAGE_SIZE),
+      });
+      if (searchTerm.trim()) params.set('search', searchTerm.trim());
+      const res = await apiFetch(`/api/admin/media-outlets?${params.toString()}`);
+      if (!res.ok) throw new Error('Unable to load media outlets.');
+      return (await res.json()) as PaginatedMediaOutletsResponse;
+    },
+    []
+  );
+
+  const fetchHitlPage = useCallback(
+    async (biosP: number, junkP: number, unclassP: number) => {
+      const params = new URLSearchParams({
+        limit: String(HITL_PAGE_SIZE),
+        missing_bios_page: String(biosP),
+        junk_page: String(junkP),
+        unclassified_page: String(unclassP),
+      });
+      const res = await apiFetch(`/api/admin/hitl-queue?${params.toString()}`);
+      if (!res.ok) throw new Error('Unable to load human review queues.');
+      return (await res.json()) as HitlResponse;
+    },
+    []
+  );
+
+  const fetchFeedbackPage = useCallback(async (targetPage: number) => {
+    const params = new URLSearchParams({
+      page: String(targetPage),
+      page_size: String(FEEDBACK_PAGE_SIZE),
+    });
+    const res = await apiFetch(`/api/admin/feedback?${params.toString()}`);
+    if (!res.ok) {
+      return {
+        items: [],
+        total: 0,
+        page: 1,
+        page_size: FEEDBACK_PAGE_SIZE,
+        total_pages: 1,
+      } as PaginatedFeedbackResponse;
     }
-    const [ovData, mediaData, hitlData, fbData] = await Promise.all([
-      ovRes.json(),
-      mediaRes.json(),
-      hitlRes.json(),
-      fbRes.ok ? fbRes.json() : Promise.resolve({ items: [] }),
-    ]);
-    return {
-      overview: ovData as AdminOverview,
-      outlets: (mediaData.items || []) as MediaOutletItem[],
-      hitl: hitlData as HitlResponse,
-      feedback: (fbData.items || []) as EditorialFeedbackItem[],
-    };
+    return (await res.json()) as PaginatedFeedbackResponse;
   }, []);
+
+  const fetchPipelineRunsPage = useCallback(async (targetPage: number) => {
+    const params = new URLSearchParams({
+      page: String(targetPage),
+      page_size: String(RUNS_PAGE_SIZE),
+    });
+    const res = await apiFetch(
+      `/api/system/pipeline-runs?${params.toString()}`
+    );
+    if (!res.ok) return null;
+    return (await res.json()) as PaginatedPipelineRunsResponse;
+  }, []);
+
+  const applyMediaPayload = (data: PaginatedMediaOutletsResponse) => {
+    const items = Array.isArray(data.items) ? data.items : [];
+    const total = Number(data.total ?? items.length);
+    setOutlets(items);
+    setMediaTotal(total);
+    setMediaPage(Number(data.page || 1));
+    setMediaTotalPages(
+      Math.max(1, Number(data.total_pages || Math.ceil(total / MEDIA_PAGE_SIZE)))
+    );
+  };
+
+  const applyFeedbackPayload = (data: PaginatedFeedbackResponse) => {
+    const items = Array.isArray(data.items) ? data.items : [];
+    const total = Number(data.total ?? items.length);
+    setFeedbackItems(items);
+    setFbTotal(total);
+    setFbPage(Number(data.page || 1));
+    setFbTotalPages(
+      Math.max(
+        1,
+        Number(data.total_pages || Math.ceil(total / FEEDBACK_PAGE_SIZE))
+      )
+    );
+  };
+
+  const applyRunsPayload = (
+    data: PaginatedPipelineRunsResponse | null,
+    fallbackRuns: PipelineRunItem[]
+  ) => {
+    if (data && Array.isArray(data.items)) {
+      const total = Number(data.total ?? data.items.length);
+      setPipelineRuns(data.items);
+      setRunsTotal(total);
+      setRunsPage(Number(data.page || 1));
+      setRunsTotalPages(
+        Math.max(1, Number(data.total_pages || Math.ceil(total / RUNS_PAGE_SIZE)))
+      );
+      return;
+    }
+    setPipelineRuns(fallbackRuns);
+    setRunsTotal(fallbackRuns.length);
+    setRunsPage(1);
+    setRunsTotalPages(1);
+  };
+
+  const fetchDashboardData = useCallback(
+    async (opts?: {
+      mediaP?: number;
+      mediaQ?: string;
+      biosP?: number;
+      junkP?: number;
+      unclassP?: number;
+      feedbackP?: number;
+      runsP?: number;
+    }) => {
+      const mP = opts?.mediaP ?? 1;
+      const mQ = opts?.mediaQ ?? '';
+      const bP = opts?.biosP ?? 1;
+      const jP = opts?.junkP ?? 1;
+      const uP = opts?.unclassP ?? 1;
+      const fP = opts?.feedbackP ?? 1;
+      const rP = opts?.runsP ?? 1;
+
+      const [ovRes, mediaData, hitlData, fbData, runsData] = await Promise.all([
+        apiFetch('/api/admin/overview'),
+        fetchMediaOutletsPage(mP, mQ),
+        fetchHitlPage(bP, jP, uP),
+        fetchFeedbackPage(fP),
+        fetchPipelineRunsPage(rP),
+      ]);
+      if (!ovRes.ok) {
+        throw new Error('Unable to load data quality & review dashboard.');
+      }
+      const ovData = (await ovRes.json()) as AdminOverview;
+      return {
+        overview: ovData,
+        media: mediaData,
+        hitl: hitlData,
+        feedback: fbData,
+        runs: runsData,
+      };
+    },
+    [
+      fetchMediaOutletsPage,
+      fetchHitlPage,
+      fetchFeedbackPage,
+      fetchPipelineRunsPage,
+    ]
+  );
 
   const refreshData = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      const data = await fetchDashboardData();
+      const data = await fetchDashboardData({
+        mediaP: mediaPage,
+        mediaQ: mediaSearch,
+        biosP: missingBiosPage,
+        junkP: junkPage,
+        unclassP: unclassifiedPage,
+        feedbackP: fbPage,
+        runsP: runsPage,
+      });
       setOverview(data.overview);
-      setOutlets(data.outlets);
+      applyMediaPayload(data.media);
       setHitl(data.hitl);
-      setFeedbackItems(data.feedback);
+      applyFeedbackPayload(data.feedback);
+      applyRunsPayload(data.runs, data.overview.recent_runs || []);
       setError(null);
     } catch {
       setError('Unable to load data quality information right now.');
@@ -283,7 +520,16 @@ export default function AdminDashboardPage() {
       setIsLoading(false);
       setIsRefreshing(false);
     }
-  }, [fetchDashboardData]);
+  }, [
+    fetchDashboardData,
+    mediaPage,
+    mediaSearch,
+    missingBiosPage,
+    junkPage,
+    unclassifiedPage,
+    fbPage,
+    runsPage,
+  ]);
 
   useEffect(() => {
     let cancelled = false;
@@ -299,9 +545,10 @@ export default function AdminDashboardPage() {
         const data = await fetchDashboardData();
         if (cancelled) return;
         setOverview(data.overview);
-        setOutlets(data.outlets);
+        applyMediaPayload(data.media);
         setHitl(data.hitl);
-        setFeedbackItems(data.feedback);
+        applyFeedbackPayload(data.feedback);
+        applyRunsPayload(data.runs, data.overview.recent_runs || []);
         setError(null);
       } catch {
         if (!cancelled) {
@@ -315,6 +562,67 @@ export default function AdminDashboardPage() {
       cancelled = true;
     };
   }, [fetchDashboardData]);
+
+  const handleFeedbackPageChange = async (nextPage: number) => {
+    if (nextPage < 1 || nextPage > fbTotalPages || fbLoading) return;
+    setFbLoading(true);
+    try {
+      const data = await fetchFeedbackPage(nextPage);
+      applyFeedbackPayload(data);
+    } finally {
+      setFbLoading(false);
+    }
+  };
+
+  const handleHitlPageChange = async (
+    which: 'bios' | 'junk' | 'unclassified',
+    nextPage: number
+  ) => {
+    if (nextPage < 1 || hitlLoading) return;
+    const nextBios = which === 'bios' ? nextPage : missingBiosPage;
+    const nextJunk = which === 'junk' ? nextPage : junkPage;
+    const nextUnclass = which === 'unclassified' ? nextPage : unclassifiedPage;
+    setHitlLoading(true);
+    try {
+      const data = await fetchHitlPage(nextBios, nextJunk, nextUnclass);
+      setHitl(data);
+      setMissingBiosPage(nextBios);
+      setJunkPage(nextJunk);
+      setUnclassifiedPage(nextUnclass);
+    } finally {
+      setHitlLoading(false);
+    }
+  };
+
+  const handleMediaPageChange = async (
+    nextPage: number,
+    searchTerm: string = mediaSearch
+  ) => {
+    if (nextPage < 1 || mediaLoading) return;
+    setMediaLoading(true);
+    try {
+      const data = await fetchMediaOutletsPage(nextPage, searchTerm);
+      applyMediaPayload(data);
+    } finally {
+      setMediaLoading(false);
+    }
+  };
+
+  const handleMediaSearchSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await handleMediaPageChange(1, mediaSearch);
+  };
+
+  const handleRunsPageChange = async (nextPage: number) => {
+    if (nextPage < 1 || nextPage > runsTotalPages || runsLoading) return;
+    setRunsLoading(true);
+    try {
+      const data = await fetchPipelineRunsPage(nextPage);
+      applyRunsPayload(data, overview?.recent_runs || []);
+    } finally {
+      setRunsLoading(false);
+    }
+  };
 
   const runAction = async (
     label: string,
@@ -406,14 +714,16 @@ export default function AdminDashboardPage() {
   const latestQuality = overview?.latest_quality?.summary as
     | QualitySummary
     | undefined;
-
-  const filteredOutlets = outlets.filter((o) => {
-    if (!mediaSearch.trim()) return true;
-    const q = mediaSearch.toLowerCase();
-    return (
-      o.domain.toLowerCase().includes(q) || o.name.toLowerCase().includes(q)
-    );
-  });
+  const allChecks = latestQuality?.checks || [];
+  const checksTotalPages = Math.max(
+    1,
+    Math.ceil(allChecks.length / CHECKS_PAGE_SIZE)
+  );
+  const safeChecksPage = Math.min(checksPage, checksTotalPages);
+  const pagedChecks = allChecks.slice(
+    (safeChecksPage - 1) * CHECKS_PAGE_SIZE,
+    safeChecksPage * CHECKS_PAGE_SIZE
+  );
 
   const leaningCounts = overview?.media_distribution.by_leaning || {};
   const leftTotal =
@@ -421,6 +731,10 @@ export default function AdminDashboardPage() {
   const centerTotal = leaningCounts.center || 0;
   const rightTotal =
     (leaningCounts.right || 0) + (leaningCounts.center_right || 0);
+
+  const biosMeta = hitl?.pagination?.missing_top_bios;
+  const junkMeta = hitl?.pagination?.ner_junk_candidates;
+  const unclassMeta = hitl?.pagination?.unclassified_media;
 
   const isAdmin = currentUser?.role === 'admin';
   const canAccessAdmin = isAdminOrModerator(currentUser);
@@ -602,35 +916,44 @@ export default function AdminDashboardPage() {
                   </strong>
                 </p>
 
-                {latestQuality?.checks && (
-                  <div className="divide-y divide-[#ECEAE4] border-y border-[#E6E4DE] bg-white">
-                    {latestQuality.checks.map((chk) => (
-                      <div key={chk.name} className="px-3.5 py-2.5 space-y-1">
-                        <div className="flex items-baseline justify-between gap-3 text-xs">
-                          <div className="flex items-baseline gap-2.5 min-w-0">
-                            <span className="w-16 shrink-0">
-                              <StatusLabel status={chk.status} />
-                            </span>
-                            <span className="font-medium text-[#181817]">
-                              {FRIENDLY_CHECK_LABELS[chk.name] || chk.name}
+                {allChecks.length > 0 && (
+                  <div>
+                    <div className="divide-y divide-[#ECEAE4] border-y border-[#E6E4DE] bg-white">
+                      {pagedChecks.map((chk) => (
+                        <div key={chk.name} className="px-3.5 py-2.5 space-y-1">
+                          <div className="flex items-baseline justify-between gap-3 text-xs">
+                            <div className="flex items-baseline gap-2.5 min-w-0">
+                              <span className="w-16 shrink-0">
+                                <StatusLabel status={chk.status} />
+                              </span>
+                              <span className="font-medium text-[#181817]">
+                                {FRIENDLY_CHECK_LABELS[chk.name] || chk.name}
+                              </span>
+                            </div>
+                            <span className="text-[11px] tabular-nums text-[#6B6965] shrink-0">
+                              {Math.round(chk.score)}%
                             </span>
                           </div>
-                          <span className="text-[11px] tabular-nums text-[#6B6965] shrink-0">
-                            {Math.round(chk.score)}%
-                          </span>
+                          <p className="text-[11px] text-[#6B6965] pl-[74px]">
+                            {chk.summary}
+                          </p>
+                          {chk.sample_failures.length > 0 && (
+                            <ul className="pl-[88px] list-disc text-[11px] text-[#9B2C2C] space-y-0.5">
+                              {chk.sample_failures.slice(0, 5).map((f, idx) => (
+                                <li key={idx}>{f}</li>
+                              ))}
+                            </ul>
+                          )}
                         </div>
-                        <p className="text-[11px] text-[#6B6965] pl-[74px]">
-                          {chk.summary}
-                        </p>
-                        {chk.sample_failures.length > 0 && (
-                          <ul className="pl-[88px] list-disc text-[11px] text-[#9B2C2C] space-y-0.5">
-                            {chk.sample_failures.slice(0, 5).map((f, idx) => (
-                              <li key={idx}>{f}</li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
-                    ))}
+                      ))}
+                    </div>
+                    <TablePagination
+                      page={safeChecksPage}
+                      totalPages={checksTotalPages}
+                      total={allChecks.length}
+                      label="Data quality checks pagination"
+                      onPageChange={setChecksPage}
+                    />
                   </div>
                 )}
               </section>
@@ -696,45 +1019,62 @@ export default function AdminDashboardPage() {
                   </form>
 
                   <div className="space-y-2">
-                    <h3 className="text-xs font-medium text-[#6B6965]">
-                      Recent feedback ({feedbackItems.length})
-                    </h3>
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-xs font-medium text-[#6B6965]">
+                        Recent feedback ({fbTotal})
+                      </h3>
+                      {fbLoading && <LoadingSpinner label="Loading feedback" />}
+                    </div>
                     {feedbackItems.length === 0 ? (
                       <p className="text-xs text-[#7A7872]">
                         No feedback entries yet.
                       </p>
                     ) : (
-                      <div className="divide-y divide-[#ECEAE4] border-y border-[#E6E4DE] bg-white">
-                        {feedbackItems.map((item) => (
-                          <div
-                            key={item.id}
-                            className="px-3.5 py-2.5 space-y-1 text-xs"
-                          >
-                            <div className="flex items-baseline justify-between gap-3">
-                              <div className="flex flex-wrap items-baseline gap-2 min-w-0">
-                                <StatusLabel status={item.status} />
-                                <span className="font-medium text-[#181817]">
-                                  {item.target_name ||
-                                    item.category.replace('_', ' ')}
-                                </span>
-                                <span className="text-[11px] text-[#7A7872]">
-                                  {item.author_email} ({item.author_role})
-                                </span>
+                      <div>
+                        <div className="divide-y divide-[#ECEAE4] border-y border-[#E6E4DE] bg-white">
+                          {feedbackItems.map((item) => (
+                            <div
+                              key={item.id}
+                              className="px-3.5 py-2.5 space-y-1 text-xs"
+                            >
+                              <div className="flex items-baseline justify-between gap-3">
+                                <div className="flex flex-wrap items-baseline gap-2 min-w-0">
+                                  <StatusLabel status={item.status} />
+                                  <span className="font-medium text-[#181817]">
+                                    {item.target_name ||
+                                      item.category.replace('_', ' ')}
+                                  </span>
+                                  <span className="text-[11px] text-[#7A7872]">
+                                    {item.author_email} ({item.author_role})
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={busyAction !== null}
+                                  onClick={() =>
+                                    handleToggleFeedbackStatus(item)
+                                  }
+                                  className="text-[11px] font-medium text-[#181817] hover:underline disabled:opacity-40 cursor-pointer shrink-0"
+                                >
+                                  {item.status === 'open'
+                                    ? 'Resolve'
+                                    : 'Reopen'}
+                                </button>
                               </div>
-                              <button
-                                type="button"
-                                disabled={busyAction !== null}
-                                onClick={() => handleToggleFeedbackStatus(item)}
-                                className="text-[11px] font-medium text-[#181817] hover:underline disabled:opacity-40 cursor-pointer shrink-0"
-                              >
-                                {item.status === 'open' ? 'Resolve' : 'Reopen'}
-                              </button>
+                              <p className="text-xs text-[#3F3E3B] leading-relaxed">
+                                {item.message}
+                              </p>
                             </div>
-                            <p className="text-xs text-[#3F3E3B] leading-relaxed">
-                              {item.message}
-                            </p>
-                          </div>
-                        ))}
+                          ))}
+                        </div>
+                        <TablePagination
+                          page={fbPage}
+                          totalPages={fbTotalPages}
+                          total={fbTotal}
+                          loading={fbLoading}
+                          label="Feedback pagination"
+                          onPageChange={handleFeedbackPageChange}
+                        />
                       </div>
                     )}
                   </div>
@@ -743,107 +1083,153 @@ export default function AdminDashboardPage() {
                 {/* Needs Human Review Queues */}
                 {hitl && (
                   <section aria-label="Needs review" className="space-y-4">
-                    <h2 className="text-sm font-semibold pb-2 border-b border-[#E6E4DE]">
-                      Needs Human Review
-                    </h2>
+                    <div className="flex items-center gap-2 pb-2 border-b border-[#E6E4DE]">
+                      <h2 className="text-sm font-semibold">
+                        Needs Human Review
+                      </h2>
+                      {hitlLoading && (
+                        <LoadingSpinner label="Loading review queue" />
+                      )}
+                    </div>
 
                     <div className="space-y-2">
                       <h3 className="text-xs font-medium text-[#6B6965]">
-                        Missing biographies ({hitl.queues.missing_top_bios.length})
+                        Missing biographies (
+                        {(
+                          biosMeta?.total ?? hitl.queues.missing_top_bios.length
+                        ).toLocaleString()}
+                        )
                       </h3>
                       {hitl.queues.missing_top_bios.length === 0 ? (
                         <p className="text-xs text-[#7A7872]">None.</p>
                       ) : (
-                        <div className="divide-y divide-[#ECEAE4] border-y border-[#E6E4DE] bg-white">
-                          {hitl.queues.missing_top_bios.map((p) => (
-                            <div
-                              key={p.id}
-                              className="px-3.5 py-2.5 space-y-1.5 text-xs"
-                            >
-                              <div className="flex items-baseline justify-between gap-2">
-                                <Link
-                                  href={`/person?id=${p.id}`}
-                                  className="font-medium text-[#181817] hover:underline"
-                                >
-                                  {p.name}
-                                  {p.country_code ? ` (${p.country_code})` : ''}
-                                </Link>
-                                <span className="text-[11px] text-[#7A7872] tabular-nums">
-                                  {p.connection_count} links
-                                </span>
+                        <div>
+                          <div className="divide-y divide-[#ECEAE4] border-y border-[#E6E4DE] bg-white">
+                            {hitl.queues.missing_top_bios.map((p) => (
+                              <div
+                                key={p.id}
+                                className="px-3.5 py-2.5 space-y-1.5 text-xs"
+                              >
+                                <div className="flex items-baseline justify-between gap-2">
+                                  <Link
+                                    href={`/person?id=${p.id}`}
+                                    className="font-medium text-[#181817] hover:underline"
+                                  >
+                                    {p.name}
+                                    {p.country_code ? ` (${p.country_code})` : ''}
+                                  </Link>
+                                  <span className="text-[11px] text-[#7A7872] tabular-nums">
+                                    {p.connection_count} links
+                                  </span>
+                                </div>
+                                <div className="flex gap-2">
+                                  <input
+                                    type="text"
+                                    value={bioDrafts[p.id] ?? p.description ?? ''}
+                                    onChange={(e) =>
+                                      setBioDrafts((prev) => ({
+                                        ...prev,
+                                        [p.id]: e.target.value,
+                                      }))
+                                    }
+                                    placeholder="Short factual biography…"
+                                    className="flex-1 h-7 px-2 rounded border border-[#DDDAD2] bg-white text-xs focus:outline-none focus:border-[#181817]"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={busyAction !== null}
+                                    onClick={() => handleSaveBio(p.id)}
+                                    className="h-7 px-3 rounded border border-[#181817] bg-[#181817] hover:bg-[#2E2D2A] disabled:opacity-40 text-white text-[11px] font-medium cursor-pointer shrink-0"
+                                  >
+                                    Save
+                                  </button>
+                                </div>
                               </div>
-                              <div className="flex gap-2">
-                                <input
-                                  type="text"
-                                  value={bioDrafts[p.id] ?? p.description ?? ''}
-                                  onChange={(e) =>
-                                    setBioDrafts((prev) => ({
-                                      ...prev,
-                                      [p.id]: e.target.value,
-                                    }))
-                                  }
-                                  placeholder="Short factual biography…"
-                                  className="flex-1 h-7 px-2 rounded border border-[#DDDAD2] bg-white text-xs focus:outline-none focus:border-[#181817]"
-                                />
-                                <button
-                                  type="button"
-                                  disabled={busyAction !== null}
-                                  onClick={() => handleSaveBio(p.id)}
-                                  className="h-7 px-3 rounded border border-[#181817] bg-[#181817] hover:bg-[#2E2D2A] disabled:opacity-40 text-white text-[11px] font-medium cursor-pointer shrink-0"
-                                >
-                                  Save
-                                </button>
-                              </div>
-                            </div>
-                          ))}
+                            ))}
+                          </div>
+                          {biosMeta && (
+                            <TablePagination
+                              page={biosMeta.page}
+                              totalPages={biosMeta.total_pages}
+                              total={biosMeta.total}
+                              loading={hitlLoading}
+                              label="Missing biographies pagination"
+                              onPageChange={(p) =>
+                                handleHitlPageChange('bios', p)
+                              }
+                            />
+                          )}
                         </div>
                       )}
                     </div>
 
-                    {hitl.queues.ner_junk_candidates.length > 0 && (
+                    {(junkMeta?.total ?? hitl.queues.ner_junk_candidates.length) >
+                      0 && (
                       <div className="space-y-2">
                         <h3 className="text-xs font-medium text-[#6B6965]">
                           Suspicious entries (
-                          {hitl.queues.ner_junk_candidates.length})
+                          {(
+                            junkMeta?.total ??
+                            hitl.queues.ner_junk_candidates.length
+                          ).toLocaleString()}
+                          )
                         </h3>
-                        <div className="divide-y divide-[#ECEAE4] border-y border-[#E6E4DE] bg-white">
-                          {hitl.queues.ner_junk_candidates.map((j) => (
-                            <div
-                              key={j.id}
-                              className="px-3.5 py-2 flex items-center justify-between gap-3 text-xs"
-                            >
-                              <div className="min-w-0">
-                                <span className="font-medium text-[#181817]">
-                                  {j.name}
-                                </span>
-                                <span className="ml-2 text-[11px] text-[#7A7872]">
-                                  {j.reason}
-                                </span>
-                              </div>
-                              <button
-                                type="button"
-                                disabled={busyAction !== null}
-                                onClick={() => handlePurgeEntity(j.id, j.name)}
-                                className="text-[11px] font-medium text-[#9B2C2C] hover:underline disabled:opacity-40 cursor-pointer shrink-0"
+                        <div>
+                          <div className="divide-y divide-[#ECEAE4] border-y border-[#E6E4DE] bg-white">
+                            {hitl.queues.ner_junk_candidates.map((j) => (
+                              <div
+                                key={j.id}
+                                className="px-3.5 py-2 flex items-center justify-between gap-3 text-xs"
                               >
-                                Remove
-                              </button>
-                            </div>
-                          ))}
+                                <div className="min-w-0">
+                                  <span className="font-medium text-[#181817]">
+                                    {j.name}
+                                  </span>
+                                  <span className="ml-2 text-[11px] text-[#7A7872]">
+                                    {j.reason}
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={busyAction !== null}
+                                  onClick={() => handlePurgeEntity(j.id, j.name)}
+                                  className="text-[11px] font-medium text-[#9B2C2C] hover:underline disabled:opacity-40 cursor-pointer shrink-0"
+                                >
+                                  Remove
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                          {junkMeta && (
+                            <TablePagination
+                              page={junkMeta.page}
+                              totalPages={junkMeta.total_pages}
+                              total={junkMeta.total}
+                              loading={hitlLoading}
+                              label="Suspicious entries pagination"
+                              onPageChange={(p) =>
+                                handleHitlPageChange('junk', p)
+                              }
+                            />
+                          )}
                         </div>
                       </div>
                     )}
 
-                    {hitl.queues.unclassified_media.length > 0 && (
+                    {(unclassMeta?.total ??
+                      hitl.queues.unclassified_media.length) > 0 && (
                       <div className="space-y-2">
                         <h3 className="text-xs font-medium text-[#6B6965]">
                           Unrated news outlets (
-                          {hitl.queues.unclassified_media.length})
+                          {(
+                            unclassMeta?.total ??
+                            hitl.queues.unclassified_media.length
+                          ).toLocaleString()}
+                          )
                         </h3>
-                        <div className="divide-y divide-[#ECEAE4] border-y border-[#E6E4DE] bg-white">
-                          {hitl.queues.unclassified_media
-                            .slice(0, 8)
-                            .map((u) => (
+                        <div>
+                          <div className="divide-y divide-[#ECEAE4] border-y border-[#E6E4DE] bg-white">
+                            {hitl.queues.unclassified_media.map((u) => (
                               <div
                                 key={u.publisher}
                                 className="px-3.5 py-2 flex items-center justify-between gap-3 text-xs"
@@ -868,6 +1254,19 @@ export default function AdminDashboardPage() {
                                 </button>
                               </div>
                             ))}
+                          </div>
+                          {unclassMeta && (
+                            <TablePagination
+                              page={unclassMeta.page}
+                              totalPages={unclassMeta.total_pages}
+                              total={unclassMeta.total}
+                              loading={hitlLoading}
+                              label="Unrated news outlets pagination"
+                              onPageChange={(p) =>
+                                handleHitlPageChange('unclassified', p)
+                              }
+                            />
+                          )}
                         </div>
                       </div>
                     )}
@@ -987,55 +1386,95 @@ export default function AdminDashboardPage() {
                     </form>
 
                     <div className="space-y-2">
-                      <div className="flex items-center justify-between gap-3">
-                        <span className="text-xs font-medium text-[#6B6965]">
-                          Rated outlets ({filteredOutlets.length})
-                        </span>
-                        <input
-                          type="text"
-                          value={mediaSearch}
-                          onChange={(e) => setMediaSearch(e.target.value)}
-                          placeholder="Filter outlets…"
-                          className="h-7 px-2 rounded border border-[#DDDAD2] bg-white text-xs w-48 focus:outline-none focus:border-[#181817]"
-                        />
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-medium text-[#6B6965]">
+                            Rated outlets ({mediaTotal.toLocaleString()})
+                          </span>
+                          {mediaLoading && (
+                            <LoadingSpinner label="Loading outlets" />
+                          )}
+                        </div>
+                        <form
+                          onSubmit={handleMediaSearchSubmit}
+                          className="flex items-center gap-1.5"
+                        >
+                          <input
+                            type="text"
+                            value={mediaSearch}
+                            onChange={(e) => setMediaSearch(e.target.value)}
+                            placeholder="Filter outlets…"
+                            aria-label="Filter outlets"
+                            className="h-7 px-2 rounded border border-[#DDDAD2] bg-white text-xs w-44 focus:outline-none focus:border-[#181817]"
+                          />
+                          <button
+                            type="submit"
+                            disabled={mediaLoading}
+                            className="h-7 px-2.5 rounded border border-[#D4D1C9] bg-white hover:bg-[#F3F2EE] text-[11px] font-medium cursor-pointer"
+                          >
+                            Filter
+                          </button>
+                        </form>
                       </div>
-                      <div className="overflow-x-auto max-h-[300px] border-y border-[#E6E4DE] bg-white">
-                        <table className="w-full text-left text-xs">
-                          <thead className="bg-[#FAF9F6] text-[11px] text-[#6B6965] border-b border-[#E6E4DE] sticky top-0">
-                            <tr>
-                              <th className="px-3.5 py-1.5 font-medium">
-                                Outlet
-                              </th>
-                              <th className="px-3.5 py-1.5 font-medium">
-                                Domain
-                              </th>
-                              <th className="px-3.5 py-1.5 font-medium">
-                                Leaning
-                              </th>
-                              <th className="px-3.5 py-1.5 font-medium text-right">
-                                Reliability
-                              </th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-[#ECEAE4]">
-                            {filteredOutlets.map((o) => (
-                              <tr key={o.domain}>
-                                <td className="px-3.5 py-1.5 font-medium text-[#181817]">
-                                  {o.name}
-                                </td>
-                                <td className="px-3.5 py-1.5 text-[#6B6965]">
-                                  {o.domain}
-                                </td>
-                                <td className="px-3.5 py-1.5 text-[#5E5C57]">
-                                  {o.political_leaning.replace('_', '-')}
-                                </td>
-                                <td className="px-3.5 py-1.5 tabular-nums text-right text-[#181817]">
-                                  {Math.round(o.reliability_score * 100)}%
-                                </td>
+
+                      <div>
+                        <div className="overflow-x-auto border-y border-[#E6E4DE] bg-white">
+                          <table className="w-full text-left text-xs">
+                            <thead className="bg-[#FAF9F6] text-[11px] text-[#6B6965] border-b border-[#E6E4DE]">
+                              <tr>
+                                <th className="px-3.5 py-1.5 font-medium">
+                                  Outlet
+                                </th>
+                                <th className="px-3.5 py-1.5 font-medium">
+                                  Domain
+                                </th>
+                                <th className="px-3.5 py-1.5 font-medium">
+                                  Leaning
+                                </th>
+                                <th className="px-3.5 py-1.5 font-medium text-right">
+                                  Reliability
+                                </th>
                               </tr>
-                            ))}
-                          </tbody>
-                        </table>
+                            </thead>
+                            <tbody className="divide-y divide-[#ECEAE4]">
+                              {outlets.length === 0 ? (
+                                <tr>
+                                  <td
+                                    colSpan={4}
+                                    className="px-3.5 py-3 text-center text-xs text-[#7A7872]"
+                                  >
+                                    No matching outlets.
+                                  </td>
+                                </tr>
+                              ) : (
+                                outlets.map((o) => (
+                                  <tr key={o.domain}>
+                                    <td className="px-3.5 py-1.5 font-medium text-[#181817]">
+                                      {o.name}
+                                    </td>
+                                    <td className="px-3.5 py-1.5 text-[#6B6965]">
+                                      {o.domain}
+                                    </td>
+                                    <td className="px-3.5 py-1.5 text-[#5E5C57]">
+                                      {o.political_leaning.replace('_', '-')}
+                                    </td>
+                                    <td className="px-3.5 py-1.5 tabular-nums text-right text-[#181817]">
+                                      {Math.round(o.reliability_score * 100)}%
+                                    </td>
+                                  </tr>
+                                ))
+                              )}
+                            </tbody>
+                          </table>
+                        </div>
+                        <TablePagination
+                          page={mediaPage}
+                          totalPages={mediaTotalPages}
+                          total={mediaTotal}
+                          loading={mediaLoading}
+                          label="Rated outlets pagination"
+                          onPageChange={(p) => handleMediaPageChange(p)}
+                        />
                       </div>
                     </div>
                   </section>
@@ -1050,9 +1489,14 @@ export default function AdminDashboardPage() {
                 className="space-y-4"
               >
                 <div className="flex flex-wrap items-baseline justify-between gap-2 pb-2 border-b border-[#E6E4DE]">
-                  <h2 className="text-sm font-semibold">
-                    Pipelines & Evaluations
-                  </h2>
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-sm font-semibold">
+                      Pipelines & Evaluations
+                    </h2>
+                    {runsLoading && (
+                      <LoadingSpinner label="Loading pipeline runs" />
+                    )}
+                  </div>
                   {!isAdmin && (
                     <span className="text-[11px] text-[#7A7872]">
                       Read-only status · only administrators can trigger runs
@@ -1130,35 +1574,45 @@ export default function AdminDashboardPage() {
                   </div>
                 )}
 
-                {overview.recent_runs.length === 0 ? (
+                {pipelineRuns.length === 0 ? (
                   <p className="text-xs text-[#7A7872]">
                     No recent pipeline runs recorded yet.
                   </p>
                 ) : (
-                  <div className="divide-y divide-[#ECEAE4] border-y border-[#E6E4DE] bg-white">
-                    {overview.recent_runs.slice(0, 12).map((run) => {
-                      const dur = formatDurationSeconds(run.duration_ms);
-                      return (
-                        <div
-                          key={run.id}
-                          className="px-3.5 py-2 flex items-baseline justify-between gap-3 text-xs"
-                        >
-                          <div className="flex items-baseline gap-2.5 min-w-0">
-                            <span className="w-16 shrink-0">
-                              <StatusLabel status={run.status} />
-                            </span>
-                            <span className="font-medium text-[#181817] truncate">
-                              {FRIENDLY_PIPELINE_LABELS[run.pipeline_name] ||
-                                run.pipeline_name}
+                  <div>
+                    <div className="divide-y divide-[#ECEAE4] border-y border-[#E6E4DE] bg-white">
+                      {pipelineRuns.map((run) => {
+                        const dur = formatDurationSeconds(run.duration_ms);
+                        return (
+                          <div
+                            key={run.id}
+                            className="px-3.5 py-2 flex items-baseline justify-between gap-3 text-xs"
+                          >
+                            <div className="flex items-baseline gap-2.5 min-w-0">
+                              <span className="w-16 shrink-0">
+                                <StatusLabel status={run.status} />
+                              </span>
+                              <span className="font-medium text-[#181817] truncate">
+                                {FRIENDLY_PIPELINE_LABELS[run.pipeline_name] ||
+                                  run.pipeline_name}
+                              </span>
+                            </div>
+                            <span className="text-[11px] text-[#7A7872] tabular-nums shrink-0">
+                              {dur ? `${dur} · ` : ''}
+                              {run.started_at.slice(0, 16).replace('T', ' ')}
                             </span>
                           </div>
-                          <span className="text-[11px] text-[#7A7872] tabular-nums shrink-0">
-                            {dur ? `${dur} · ` : ''}
-                            {run.started_at.slice(0, 16).replace('T', ' ')}
-                          </span>
-                        </div>
-                      );
-                    })}
+                        );
+                      })}
+                    </div>
+                    <TablePagination
+                      page={runsPage}
+                      totalPages={runsTotalPages}
+                      total={runsTotal}
+                      loading={runsLoading}
+                      label="Pipeline runs pagination"
+                      onPageChange={handleRunsPageChange}
+                    />
                   </div>
                 )}
               </section>
