@@ -30,6 +30,7 @@ from caatch_ingestion.schemas import (
     empty_frame,
 )
 from caatch_ingestion.sources.gdelt import normalize_entity_name
+from caatch_ingestion.text_utils import clean_display_text
 from caatch_ingestion.transform import TransformedDataset
 
 WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
@@ -110,8 +111,8 @@ def _clean_wikitext_sentence(raw: str) -> str:
     text = _BOLD_ITALIC_RE.sub("", text)
     # Clean dangling trailing parens left after citation stripping
     text = re.sub(r"\(\s*\)", "", text)
-    text = _WS_RE.sub(" ", text).strip(" ;,-")
-    return text
+    text = clean_display_text(text)
+    return text.strip(" ;,-")
 
 
 def parse_portal_day_wikitext(

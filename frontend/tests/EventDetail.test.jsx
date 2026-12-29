@@ -169,4 +169,66 @@ describe('EventDetailPage', () => {
       screen.getByText(/this event could not be found/i)
     ).toBeInTheDocument();
   });
+
+  it('decodes nested HTML entities, truncated trailing entities, tags, and CSV quotes in event and mention titles', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((url) => {
+        if (String(url).includes('/publications')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () =>
+              Promise.resolve({
+                items: [
+                  {
+                    id: 'c-enc',
+                    label: 'MENTIONS',
+                    counterpart_id: 'pub-enc',
+                    counterpart_name:
+                      '"Answers to&amp;#xA0;<span>media</span> ""questions"""""',
+                    counterpart_type: 'publication',
+                    counterpart_url: 'https://example.org/clean',
+                    counterpart_publisher: 'Example',
+                    counterpart_published_at: '2026-12-29T09:00:00',
+                    freshness: 0.9,
+                    weight: 1.0,
+                    is_ongoing: false,
+                    sources: [],
+                  },
+                ],
+                total: 1,
+                page: 1,
+                page_size: 15,
+                total_pages: 1,
+              }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              ...EVENT_DETAIL,
+              name: '&#x41B;&#x430;&#x432;&#x440;&#x43E;&#x432;: &#x432;&#x438;&#x43C;&#x43E;&#x433;&#x438; &#x420;&#x43E;&#x441;&#x456;&#x457; &#x43F;&#x440;&#x43E; &#x41D;&#x410;&#x422;&#x41E; &#x437;&#x430;&#x43B;&#x4…',
+            }),
+        });
+      })
+    );
+
+    render(<EventDetailPage />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('heading', {
+          name: 'Лавров: вимоги Росії про НАТО зал…',
+        })
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole('link', {
+          name: /Answers to media "questions"/i,
+        })
+      ).toBeInTheDocument();
+    });
+  });
 });

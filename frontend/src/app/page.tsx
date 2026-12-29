@@ -5,7 +5,12 @@ import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { MagnifyingGlassIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import { FeedPerson, PaginatedPeopleResponse } from './types';
-import { API_URL, formatEventDateSpan, formatFullDate } from './lib/format';
+import {
+  API_URL,
+  decodeDisplayText,
+  formatEventDateSpan,
+  formatFullDate,
+} from './lib/format';
 import {
   AuthUser,
   fetchCurrentUser,
@@ -329,7 +334,7 @@ function PeopleFeedContent() {
                     <div className="flex items-baseline justify-between gap-3">
                       <span className="flex items-center gap-2 min-w-0">
                         <span className="text-[14px] font-semibold tracking-[-0.015em] text-[#141413] group-hover:text-[#E54D2E] leading-5 truncate transition-colors">
-                          {person.name}
+                          {decodeDisplayText(person.name)}
                         </span>
                         {person.is_fictional && (
                           <span className="inline-flex items-center h-4 px-1.5 rounded text-[10px] uppercase tracking-wider font-semibold leading-none bg-amber-50 text-amber-800 border border-amber-200 shrink-0">
@@ -347,7 +352,7 @@ function PeopleFeedContent() {
                     {/* Description */}
                     {person.description && (
                       <p className="text-[13px] text-[#5E5C57] leading-relaxed line-clamp-2">
-                        {person.description}
+                        {decodeDisplayText(person.description)}
                       </p>
                     )}
 
@@ -377,7 +382,7 @@ function PeopleFeedContent() {
                               <span className="flex items-center gap-2 min-w-0 text-[#2E2D2A] hover:text-[#E54D2E] hover:underline">
                                 <span className="w-1.5 h-1.5 rounded-full bg-[#D4D1C9] shrink-0" />
                                 <span className="truncate">
-                                  {conn.counterpart_name}
+                                  {decodeDisplayText(conn.counterpart_name)}
                                 </span>
                               </span>
                               {dateLabel && (

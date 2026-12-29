@@ -16,6 +16,7 @@ import {
 } from '../types';
 import {
   API_URL,
+  decodeDisplayText,
   formatDateSpan,
   formatEventDateSpan,
   formatFullDate,
@@ -449,11 +450,11 @@ function PersonDetailContent() {
                                 href={detailHref}
                                 className="text-[13.5px] font-semibold text-[#141413] hover:text-[#E54D2E] leading-5 transition-colors"
                               >
-                                {conn.counterpart_name}
+                                {decodeDisplayText(conn.counterpart_name)}
                               </Link>
                             ) : (
                               <h2 className="text-[13.5px] font-semibold text-[#141413] leading-5">
-                                {conn.counterpart_name}
+                                {decodeDisplayText(conn.counterpart_name)}
                               </h2>
                             )}
                             {conn.counterpart_publisher && (
@@ -483,7 +484,7 @@ function PersonDetailContent() {
 
                         {conn.counterpart_description && (
                           <p className="text-[13px] text-[#5E5C57] leading-relaxed line-clamp-2">
-                            {conn.counterpart_description}
+                            {decodeDisplayText(conn.counterpart_description)}
                           </p>
                         )}
 

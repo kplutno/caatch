@@ -15,6 +15,7 @@ import {
 } from '../types';
 import {
   API_URL,
+  decodeDisplayText,
   formatDateSpan,
   formatFullDate,
   formatRelationLabel,
@@ -339,7 +340,7 @@ function EntityDetailInner({ kind }: { kind: SupportedDetailKind }) {
             /
           </span>
           <span className="text-xs font-semibold text-[#141413] leading-none truncate">
-            {entity ? entity.name : cfg.singularLabel}
+            {entity ? decodeDisplayText(entity.name) : cfg.singularLabel}
           </span>
         </div>
       </header>
@@ -401,12 +402,12 @@ function EntityDetailInner({ kind }: { kind: SupportedDetailKind }) {
               </div>
 
               <h1 className="text-lg font-bold tracking-[-0.025em] text-[#141413] leading-snug">
-                {entity.name}
+                {decodeDisplayText(entity.name)}
               </h1>
 
               {entity.description && (
                 <p className="text-[13.5px] text-[#3F3E3B] leading-relaxed">
-                  {entity.description}
+                  {decodeDisplayText(entity.description)}
                 </p>
               )}
 
@@ -541,7 +542,7 @@ function EntityDetailInner({ kind }: { kind: SupportedDetailKind }) {
                               </span>
                             )}
                             <span className="text-[13.5px] font-semibold text-[#141413] group-hover:text-[#E54D2E] leading-5 transition-colors">
-                              {conn.counterpart_name}
+                              {decodeDisplayText(conn.counterpart_name)}
                             </span>
                             {conn.counterpart_publisher && (
                               <span className="text-[11px] font-medium text-[#8A8780] leading-5 shrink-0">
@@ -557,7 +558,7 @@ function EntityDetailInner({ kind }: { kind: SupportedDetailKind }) {
                         </div>
                         {conn.counterpart_description && (
                           <p className="text-[13px] text-[#5E5C57] leading-relaxed line-clamp-2">
-                            {conn.counterpart_description}
+                            {decodeDisplayText(conn.counterpart_description)}
                           </p>
                         )}
                       </div>

@@ -15,6 +15,7 @@ import {
 } from '../types';
 import {
   API_URL,
+  decodeDisplayText,
   formatDateSpan,
   formatFullDate,
   formatSourceLabel,
@@ -250,7 +251,7 @@ function EventDetailContent() {
             /
           </span>
           <span className="text-xs font-semibold text-[#141413] leading-none truncate">
-            {event ? event.name : 'Event'}
+            {event ? decodeDisplayText(event.name) : 'Event'}
           </span>
         </div>
       </header>
@@ -300,7 +301,7 @@ function EventDetailContent() {
             <section className="rounded-lg border border-[#E5E3DD] bg-white px-4 py-4 space-y-2 shadow-[0_1px_2px_rgba(20,20,19,0.03)]">
               <div className="flex items-start justify-between gap-3">
                 <h1 className="text-lg font-bold tracking-[-0.025em] text-[#141413] leading-snug">
-                  {event.name}
+                  {decodeDisplayText(event.name)}
                 </h1>
                 {eventDateSpan && (
                   <span className="text-[11px] font-medium tabular-nums text-[#8A8780] leading-6 shrink-0">
@@ -310,7 +311,7 @@ function EventDetailContent() {
               </div>
               {eventSummary && (
                 <p className="text-[13.5px] text-[#3F3E3B] leading-relaxed">
-                  {eventSummary}
+                  {decodeDisplayText(eventSummary)}
                 </p>
               )}
             </section>
@@ -385,7 +386,7 @@ function EventDetailContent() {
                     const content = (
                       <div className="min-w-0 space-y-0.5">
                         <div className="text-[13.5px] font-semibold text-[#141413] group-hover:text-[#E54D2E] leading-snug transition-colors">
-                          {mention.counterpart_name}
+                          {decodeDisplayText(mention.counterpart_name)}
                         </div>
                         {meta && (
                           <div className="text-[11px] tabular-nums text-[#8A8780] leading-4">
@@ -435,7 +436,7 @@ function EventDetailContent() {
                         >
                           <div className="min-w-0 space-y-0.5">
                             <div className="text-[13.5px] font-semibold text-[#141413] group-hover:text-[#E54D2E] leading-snug transition-colors">
-                              {src.title || sourceLabel}
+                              {decodeDisplayText(src.title || sourceLabel)}
                             </div>
                             {meta && (
                               <div className="text-[11px] tabular-nums text-[#8A8780] leading-4">

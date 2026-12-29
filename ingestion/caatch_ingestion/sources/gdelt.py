@@ -33,6 +33,7 @@ from caatch_ingestion.schemas import (
     empty_frame,
 )
 from caatch_ingestion.sources.wikipedia import WikipediaClient
+from caatch_ingestion.text_utils import clean_display_text
 from caatch_ingestion.transform import TransformedDataset
 
 GDELT_LASTUPDATE_URL = "http://data.gdeltproject.org/gdeltv2/lastupdate.txt"
@@ -422,12 +423,7 @@ def normalize_entity_name(name: str) -> str:
 
 
 def _clean_text(text: str | None, max_len: int = 220) -> str:
-    if not text:
-        return ""
-    cleaned = _WHITESPACE_RE.sub(" ", text).strip()
-    if len(cleaned) > max_len:
-        cleaned = cleaned[: max_len - 1].rstrip() + "…"
-    return cleaned
+    return clean_display_text(text, max_len=max_len)
 
 
 def _parse_gdelt_geo(

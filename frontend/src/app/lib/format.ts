@@ -226,3 +226,142 @@ export function formatEventCount(
   if (count <= 0) return null;
   return `${count} ${count === 1 ? 'event' : 'events'}`;
 }
+
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  ndash: '–',
+  mdash: '—',
+  hellip: '…',
+  lsquo: '‘',
+  rsquo: '’',
+  ldquo: '“',
+  rdquo: '”',
+  laquo: '«',
+  raquo: '»',
+  copy: '©',
+  reg: '®',
+  euro: '€',
+  pound: '£',
+  middot: '·',
+  bull: '•',
+  shy: '',
+};
+
+function decodeHtmlEntitiesOnce(input: string): string {
+  return input.replace(
+    /&(?:#x([0-9a-fA-F]{1,6})|#([0-9]{1,7})|([a-zA-Z]{2,12}));/g,
+    (match, hex: string | undefined, dec: string | undefined, named: string | undefined) => {
+      if (hex) {
+        const cp = Number.parseInt(hex, 16);
+        if (Number.isFinite(cp) && cp >= 0x20 && cp <= 0x10ffff) {
+          try {
+            return String.fromCodePoint(cp);
+          } catch {
+            return match;
+          }
+        }
+        return '';
+      }
+      if (dec) {
+        const cp = Number.parseInt(dec, 10);
+        if (Number.isFinite(cp) && cp >= 0x20 && cp <= 0x10ffff) {
+          try {
+            return String.fromCodePoint(cp);
+          } catch {
+            return match;
+          }
+        }
+        return '';
+      }
+      if (named) {
+        const key = named.toLowerCase();
+        if (key in NAMED_HTML_ENTITIES) {
+          return NAMED_HTML_ENTITIES[key];
+        }
+      }
+      return match;
+    }
+  );
+}
+
+/**
+ * Pure, XSS-safe display text cleaner (no DOM innerHTML).
+ * Decodes nested HTML/XML entities, strips stray tags, fixes GDELT CSV quote runs,
+ * removes truncated trailing entities and invisible Unicode characters.
+ */
+export function decodeDisplayText(raw?: string | null): string {
+  if (!raw) return '';
+  let text = raw.trim();
+  if (!text) return '';
+
+  // Fast path: plain clean ASCII/Unicode strings with no entities, HTML tags, CSV quotes, or invisible chars
+  if (
+    !text.includes('&') &&
+    !text.includes('<') &&
+    !text.includes('""') &&
+    !/[\u00a0\u200b-\u200f\u202a-\u202e\u2060-\u2064\u00ad\ufeff]/.test(text)
+  ) {
+    return text;
+  }
+
+  // Unwrap GDELT CSV double quotes first
+  if (text.includes('""')) {
+    if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
+      text = text.slice(1, -1);
+    } else if (text.startsWith('"""')) {
+      text = text.slice(1);
+    }
+    text = text.replace(/"{2,}/g, '"');
+  }
+
+  // Strip truncated trailing entities before decoding (e.g. `...&#x4…`)
+  const hadEllipsis = text.endsWith('…') || text.endsWith('...');
+  text = text
+    .replace(/&#(?:x[0-9a-fA-F]{0,6}|[0-9]{0,7})?\s*(?=[….]*$)/, '')
+    .replace(
+      /&(?:amp|quot|apos|nbsp|lt|gt|mdash|ndash|hellip|rsquo|lsquo|rdquo|ldquo|[a-zA-Z]{2,10})?(?=(?:…|\.{3})$)/,
+      ''
+    )
+    .replace(
+      /&(?:amp|quot|apos|nbsp|lt|gt|mdash|ndash|hellip|rsquo|lsquo|rdquo|ldquo)$/i,
+      ''
+    );
+
+  for (let i = 0; i < 4; i += 1) {
+    const next = decodeHtmlEntitiesOnce(text);
+    if (next === text) break;
+    text = next;
+  }
+
+  // Strip stray HTML tags
+  text = text
+    .replace(/<iframe\b[^>]*>.*$/gi, ' ')
+    .replace(/<\/?(?:p|div|br|li|ul|ol|tr|td|th|h[1-6])\b[^>]*>/gi, ' ')
+    .replace(/<\/?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s+[^<>]*)?\/?>/g, '');
+
+  // Second trailing truncated-entity cleanup in case nested entities were decoded
+  text = text
+    .replace(/&#(?:x[0-9a-fA-F]{0,6}|[0-9]{0,7})?\s*(?=[….]*$)/, '')
+    .replace(
+      /&(?:amp|quot|apos|nbsp|lt|gt|mdash|ndash|hellip|rsquo|lsquo|rdquo|ldquo|[a-zA-Z]{2,10})?(?=(?:…|\.{3})$)/,
+      ''
+    );
+
+  // Normalize spaces and remove invisible/control formatting characters
+  text = text
+    .replace(/[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/g, ' ')
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2064\u00ad\ufeff\x00-\x1f\x7f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (hadEllipsis && text && !text.endsWith('…') && !text.endsWith('...')) {
+    text = `${text.replace(/[ .]+$/, '')}…`;
+  }
+
+  return text;
+}

@@ -7,7 +7,6 @@ Turns news articles, posts, press releases, and external citations into first-cl
 
 import asyncio
 import email.utils
-import html
 import re
 import unicodedata
 import xml.etree.ElementTree as ET
@@ -30,6 +29,7 @@ from caatch_ingestion.schemas import (
     empty_frame,
     is_allowed_connection,
 )
+from caatch_ingestion.text_utils import clean_display_text
 from caatch_ingestion.transform import TransformedDataset
 
 _TRACKING_PARAMS: frozenset[str] = frozenset(
@@ -402,15 +402,8 @@ def resolve_publisher(raw_url: str) -> str:
 
 
 def _strip_html(raw: str | None, max_len: int = 320) -> str | None:
-    if not raw:
-        return None
-    unescaped = html.unescape(_HTML_TAG_RE.sub(" ", raw))
-    cleaned = _WS_RE.sub(" ", unescaped).strip()
-    if not cleaned:
-        return None
-    if len(cleaned) > max_len:
-        cleaned = cleaned[: max_len - 1].rstrip() + "…"
-    return cleaned
+    cleaned = clean_display_text(raw, max_len=max_len)
+    return cleaned or None
 
 
 class PublicationEngine:
