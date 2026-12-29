@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import date, datetime
 
 from caatch_pipelines.sources.poland_history import (
+    _fold_polish_ascii,
+    build_polish_inflected_name_pattern,
     parse_gdelt1_poland_tsv,
     parse_year_chronology_wikitext,
     transform_historical_wiki_events,
@@ -163,3 +165,18 @@ def test_sejm_historical_term_sets_exact_dates_and_synthesizes_clubs() -> None:
         ].to_list()
     )
     assert "Civic Platform (Platforma Obywatelska)" in org_names
+
+
+def test_polish_inflected_name_pattern_matches_declined_polish_cases() -> None:
+    tusk = build_polish_inflected_name_pattern("Donald Tusk")
+    kacz = build_polish_inflected_name_pattern("Jarosław Kaczyński")
+    walesa = build_polish_inflected_name_pattern("Lech Wałęsa")
+    assert tusk is not None and kacz is not None and walesa is not None
+
+    assert tusk[1].search(_fold_polish_ascii("zaprzysiężenie rządu Donalda Tuska"))
+    assert tusk[1].search(_fold_polish_ascii("exposé Donalda Tuska w Sejmie"))
+    assert kacz[1].search(
+        _fold_polish_ascii("spotkanie z Jarosławem Kaczyńskim w Warszawie")
+    )
+    assert not kacz[1].search(_fold_polish_ascii("wizyta Lecha Kaczyńskiego"))
+    assert walesa[1].search(_fold_polish_ascii("prezydentura Lecha Wałęsy"))

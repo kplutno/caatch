@@ -85,16 +85,25 @@ docker build -t caatch-frontend:$TAG \
   --build-arg NEXT_PUBLIC_IMAGE_TAG=$TAG \
   ./frontend
 
-# Build pipelines worker image
-echo "Building pipelines image..."
-docker build -t caatch-pipelines:$TAG ./pipelines
+# Build pipelines worker image (skipped in CI integration jobs unless CI_FULL_STACK=true,
+# since pipelines are verified in their own dedicated CI job and Kind runners have ~7 GiB RAM).
+BUILD_PIPELINES=true
+if [ -n "${CI:-}" ] && [ "${CI_FULL_STACK:-false}" != "true" ]; then
+  BUILD_PIPELINES=false
+fi
+if [ "$BUILD_PIPELINES" = true ]; then
+  echo "Building pipelines image..."
+  docker build -t caatch-pipelines:$TAG ./pipelines
+fi
 
 # Load images into Kind cluster (dev environment)
 if [ "$ENV" = "dev" ] && command -v kind >/dev/null 2>&1; then
   echo "Loading new images into Kind cluster 'desktop'..."
   kind load docker-image caatch-backend:$TAG --name desktop
   kind load docker-image caatch-frontend:$TAG --name desktop
-  kind load docker-image caatch-pipelines:$TAG --name desktop
+  if [ "$BUILD_PIPELINES" = true ]; then
+    kind load docker-image caatch-pipelines:$TAG --name desktop
+  fi
 fi
 
 # Deploy Helm chart (automatically include gitignored local secret overrides if present)
@@ -112,6 +121,15 @@ if [ -n "${BOOTSTRAP_ADMIN_EMAIL:-}" ]; then
 fi
 if [ -n "${BOOTSTRAP_ADMIN_PASSWORD:-}" ]; then
   HELM_EXTRA_ARGS+=(--set "backend.auth.bootstrapAdminPassword=$BOOTSTRAP_ADMIN_PASSWORD")
+fi
+if [ -n "${CI:-}" ] && [ "${CI_FULL_STACK:-false}" != "true" ]; then
+  echo "CI mode detected: disabling ELK, Ollama, and CronJob pipelines to fit cleanly in Kind runner RAM..."
+  HELM_EXTRA_ARGS+=(
+    --set "observability.enabled=false"
+    --set "observability.elk.enabled=false"
+    --set "ollama.enabled=false"
+    --set "pipelines.enabled=false"
+  )
 fi
 
 echo "Deploying Helm chart with values from $VALUES_FILE..."

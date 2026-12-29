@@ -529,7 +529,10 @@ describe('PersonDetailPage', () => {
       expect(screen.getByText('October 2025')).toBeInTheDocument();
       expect(
         screen.getByRole('link', { name: /EU Defence Summit in Brussels/i })
-      ).toHaveAttribute('href', '/event?id=ev-hist-1&from_person=p-1');
+      ).toHaveAttribute(
+        'href',
+        '/event?id=ev-hist-1&from_person=p-1&from_tab=timeline'
+      );
     });
 
     // Connections API should NOT be called while on the Historical timeline tab

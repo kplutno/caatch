@@ -134,13 +134,13 @@ jobs:
         run: |
           kubectl wait pod -l app=cockroach \
             --for=condition=ready \
-            --timeout=120s
+            --timeout=240s
           kubectl wait deployment/caatch-backend \
             --for=condition=available \
-            --timeout=120s
+            --timeout=240s
           kubectl wait deployment/caatch-frontend \
             --for=condition=available \
-            --timeout=120s
+            --timeout=240s
 
       - name: Set up Python for Integration
         uses: actions/setup-python@v5
@@ -176,7 +176,7 @@ jobs:
           echo "Polling backend health endpoint..."
           BACKEND_READY=0
           for i in $(seq 1 45); do
-            if curl -sf http://localhost:8000/api/health > /dev/null; then
+            if curl -sf http://127.0.0.1:8000/api/health > /dev/null; then
               echo "Backend is ready."
               BACKEND_READY=1
               break
@@ -193,22 +193,38 @@ jobs:
             exit 1
           fi
 
-          echo "Polling frontend..."
+          echo "Polling frontend health endpoint..."
+          FRONTEND_READY=0
           for i in $(seq 1 30); do
-            if curl -sf http://localhost:3000 > /dev/null; then
+            if curl -sf http://127.0.0.1:3000/api/health > /dev/null; then
               echo "Frontend is ready."
+              FRONTEND_READY=1
               break
             fi
             sleep 1
           done
 
+          if [ "$FRONTEND_READY" -ne 1 ]; then
+            echo "Frontend did not become ready in time."
+            cat /tmp/pf-frontend.log || true
+            kubectl get pods -o wide
+            kubectl logs deployment/caatch-frontend --tail=50 || true
+            exit 1
+          fi
+
           echo "Reading ephemeral K8s credentials for integration tests..."
           ADMIN_PW=$(kubectl get secret caatch-secrets -o jsonpath='{.data.bootstrap-admin-password}' | base64 -d)
+          if [ -z "$ADMIN_PW" ]; then
+            echo "bootstrap-admin-password missing in caatch-secrets!"
+            exit 1
+          fi
           echo "::add-mask::$ADMIN_PW"
 
+          INTEGRATION_BASE_URL="http://127.0.0.1:8000" \
+          INTEGRATION_FRONTEND_URL="http://127.0.0.1:3000" \
           INTEGRATION_ADMIN_EMAIL="admin@caatch.app" \
           INTEGRATION_ADMIN_PASSWORD="$ADMIN_PW" \
-          pytest tests/integration/ -v
+          pytest tests/integration/ -v --tb=short
 
       - name: Dump Kubernetes debug info on failure
         if: failure()
@@ -221,6 +237,8 @@ jobs:
           kubectl get events --sort-by='.metadata.creationTimestamp' | tail -n 50 || true
           echo "=== Backend Logs ==="
           kubectl logs deployment/caatch-backend --tail=100 || true
+          echo "=== Frontend Logs ==="
+          kubectl logs deployment/caatch-frontend --tail=100 || true
           echo "=== Backend Init Container Logs ==="
           kubectl logs deployment/caatch-backend -c wait-for-db --tail=100 || true
           echo "=== Cockroach Logs ==="

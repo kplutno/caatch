@@ -75,7 +75,291 @@ ALL_HISTORY_SOURCES: tuple[str, ...] = (
     "sejm",
     "wiki-portal",
     "gdelt1",
+    "relink",
 )
+
+# Unambiguous single-surname triggers ONLY for `country_code='PL'` historical events
+# (deliberately excludes shared surnames like Kaczyński, Duda, Miller, Nowak, Kowalski).
+_UNAMBIGUOUS_PL_LEADER_SURNAMES: dict[str, str] = {
+    "tusk": "donald tusk",
+    "morawieck": "mateusz morawiecki",
+    "sikorsk": "radosław sikorski",
+    "komorowsk": "bronisław komorowski",
+    "kwasniewsk": "aleksander kwaśniewski",
+    "kwaśniewsk": "aleksander kwaśniewski",
+    "wales": "lech wałęsa",
+    "wałęs": "lech wałęsa",
+    "szydl": "beata szydło",
+    "szydł": "beata szydło",
+    "kopacz": "ewa kopacz",
+    "trzaskowsk": "rafał trzaskowski",
+    "nawrock": "karol nawrocki",
+    "holowni": "szymon hołownia",
+    "hołowni": "szymon hołownia",
+    "ziobr": "zbigniew ziobro",
+    "blaszczak": "mariusz błaszczak",
+    "błaszczak": "mariusz błaszczak",
+    "mentzen": "sławomir mentzen",
+    "buzek": "jerzy buzek",
+    "buzk": "jerzy buzek",
+    "balcerowicz": "leszek balcerowicz",
+    "cimoszewicz": "włodzimierz cimoszewicz",
+    "marcinkiewicz": "kazimierz marcinkiewicz",
+    "mazowieck": "tadeusz mazowiecki",
+    "suchock": "hanna suchocka",
+    "oleks": "józef oleksy",
+    "schetyn": "grzegorz schetyna",
+}
+
+_PL_FIRST_SUFFIXES: tuple[str, ...] = ("ek", "er", "el", "eł", "a", "y", "i")
+_PL_LAST_SUFFIXES: tuple[str, ...] = (
+    "dzki",
+    "cki",
+    "ski",
+    "dzka",
+    "cka",
+    "ska",
+    "ek",
+    "a",
+    "o",
+    "e",
+    "y",
+    "i",
+)
+
+
+_PL_FOLD_TABLE = str.maketrans(
+    "ąćęłńóśźżĄĆĘŁŃÓŚŹŻ",
+    "acelnoszzacelnoszz",
+)
+
+
+def _fold_polish_ascii(text: str) -> str:
+    """Fold Polish diacritics to lowercase ASCII while keeping word boundaries intact."""
+    return text.translate(_PL_FOLD_TABLE).lower()
+
+
+def _pl_stem(token: str, suffixes: tuple[str, ...], min_stem: int) -> str:
+    low = _fold_polish_ascii(token.strip())
+    for suf in suffixes:
+        if low.endswith(suf) and len(low) - len(suf) >= min_stem:
+            return low[: -len(suf)]
+    return low
+
+
+def build_polish_inflected_name_pattern(
+    full_name: str,
+) -> tuple[str, re.Pattern[str]] | None:
+    """Build a fast (prefilter_stem, compiled_regex) matching Polish grammatical inflections.
+
+    Matches against `_fold_polish_ascii(text)`:
+    - `"Donald Tusk"` matches `"Donald Tusk"`, `"Donalda Tuska"`, `"Donaldem Tuskiem"`;
+    - `"Jarosław Kaczyński"` matches `"Jarosława Kaczyńskiego"`, `"Jarosławowi Kaczyńskiemu"`.
+    """
+    parts = [p for p in re.split(r"\s+", _fold_polish_ascii(full_name.strip())) if p]
+    if len(parts) < 2:
+        return None
+    first_raw, last_raw = parts[0], parts[-1]
+    if len(first_raw) < 3 or len(last_raw) < 4:
+        return None
+    first_stem = _pl_stem(first_raw, _PL_FIRST_SUFFIXES, min_stem=3)
+    last_stem = _pl_stem(last_raw, _PL_LAST_SUFFIXES, min_stem=4)
+    if len(first_stem) < 3 or len(last_stem) < 4:
+        return None
+    pat = re.compile(
+        r"(?<!\w)"
+        + re.escape(first_stem)
+        + r"[a-z]{0,5}\s+"
+        + re.escape(last_stem)
+        + r"[a-z]{0,6}(?!\w)",
+    )
+    return last_stem[:4], pat
+
+
+def _normalize_dsn(database_url: str) -> str:
+    return (
+        database_url.replace("cockroachdb+asyncpg://", "postgresql://")
+        .replace("postgresql+asyncpg://", "postgresql://")
+        .replace("cockroachdb://", "postgresql://")
+    )
+
+
+async def relink_polish_historical_events_sql(
+    database_url: str,
+    *,
+    pl_people: dict[str, str],
+) -> int:
+    """Backfill missing `ATTENDED` links on Polish historical events using Polish declension stems."""
+    if not pl_people:
+        return 0
+    dsn = _normalize_dsn(database_url)
+
+    # Index inflected regexes by 4-char surname stem for sub-second matching over 10k+ events
+    by_stem: dict[str, list[tuple[str, re.Pattern[str]]]] = {}
+    for norm_name, pid in pl_people.items():
+        built = build_polish_inflected_name_pattern(norm_name)
+        if built is None:
+            continue
+        stem4, pat = built
+        by_stem.setdefault(stem4, []).append((pid, pat))
+
+    # Resolve unambiguous single-surname triggers to their real UUIDs in DB
+    leader_patterns: list[tuple[str, str, re.Pattern[str]]] = []
+    seen_leader_stems: set[tuple[str, str]] = set()
+    for stem, canonical_norm in _UNAMBIGUOUS_PL_LEADER_SURNAMES.items():
+        folded_stem = _fold_polish_ascii(stem)
+        leader_pid = pl_people.get(normalize_entity_name(canonical_norm))
+        if leader_pid and (folded_stem, leader_pid) not in seen_leader_stems:
+            seen_leader_stems.add((folded_stem, leader_pid))
+            leader_patterns.append(
+                (
+                    folded_stem,
+                    leader_pid,
+                    re.compile(
+                        r"(?<!\w)" + re.escape(folded_stem) + r"[a-z]{0,6}(?!\w)",
+                    ),
+                )
+            )
+
+    conn = await asyncpg.connect(dsn, timeout=10.0, command_timeout=90.0)
+    try:
+        rows = await conn.fetch(
+            """
+            SELECT id, name, description, occurred_at, ended_at
+            FROM entity
+            WHERE type = 'event'
+              AND parent_event_id IS NULL
+              AND (
+                  country_code = 'PL'
+                  OR external_id LIKE 'whpl:%'
+                  OR external_id LIKE 'gd1pl:%'
+              )
+              AND occurred_at IS NOT NULL
+            """
+        )
+        if not rows:
+            return 0
+
+        existing_rows = await conn.fetch(
+            """
+            SELECT c.source_id, c.target_id
+            FROM connection c
+            JOIN entity e ON e.id = c.target_id
+            WHERE c.source_type = 'person'
+              AND c.target_type = 'event'
+              AND c.label = 'ATTENDED'
+              AND (
+                  e.country_code = 'PL'
+                  OR e.external_id LIKE 'whpl:%'
+                  OR e.external_id LIKE 'gd1pl:%'
+              )
+            """
+        )
+        existing_pairs: set[tuple[str, str]] = {
+            (str(r["source_id"]), str(r["target_id"])) for r in existing_rows
+        }
+
+        to_insert: list[
+            tuple[
+                uuid.UUID,
+                uuid.UUID,
+                uuid.UUID,
+                str,
+                str,
+                datetime | None,
+                str,
+                str,
+                datetime | None,
+                datetime | None,
+                str,
+                float,
+                float,
+                float,
+            ]
+        ] = []
+        seen_new: set[tuple[str, str]] = set()
+        word_re = re.compile(r"[a-z]{4,}")
+
+        for r in rows:
+            ev_id = str(r["id"])
+            text_blob = f"{r['name'] or ''} {r['description'] or ''}".strip()
+            if not text_blob:
+                continue
+            low_blob = _fold_polish_ascii(text_blob)
+            matched_pids: set[str] = set()
+
+            # 1. Exact Polish inflected First+Last matching via 4-char stem prefilter
+            seen_stems = {m.group(0)[:4] for m in word_re.finditer(low_blob)}
+            for st4 in seen_stems:
+                cands = by_stem.get(st4)
+                if not cands:
+                    continue
+                for pid, pat in cands:
+                    if pid not in matched_pids and pat.search(low_blob):
+                        matched_pids.add(pid)
+
+            # 2. Unambiguous single-surname triggers for Polish national leaders
+            for stem, pid, lpat in leader_patterns:
+                if (
+                    pid not in matched_pids
+                    and stem in low_blob
+                    and lpat.search(low_blob)
+                ):
+                    matched_pids.add(pid)
+
+            if not matched_pids:
+                continue
+
+            ev_dt: datetime | None = r["occurred_at"]
+            end_dt: datetime | None = r["ended_at"]
+            for pid in matched_pids:
+                pair = (pid, ev_id)
+                if pair in existing_pairs or pair in seen_new:
+                    continue
+                seen_new.add(pair)
+                cid = connection_uuid(pid, ev_id, "ATTENDED", ev_dt, end_dt)
+                to_insert.append(
+                    (
+                        uuid.UUID(cid),
+                        uuid.UUID(pid),
+                        uuid.UUID(ev_id),
+                        "person",
+                        "event",
+                        ev_dt,
+                        "ATTENDED",
+                        "Mentioned in Polish historical record",
+                        ev_dt,
+                        end_dt,
+                        "ingested",
+                        0.5,
+                        0.75,
+                        0.0,
+                    )
+                )
+
+        inserted = 0
+        for off in range(0, len(to_insert), 400):
+            batch = to_insert[off : off + 400]
+            await conn.executemany(
+                """
+                INSERT INTO connection (
+                    id, source_id, target_id, source_type, target_type,
+                    effective_at, label, description, start_time, end_time,
+                    origin, freshness, weight, smart_rank_score
+                ) VALUES (
+                    $1, $2, $3, $4, $5,
+                    $6, $7, $8, $9, $10,
+                    $11, $12, $13, $14
+                )
+                ON CONFLICT (id) DO NOTHING
+                """,
+                batch,
+            )
+            inserted += len(batch)
+        return inserted
+    finally:
+        await conn.close()
+
 
 _EN_MONTHS: dict[str, int] = {
     "january": 1,
@@ -992,14 +1276,10 @@ async def _load_db_known_entities(
     database_url: str,
 ) -> tuple[dict[tuple[str, str], str], dict[str, str]]:
     """Load existing `(entity_type, norm_name) -> uuid` and Polish person lookup from CockroachDB."""
-    dsn = (
-        database_url.replace("cockroachdb+asyncpg://", "postgresql://")
-        .replace("postgresql+asyncpg://", "postgresql://")
-        .replace("cockroachdb://", "postgresql://")
-    )
+    dsn = _normalize_dsn(database_url)
     known: dict[tuple[str, str], str] = {}
     pl_people: dict[str, str] = {}
-    conn = await asyncpg.connect(dsn)
+    conn = await asyncpg.connect(dsn, timeout=10.0, command_timeout=90.0)
     try:
         rows = await conn.fetch(
             """
@@ -1437,6 +1717,29 @@ async def run_poland_history_backfill(
                             "events": gdelt1_events_loaded,
                         },
                     )
+
+        # ── 6. Polish Declension & Leader Surname Relinking on Historical Events ──
+        if (
+            target_db
+            and database_url
+            and ("relink" in active_sources or "wiki-pl" in active_sources)
+        ):
+            t_st = time.perf_counter()
+            with pipeline_log_context("poland_history", stage="relink_polish_events"):
+                relinked = await relink_polish_historical_events_sql(
+                    database_url, pl_people=pl_people
+                )
+                total_conns += relinked
+                _logger.info(
+                    "Polish declension relinker added %d historical person->event connections",
+                    relinked,
+                )
+                emit_pipeline_stage_log(
+                    "poland_history",
+                    "relink_polish_events",
+                    duration_ms=(time.perf_counter() - t_st) * 1000.0,
+                    stats={"connections_added": relinked},
+                )
 
     duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return PolandHistoryStats(

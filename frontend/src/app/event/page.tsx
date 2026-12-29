@@ -40,6 +40,8 @@ function EventDetailContent() {
   const searchParams = useSearchParams();
   const eventId = searchParams.get('id')?.trim() || '';
   const fromPersonId = searchParams.get('from_person')?.trim() || '';
+  const fromTab = searchParams.get('from_tab')?.trim() || '';
+  const fromGranularity = searchParams.get('from_granularity')?.trim() || '';
   const pageRaw = Number.parseInt(searchParams.get('page') || '1', 10);
   const currentPage = Number.isFinite(pageRaw) && pageRaw >= 1 ? pageRaw : 1;
 
@@ -218,10 +220,22 @@ function EventDetailContent() {
     router.replace(`/event?${params.toString()}`, { scroll: false });
   };
 
-  const backHref = fromPersonId
-    ? `/person?id=${encodeURIComponent(fromPersonId)}`
-    : '/';
-  const backLabel = fromPersonId ? 'Back to Person' : 'People';
+  const backHref = (() => {
+    if (!fromPersonId) return '/';
+    const p = new URLSearchParams({ id: fromPersonId });
+    if (fromTab === 'timeline') {
+      p.set('tab', 'timeline');
+      if (fromGranularity === 'daily' || fromGranularity === 'weekly') {
+        p.set('granularity', fromGranularity);
+      }
+    }
+    return `/person?${p.toString()}`;
+  })();
+  const backLabel = fromPersonId
+    ? fromTab === 'timeline'
+      ? 'Back to Historical'
+      : 'Back to Person'
+    : 'People';
 
   const eventDateSpan = event
     ? formatDateSpan(event.occurred_at, event.ended_at, false)

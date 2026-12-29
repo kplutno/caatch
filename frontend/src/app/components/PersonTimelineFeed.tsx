@@ -314,7 +314,7 @@ export function PersonTimelineFeed({
                   ]
                     .filter(Boolean)
                     .join(' · ');
-                  const eventHref = `/event?id=${encodeURIComponent(ev.id)}&from_person=${encodeURIComponent(personId)}`;
+                  const eventHref = `/event?id=${encodeURIComponent(ev.id)}&from_person=${encodeURIComponent(personId)}&from_tab=timeline${granularity !== 'monthly' ? `&from_granularity=${encodeURIComponent(granularity)}` : ''}`;
 
                   return (
                     <li key={ev.id}>
