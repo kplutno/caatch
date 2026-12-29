@@ -103,17 +103,20 @@ describe('EventDetailPage', () => {
       screen.getByRole('link', { name: /back to person/i })
     ).toHaveAttribute('href', '/person?id=p-1');
 
-    // Mentions section shows publication title, publisher, dates, and external URL
-    const mentionLink = screen.getByRole('link', {
+    // Entire mention tile is wrapped in a clickable link with concise publisher + date meta
+    const mentionTileLink = screen.getByRole('link', {
       name: /eu leaders agree on defense package in brussels/i,
     });
-    expect(mentionLink).toHaveAttribute(
+    expect(mentionTileLink).toHaveAttribute(
       'href',
       'https://reuters.com/world/eu-defense-package'
     );
-    expect(screen.getByText('Reuters')).toBeInTheDocument();
-    expect(screen.getByText(/published oct 20, 2025/i)).toBeInTheDocument();
-    expect(screen.getByText(/updated oct 21, 2025/i)).toBeInTheDocument();
+    expect(mentionTileLink).toHaveAttribute('target', '_blank');
+    expect(mentionTileLink).toHaveTextContent('Reuters · Oct 20, 2025');
+    // Extra noisy description / updated labels are hidden to keep tiles simple
+    expect(
+      screen.queryByText('Summary of the summit communiqué.')
+    ).not.toBeInTheDocument();
     expect(screen.getByText('18 mentions')).toBeInTheDocument();
 
     // Pagination advances to ?page=2 while keeping from_person

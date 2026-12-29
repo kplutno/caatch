@@ -38,6 +38,9 @@ from caatch_ingestion.transform import TransformedDataset
 GDELT_LASTUPDATE_URL = "http://data.gdeltproject.org/gdeltv2/lastupdate.txt"
 GDELT_BASE_URL = "http://data.gdeltproject.org/gdeltv2"
 
+_EUROPE_FIPS: list[str] = [c.fips for c in COUNTRIES if c.continent == "EUROPE"]
+_EUROPE_ISO3: list[str] = [c.iso3 for c in COUNTRIES if c.continent == "EUROPE"]
+
 _TIMESTAMP_RE = re.compile(r"(\d{14})\.export\.CSV\.zip")
 _PAGE_TITLE_RE = re.compile(
     r"<PAGE_TITLE>(.*?)</PAGE_TITLE>", re.IGNORECASE | re.DOTALL
@@ -710,6 +713,90 @@ def generate_slice_timestamps_for_window(
     return slices
 
 
+def _filter_and_balance_gdelt_events(
+    df: pl.DataFrame,
+    gdelt_cfg: GdeltSourceConfig,
+    resolved_filter: ResolvedFilter,
+    *,
+    cap: int,
+) -> pl.DataFrame:
+    """Filter GDELT export rows by scope & mentions with optional European priority balancing."""
+    is_eu_expr = (
+        pl.col("geo_fips").is_in(_EUROPE_FIPS)
+        | pl.col("actor1_country").is_in(_EUROPE_ISO3)
+        | pl.col("actor2_country").is_in(_EUROPE_ISO3)
+    )
+    mentions_col = pl.col("num_mentions").fill_null(0)
+    if gdelt_cfg.europe_min_mentions is not None:
+        mentions_ok = (is_eu_expr & (mentions_col >= gdelt_cfg.europe_min_mentions)) | (
+            ~is_eu_expr & (mentions_col >= gdelt_cfg.min_mentions)
+        )
+    else:
+        mentions_ok = mentions_col >= gdelt_cfg.min_mentions
+
+    filtered = df.filter(
+        pl.col("source_url").is_not_null()
+        & pl.col("source_url").str.starts_with("http")
+        & mentions_ok
+    )
+    if not resolved_filter.is_worldwide:
+        fips_list = list(resolved_filter.country_fips)
+        iso3_list = list(resolved_filter.country_iso3)
+        filtered = filtered.filter(
+            pl.col("geo_fips").is_in(fips_list)
+            | pl.col("actor1_country").is_in(iso3_list)
+            | pl.col("actor2_country").is_in(iso3_list)
+        )
+
+    if filtered.height == 0:
+        return filtered
+
+    # Deduplicate by source_url, preferring European stories when EU priority is configured
+    prioritize_eu = (
+        gdelt_cfg.europe_min_mentions is not None or gdelt_cfg.max_us_share is not None
+    )
+    if prioritize_eu:
+        filtered = (
+            filtered.with_columns(is_eu_expr.cast(pl.Int8).alias("_eu_prio"))
+            .sort(["_eu_prio", "num_mentions", "dateadded"], descending=True)
+            .unique(subset=["source_url"], keep="first")
+            .sort(["_eu_prio", "num_mentions", "dateadded"], descending=True)
+            .drop("_eu_prio")
+        )
+    else:
+        filtered = (
+            filtered.sort(["num_mentions", "dateadded"], descending=True)
+            .unique(subset=["source_url"], keep="first")
+            .sort(["num_mentions", "dateadded"], descending=True)
+        )
+
+    # Cap US share relative to actual non-US volume so Europe always leads on every slice
+    has_non_us_scope = resolved_filter.is_worldwide or any(
+        cc != "US" for cc in resolved_filter.country_iso2
+    )
+    if gdelt_cfg.max_us_share is not None and has_non_us_scope and cap > 0:
+        us_mask = pl.col("geo_fips") == "US"
+        non_us_df = filtered.filter(~us_mask.fill_null(False))
+        us_df = filtered.filter(us_mask.fill_null(False))
+        share = gdelt_cfg.max_us_share
+        non_us_take = non_us_df.head(cap)
+        if share <= 0.0:
+            us_cap = 0
+        elif share >= 1.0:
+            us_cap = cap
+        elif non_us_take.height > 0:
+            rel_cap = int(non_us_take.height * share / (1.0 - share))
+            us_cap = min(int(cap * share), max(1, rel_cap))
+        else:
+            us_cap = min(10, int(cap * share))
+        remaining = max(0, cap - non_us_take.height)
+        us_take = us_df.head(min(us_cap, remaining))
+        parts = [p for p in (non_us_take, us_take) if p.height > 0]
+        return pl.concat(parts, how="vertical_relaxed") if parts else filtered.head(0)
+
+    return filtered.head(cap)
+
+
 class GdeltClient:
     """Async client for GDELT 2.0 15-minute Events and GKG feeds with backoff retries."""
 
@@ -788,12 +875,21 @@ class GdeltClient:
         known_by_name: dict[tuple[str, str], str] | None = None,
         fetched_at: datetime | None = None,
     ) -> tuple[TransformedDataset, int]:
-        """Fetch and transform a single 15-min GDELT slice for low-RAM streaming."""
+        """Fetch and transform a single 15-min GDELT slice (English + optional Translingual)."""
         now = fetched_at or datetime.now(UTC)
-        raw_export = await self._download_bytes(
-            f"{self._base_url}/{slice_ts}.export.CSV.zip"
+        export_urls = [f"{self._base_url}/{slice_ts}.export.CSV.zip"]
+        if gdelt_cfg.include_translation:
+            export_urls.append(
+                f"{self._base_url}/{slice_ts}.translation.export.CSV.zip"
+            )
+        raw_exports = await asyncio.gather(
+            *(self._download_bytes(u) for u in export_urls)
         )
-        if not raw_export:
+        parsed_frames = [
+            parse_gdelt_export_csv(raw) for raw in raw_exports if raw is not None
+        ]
+        parsed_frames = [f for f in parsed_frames if f.height > 0]
+        if not parsed_frames:
             return (
                 TransformedDataset(
                     entities=empty_frame(ENTITY_SCHEMA),
@@ -804,37 +900,13 @@ class GdeltClient:
                 0,
             )
 
-        df = parse_gdelt_export_csv(raw_export)
-        if df.height == 0:
-            return (
-                TransformedDataset(
-                    entities=empty_frame(ENTITY_SCHEMA),
-                    connections=empty_frame(CONNECTION_SCHEMA),
-                    sources=empty_frame(SOURCE_SCHEMA),
-                    catalog=empty_frame(CATALOG_SCHEMA),
-                ),
-                0,
-            )
-
-        df = df.with_columns(pl.lit(slice_ts).alias("slice_ts"))
-        filtered = df.filter(
-            pl.col("source_url").is_not_null()
-            & pl.col("source_url").str.starts_with("http")
-            & (pl.col("num_mentions").fill_null(0) >= gdelt_cfg.min_mentions)
-        )
-        if not resolved_filter.is_worldwide:
-            fips_list = list(resolved_filter.country_fips)
-            iso3_list = list(resolved_filter.country_iso3)
-            filtered = filtered.filter(
-                pl.col("geo_fips").is_in(fips_list)
-                | pl.col("actor1_country").is_in(iso3_list)
-                | pl.col("actor2_country").is_in(iso3_list)
-            )
-
-        filtered = (
-            filtered.sort(["num_mentions", "dateadded"], descending=True)
-            .unique(subset=["source_url"], keep="first")
-            .head(gdelt_cfg.max_events)
+        df = (
+            pl.concat(parsed_frames, how="vertical_relaxed")
+            if len(parsed_frames) > 1
+            else parsed_frames[0]
+        ).with_columns(pl.lit(slice_ts).alias("slice_ts"))
+        filtered = _filter_and_balance_gdelt_events(
+            df, gdelt_cfg, resolved_filter, cap=gdelt_cfg.max_events
         )
 
         selected_rows: list[dict[str, object]] = []
@@ -867,11 +939,15 @@ class GdeltClient:
 
         gkg_by_url: dict[str, dict[str, str]] = {}
         if gdelt_cfg.include_gkg_entities and urls:
-            raw_gkg = await self._download_bytes(
-                f"{self._base_url}/{slice_ts}.gkg.csv.zip"
+            gkg_urls = [f"{self._base_url}/{slice_ts}.gkg.csv.zip"]
+            if gdelt_cfg.include_translation:
+                gkg_urls.append(f"{self._base_url}/{slice_ts}.translation.gkg.csv.zip")
+            raw_gkgs = await asyncio.gather(
+                *(self._download_bytes(u) for u in gkg_urls)
             )
-            if raw_gkg:
-                gkg_by_url = parse_gdelt_gkg_csv(raw_gkg, urls)
+            for raw_gkg in raw_gkgs:
+                if raw_gkg:
+                    gkg_by_url.update(parse_gdelt_gkg_csv(raw_gkg, urls))
 
         ds = transform_gdelt_rows(
             selected_rows,
@@ -937,12 +1013,24 @@ class GdeltClient:
 
         async def _fetch_export(ts: str) -> tuple[str, pl.DataFrame]:
             async with sem:
-                raw = await self._download_bytes(
-                    f"{self._base_url}/{ts}.export.CSV.zip"
+                urls_to_get = [f"{self._base_url}/{ts}.export.CSV.zip"]
+                if gdelt_cfg.include_translation:
+                    urls_to_get.append(
+                        f"{self._base_url}/{ts}.translation.export.CSV.zip"
+                    )
+                raws = await asyncio.gather(
+                    *(self._download_bytes(u) for u in urls_to_get)
                 )
-                if not raw:
+                sub_frames = [parse_gdelt_export_csv(r) for r in raws if r is not None]
+                sub_frames = [f for f in sub_frames if f.height > 0]
+                if not sub_frames:
                     return ts, pl.DataFrame()
-                return ts, parse_gdelt_export_csv(raw)
+                merged = (
+                    pl.concat(sub_frames, how="vertical_relaxed")
+                    if len(sub_frames) > 1
+                    else sub_frames[0]
+                )
+                return ts, merged
 
         export_results = await asyncio.gather(
             *(_fetch_export(ts) for ts in slice_ts_list)
@@ -963,32 +1051,14 @@ class GdeltClient:
                 matched_events=0,
             )
 
-        # Combine export slices and filter natively in Polars
+        # Combine export slices and filter natively in Polars with European priority
         frames: list[pl.DataFrame] = []
         for ts, df in non_empty_slices:
             frames.append(df.with_columns(pl.lit(ts).alias("slice_ts")))
         combined = pl.concat(frames, how="vertical_relaxed")
 
-        filtered = combined.filter(
-            pl.col("source_url").is_not_null()
-            & pl.col("source_url").str.starts_with("http")
-            & (pl.col("num_mentions").fill_null(0) >= gdelt_cfg.min_mentions)
-        )
-
-        if not resolved_filter.is_worldwide:
-            fips_list = list(resolved_filter.country_fips)
-            iso3_list = list(resolved_filter.country_iso3)
-            filtered = filtered.filter(
-                pl.col("geo_fips").is_in(fips_list)
-                | pl.col("actor1_country").is_in(iso3_list)
-                | pl.col("actor2_country").is_in(iso3_list)
-            )
-
-        # Sort by mentions descending and deduplicate per source_url so each news story is one event
-        filtered = (
-            filtered.sort(["num_mentions", "dateadded"], descending=True)
-            .unique(subset=["source_url"], keep="first")
-            .head(gdelt_cfg.max_events * 2)
+        filtered = _filter_and_balance_gdelt_events(
+            combined, gdelt_cfg, resolved_filter, cap=gdelt_cfg.max_events * 2
         )
 
         # Apply fine-grained region/city filters if configured
@@ -1013,18 +1083,25 @@ class GdeltClient:
             if len(selected_rows) >= gdelt_cfg.max_events:
                 break
 
-        # Fetch matching GKG slices for headlines, people, and organizations
+        # Fetch matching GKG slices (English + optional Translingual) for headlines, people, and orgs
         gkg_by_url: dict[str, dict[str, str]] = {}
         if gdelt_cfg.include_gkg_entities and urls_by_slice:
 
             async def _fetch_gkg(ts: str, urls: set[str]) -> dict[str, dict[str, str]]:
                 async with sem:
-                    raw = await self._download_bytes(
-                        f"{self._base_url}/{ts}.gkg.csv.zip"
+                    gkg_urls = [f"{self._base_url}/{ts}.gkg.csv.zip"]
+                    if gdelt_cfg.include_translation:
+                        gkg_urls.append(
+                            f"{self._base_url}/{ts}.translation.gkg.csv.zip"
+                        )
+                    raws = await asyncio.gather(
+                        *(self._download_bytes(u) for u in gkg_urls)
                     )
-                    if not raw:
-                        return {}
-                    return parse_gdelt_gkg_csv(raw, urls)
+                    merged_gkg: dict[str, dict[str, str]] = {}
+                    for raw in raws:
+                        if raw:
+                            merged_gkg.update(parse_gdelt_gkg_csv(raw, urls))
+                    return merged_gkg
 
             gkg_parts = await asyncio.gather(
                 *(_fetch_gkg(ts, urls) for ts, urls in urls_by_slice.items())

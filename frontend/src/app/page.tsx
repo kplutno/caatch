@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { MagnifyingGlassIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import { FeedPerson, PaginatedPeopleResponse } from './types';
-import { API_URL, formatDateSpan, formatFullDate } from './lib/format';
+import { API_URL, formatEventDateSpan, formatFullDate } from './lib/format';
 import {
   AuthUser,
   fetchCurrentUser,
@@ -358,7 +358,7 @@ function PeopleFeedContent() {
                         className="pt-0.5 space-y-1 border-t border-[#F3F2EE]"
                       >
                         {pastEvents.map((conn) => {
-                          const dateLabel = formatDateSpan(
+                          const dateLabel = formatEventDateSpan(
                             conn.start_time || conn.counterpart_occurred_at,
                             conn.end_time || conn.counterpart_ended_at,
                             conn.is_ongoing

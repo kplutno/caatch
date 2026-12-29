@@ -93,6 +93,9 @@ export interface EventDetail {
   country_name?: string | null;
   region?: string | null;
   city?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  place_kind?: string | null;
   occurred_at?: string | null;
   ended_at?: string | null;
   published_at?: string | null;
@@ -100,5 +103,10 @@ export interface EventDetail {
   external_id?: string | null;
   is_fictional?: boolean;
   origin?: string;
+  media_leaning?: string | null;
+  media_reliability?: number | null;
+  connection_count?: number;
   sources?: SourceLink[];
 }
+
+export type EntityDetail = EventDetail;

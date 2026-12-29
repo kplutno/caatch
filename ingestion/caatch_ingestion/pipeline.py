@@ -393,6 +393,7 @@ async def run_ingest(
                 known_by_name=known_by_name,
                 max_items_per_feed=seed_config.publications.max_items_per_feed,
                 fetched_at=datetime.now(UTC),
+                create_events=True,
             )
             if (
                 rss_ds.entities.height > 0

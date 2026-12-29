@@ -28,6 +28,9 @@ class GdeltSourceConfig(BaseModel):
     max_slices: int = Field(default=16, ge=1, le=200)
     max_events: int = Field(default=500, ge=1, le=10000)
     min_mentions: int = Field(default=2, ge=1)
+    europe_min_mentions: int | None = Field(default=None, ge=1)
+    max_us_share: float | None = Field(default=None, ge=0.0, le=1.0)
+    include_translation: bool = False
     include_gkg_entities: bool = True
     max_people_per_event: int = Field(default=5, ge=0, le=20)
     max_orgs_per_event: int = Field(default=3, ge=0, le=20)

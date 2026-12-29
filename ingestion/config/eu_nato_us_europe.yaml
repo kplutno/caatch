@@ -11,8 +11,9 @@ name: eu-nato-us-europe
 description: >
   Filter-driven recent political & public events across Poland, the EU, NATO,
   the United States, and Europe combining verified Wikidata leaders, Wikipedia
-  summaries, Sejm RP proceedings, GDELT 2.0 15-minute feeds, and 22 multi-spectrum
-  Polish/EU/US RSS newsrooms with article link extraction.
+  summaries, Sejm RP proceedings, GDELT 2.0 English + Translingual 15-minute feeds
+  (Europe-first priority), and 80+ multi-spectrum Polish, European, EU institutional,
+  and transatlantic RSS newsrooms with article link extraction.
 
 filter:
   scopes:
@@ -102,8 +103,11 @@ gdelt:
   enabled: true
   lookback_hours: 24.0
   max_slices: 32
-  max_events: 800
-  min_mentions: 2
+  max_events: 1200
+  min_mentions: 3
+  europe_min_mentions: 1
+  max_us_share: 0.20
+  include_translation: true
   include_gkg_entities: true
   max_people_per_event: 5
   max_orgs_per_event: 3
@@ -115,33 +119,100 @@ sejm:
 
 publications:
   enabled: true
-  max_items_per_feed: 50
+  max_items_per_feed: 60
   rss_feeds:
-    # Poland — full ideological spectrum (Center, Center-Left, Left, Center-Right, Right)
+    # Poland — comprehensive full-spectrum coverage (Center, Center-Left, Left, Center-Right, Right)
     - https://notesfrompoland.com/feed/
     - https://tvn24.pl/najnowsze.xml
+    - https://tvn24.pl/polska.xml
+    - https://tvn24.pl/swiat.xml
+    - https://tvn24.pl/biznes.xml
     - https://www.rmf24.pl/fakty/polska/feed
+    - https://www.rmf24.pl/fakty/swiat/feed
+    - https://www.rmf24.pl/feed
     - https://www.polsatnews.pl/rss/polska.xml
+    - https://www.polsatnews.pl/rss/swiat.xml
     - https://wydarzenia.interia.pl/feed
     - https://www.rp.pl/rss_main
     - https://wiadomosci.onet.pl/.feed
+    - https://wyborcza.pl/pub/rss/najnowsze_wyborcza.xml
+    - https://www.tvp.info/tvp.info/rss+xml.php
+    - https://wiadomosci.wp.pl/rss.xml
+    - https://www.wprost.pl/rss/kraj
+    - https://www.wprost.pl/rss/swiat
+    - https://www.bankier.pl/rss/wiadomosci.xml
+    - https://businessinsider.com.pl/.feed
+    - https://www.money.pl/rss/rss.xml
     - https://oko.press/feed
-    - https://wpolityce.pl/rss
     - https://dorzeczy.pl/feed
     # Official European Union institutional feeds
     - https://www.europarl.europa.eu/rss/doc/top-stories/en.xml
     - https://www.consilium.europa.eu/en/rss/pressreleases.ashx
     - https://ec.europa.eu/commission/presscorner/api/rss?language=en
-    # Pan-European & Transatlantic newsrooms (Left / Center / Right)
+    # Pan-European & Transatlantic newsrooms
     - https://www.euractiv.com/feed/
-    - https://www.politico.eu/feed/
-    - https://feeds.bbci.co.uk/news/world/europe/rss.xml
-    - https://feeds.bbci.co.uk/news/world/us_and_canada/rss.xml
+    - https://euobserver.com/rss
+    - https://www.europeaninterest.eu/feed/
     - https://www.euronews.com/rss?level=theme&name=news
     - https://rss.dw.com/xml/rss-en-eu
     - https://www.france24.com/en/europe/rss
+    - https://feeds.bbci.co.uk/news/world/europe/rss.xml
     - https://www.theguardian.com/world/europe-news/rss
+    - https://feeds.bbci.co.uk/news/world/us_and_canada/rss.xml
     - https://rss.nytimes.com/services/xml/rss/nyt/Europe.xml
+    # Germany
+    - https://www.tagesschau.de/infoservices/alle-meldungen-100~rss2.xml
+    - https://www.spiegel.de/politik/index.rss
+    - https://www.spiegel.de/ausland/index.rss
+    - https://newsfeed.zeit.de/politik/index
+    - https://www.faz.net/rss/aktuell/politik/
+    - https://rss.dw.com/xml/rss-de-all
+    # France
+    - https://www.lemonde.fr/rss/une.xml
+    - https://www.lemonde.fr/politique/rss_full.xml
+    - https://www.lemonde.fr/europe/rss_full.xml
+    - https://www.lefigaro.fr/rss/figaro_politique.xml
+    - https://www.lefigaro.fr/rss/figaro_international.xml
+    - https://www.francetvinfo.fr/politique.rss
+    # Italy
+    - https://www.ansa.it/sito/notizie/politica/politica_rss.xml
+    - https://www.ansa.it/sito/notizie/mondo/mondo_rss.xml
+    - https://www.ansa.it/english/news/english_nr_rss.xml
+    - https://www.repubblica.it/rss/politica/rss2.0.xml
+    - https://xml2.corriereobjects.it/rss/politica.xml
+    # Spain
+    - https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/section/espana/portada
+    - https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/section/internacional/portada
+    - https://feeds.elpais.com/mrss-s/pages/ep/site/english.elpais.com/portada
+    - https://e00-elmundo.uecdn.es/elmundo/rss/espana.xml
+    - https://e00-elmundo.uecdn.es/elmundo/rss/internacional.xml
+    # Benelux, Nordics, Baltics & Ireland
+    - https://feeds.nos.nl/nosnieuwspolitiek
+    - https://feeds.nos.nl/nosnieuwsbuitenland
+    - https://www.vrt.be/vrtnws/en.rss.articles.xml
+    - https://www.lrt.lt/en/news-in-english?rss
+    - https://news.err.ee/rss
+    - https://eng.lsm.lv/rss/
+    - https://www.svt.se/nyheter/rss.xml
+    - https://www.dr.dk/nyheder/service/feeds/politik
+    - https://feeds.yle.fi/uutiset/v1/recent.rss?publisherIds=YLE_NEWS
+    - https://feeds.yle.fi/uutiset/v1/recent.rss?publisherIds=YLE_UUTISET
+    - https://www.nrk.no/toppsaker.rss
+    - https://www.rte.ie/feeds/rss/?index=/news/europe/
+    # Central, Eastern & Southern Europe (Austria, Switzerland, Czechia, Slovakia, Hungary, Romania, Portugal, Ukraine)
+    - https://www.derstandard.at/rss
+    - https://www.srf.ch/news/bnf/rss/1646
+    - https://www.nzz.ch/recent.rss
+    - https://ct24.ceskatelevize.cz/rss/hlavni-zpravy
+    - https://dennikn.sk/feed
+    - https://domov.sme.sk/rss
+    - https://telex.hu/rss
+    - https://hungarytoday.hu/feed/
+    - https://www.digi24.ro/rss
+    - https://www.romania-insider.com/feed
+    - https://observador.pt/feed/
+    - https://www.ukrinform.net/rss/block-lastnews
+    - https://www.pravda.com.ua/eng/rss/
 
 # Exchangeable 3-tier article link extraction (Tier 0/1 deterministic always active;
 # swap `llm.provider` to gemini | openai | anthropic | ollama to enable Tier 2 LLM)

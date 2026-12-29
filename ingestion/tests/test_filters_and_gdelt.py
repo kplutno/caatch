@@ -367,3 +367,79 @@ def test_gdelt_rejects_multilingual_countries_and_folds_polish_l() -> None:
     assert not is_non_human_wikipedia_extract(
         "Donald Franciszek Tusk (born 22 April 1957) is a Polish politician who has served as Prime Minister."
     )
+
+
+def test_gdelt_europe_priority_and_us_share_cap() -> None:
+    import polars as pl
+
+    from caatch_ingestion.sources.gdelt import _filter_and_balance_gdelt_events
+
+    rows = []
+    # 20 high-mention US events
+    for i in range(20):
+        rows.append(
+            {
+                "event_id": f"us-{i}",
+                "sqldate": "20261229",
+                "actor1_name": "UNITED STATES",
+                "actor1_country": "USA",
+                "actor2_name": "SENATE",
+                "actor2_country": "USA",
+                "event_root_code": "04",
+                "num_mentions": 15 - (i % 5),
+                "geo_fullname": "Washington, District of Columbia, United States",
+                "geo_fips": "US",
+                "geo_lat": 38.9,
+                "geo_lon": -77.0,
+                "dateadded": "20261229090000",
+                "source_url": f"https://usnews.example/story-{i}",
+            }
+        )
+    # 8 European events with only 1 mention each (below US min_mentions=3)
+    for idx, (fips, iso3, url) in enumerate(
+        [
+            ("PL", "POL", "https://tvn24.pl/story-1"),
+            ("PL", "POL", "https://rmf24.pl/story-2"),
+            ("GM", "DEU", "https://tagesschau.de/story-3"),
+            ("FR", "FRA", "https://lemonde.fr/story-4"),
+            ("IT", "ITA", "https://ansa.it/story-5"),
+            ("SP", "ESP", "https://elpais.com/story-6"),
+            ("NL", "NLD", "https://nos.nl/story-7"),
+            ("SW", "SWE", "https://svt.se/story-8"),
+        ]
+    ):
+        rows.append(
+            {
+                "event_id": f"eu-{idx}",
+                "sqldate": "20261229",
+                "actor1_name": "LEADER",
+                "actor1_country": iso3,
+                "actor2_name": "PARLIAMENT",
+                "actor2_country": iso3,
+                "event_root_code": "04",
+                "num_mentions": 1,
+                "geo_fullname": f"Capital, {fips}",
+                "geo_fips": fips,
+                "geo_lat": 50.0,
+                "geo_lon": 15.0,
+                "dateadded": "20261229090000",
+                "source_url": url,
+            }
+        )
+
+    df = pl.DataFrame(rows)
+    resolved = IngestionFilterConfig(scopes=["EU", "US", "EUROPE"]).resolve()
+    cfg = GdeltSourceConfig(
+        enabled=True,
+        max_events=100,
+        min_mentions=3,
+        europe_min_mentions=1,
+        max_us_share=0.20,
+        include_translation=True,
+    )
+    balanced = _filter_and_balance_gdelt_events(df, cfg, resolved, cap=100)
+    eu_count = balanced.filter(pl.col("geo_fips") != "US").height
+    us_count = balanced.filter(pl.col("geo_fips") == "US").height
+    # All 8 European events kept (even with 1 mention), US capped to 20% (2 rows)
+    assert eu_count == 8
+    assert us_count == 2

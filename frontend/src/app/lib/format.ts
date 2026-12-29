@@ -81,11 +81,80 @@ export function formatDateSpan(
   return null;
 }
 
+function isSameLocalDay(a: Date, b: Date): boolean {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+function hasExplicitTime(iso?: string | null): boolean {
+  if (!iso) return false;
+  const match = /T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(iso);
+  if (!match) return false;
+  return (
+    Number(match[1]) !== 0 ||
+    Number(match[2]) !== 0 ||
+    Number(match[3] || 0) !== 0
+  );
+}
+
+function parseTimestampAsUtcIfNaive(iso?: string | null): Date | null {
+  if (!iso) return null;
+  const trimmed = iso.trim();
+  const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed);
+  if (!hasZone && hasExplicitTime(trimmed)) {
+    return parseDate(`${trimmed}Z`);
+  }
+  return parseDate(trimmed);
+}
+
+export function formatEventDateSpan(
+  startIso?: string | null,
+  endIso?: string | null,
+  isOngoing?: boolean,
+  now: Date = new Date()
+): string | null {
+  const start = parseTimestampAsUtcIfNaive(startIso);
+  const end = parseTimestampAsUtcIfNaive(endIso);
+  if (!start) {
+    return formatDateSpan(startIso, endIso, isOngoing);
+  }
+  const singleDayToday =
+    !isOngoing &&
+    isSameLocalDay(start, now) &&
+    (!end || isSameLocalDay(end, now));
+  if (singleDayToday && hasExplicitTime(startIso)) {
+    const timeStr = start.toLocaleTimeString('en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+    return `Today, ${timeStr}`;
+  }
+  return formatDateSpan(startIso, endIso, isOngoing);
+}
+
 export function formatRelationLabel(
   label: string,
   counterpartType?: string
 ): string {
-  if (counterpartType === 'publication' || label === 'MENTIONS') {
+  switch (counterpartType) {
+    case 'person':
+      return 'Person';
+    case 'event':
+      return 'Event';
+    case 'publication':
+      return 'Publication';
+    case 'organization':
+      return 'Organization';
+    case 'place':
+      return 'Place';
+    default:
+      break;
+  }
+  if (label === 'MENTIONS') {
     return 'Publication';
   }
   switch (label) {
@@ -97,6 +166,32 @@ export function formatRelationLabel(
       return 'Place';
     default:
       return label;
+  }
+}
+
+export function getEntityDetailHref(
+  entityType: string | undefined,
+  entityId: string,
+  fromPersonId?: string
+): string | null {
+  if (!entityType || !entityId) return null;
+  const encodedId = encodeURIComponent(entityId);
+  const fromSuffix = fromPersonId
+    ? `&from_person=${encodeURIComponent(fromPersonId)}`
+    : '';
+  switch (entityType) {
+    case 'person':
+      return `/person?id=${encodedId}`;
+    case 'event':
+      return `/event?id=${encodedId}${fromSuffix}`;
+    case 'publication':
+      return `/publication?id=${encodedId}${fromSuffix}`;
+    case 'organization':
+      return `/organization?id=${encodedId}${fromSuffix}`;
+    case 'place':
+      return `/place?id=${encodedId}${fromSuffix}`;
+    default:
+      return null;
   }
 }
 

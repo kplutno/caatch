@@ -8,7 +8,8 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.api._entity_crud import (
     create_typed_entity,
     delete_typed_entity,
-    get_typed_entity,
+    get_typed_entity_detail,
+    list_entity_connections_paginated,
     list_typed_entities,
     update_typed_entity,
 )
@@ -16,6 +17,7 @@ from app.database import get_session
 from app.models.entity import EntityType
 from app.models.organization import OrganizationCreate, OrganizationRead
 from app.models.pagination import PaginatedResponse
+from app.models.person import WeightedConnectionRead
 
 router = APIRouter(prefix="/api/organizations", tags=["organizations"])
 
@@ -61,10 +63,44 @@ async def read_organizations(
 
 @router.get("/{organization_id}", response_model=OrganizationRead)
 async def read_organization(
-    organization_id: uuid.UUID, session: Annotated[AsyncSession, Depends(get_session)]
+    organization_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    include_sources: Annotated[
+        bool, Query(description="Include clickable provenance source links")
+    ] = False,
 ):
-    return await get_typed_entity(
-        session, EntityType.organization, organization_id, "Organization"
+    return await get_typed_entity_detail(
+        session,
+        EntityType.organization,
+        organization_id,
+        OrganizationRead,
+        "Organization",
+        include_sources=include_sources,
+    )
+
+
+@router.get(
+    "/{organization_id}/connections",
+    response_model=PaginatedResponse[WeightedConnectionRead],
+)
+async def read_organization_connections(
+    organization_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    entity_type: EntityType | None = None,
+    include_sources: bool = False,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+):
+    """Return SQL-paginated linked entities for an organization."""
+    return await list_entity_connections_paginated(
+        session,
+        EntityType.organization,
+        organization_id,
+        "Organization",
+        counterpart_type=entity_type,
+        include_sources=include_sources,
+        page=page,
+        page_size=page_size,
     )
 
 

@@ -573,6 +573,7 @@ async def run_stream_cycle(
                 max_items_per_feed=cfg.publications.max_items_per_feed,
                 retry_policy=policy,
                 fetched_at=datetime.now(UTC),
+                create_events=True,
             )
             if rss_ds.entities.height > 0 or rss_ds.connections.height > 0:
                 rss_metrics = await retry_async(

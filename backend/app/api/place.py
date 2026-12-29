@@ -8,13 +8,15 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.api._entity_crud import (
     create_typed_entity,
     delete_typed_entity,
-    get_typed_entity,
+    get_typed_entity_detail,
+    list_entity_connections_paginated,
     list_typed_entities,
     update_typed_entity,
 )
 from app.database import get_session
 from app.models.entity import EntityType
 from app.models.pagination import PaginatedResponse
+from app.models.person import WeightedConnectionRead
 from app.models.place import PlaceCreate, PlaceRead
 
 router = APIRouter(prefix="/api/places", tags=["places"])
@@ -60,9 +62,45 @@ async def read_places(
 
 @router.get("/{place_id}", response_model=PlaceRead)
 async def read_place(
-    place_id: uuid.UUID, session: Annotated[AsyncSession, Depends(get_session)]
+    place_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    include_sources: Annotated[
+        bool, Query(description="Include clickable provenance source links")
+    ] = False,
 ):
-    return await get_typed_entity(session, EntityType.place, place_id, "Place")
+    return await get_typed_entity_detail(
+        session,
+        EntityType.place,
+        place_id,
+        PlaceRead,
+        "Place",
+        include_sources=include_sources,
+    )
+
+
+@router.get(
+    "/{place_id}/connections",
+    response_model=PaginatedResponse[WeightedConnectionRead],
+)
+async def read_place_connections(
+    place_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    entity_type: EntityType | None = None,
+    include_sources: bool = False,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+):
+    """Return SQL-paginated linked entities for a place."""
+    return await list_entity_connections_paginated(
+        session,
+        EntityType.place,
+        place_id,
+        "Place",
+        counterpart_type=entity_type,
+        include_sources=include_sources,
+        page=page,
+        page_size=page_size,
+    )
 
 
 @router.put("/{place_id}", response_model=PlaceRead)

@@ -13,6 +13,8 @@ import uuid
 
 import pytest
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 BASE = "http://localhost:8000"
 ADMIN_EMAIL = os.getenv("INTEGRATION_ADMIN_EMAIL", "admin@caatch.app")
@@ -20,11 +22,20 @@ ADMIN_PASSWORD = os.getenv("INTEGRATION_ADMIN_PASSWORD", "CaatchAdmin2026")
 TEST_PASSWORD = "IntegrationPass2026"
 
 
+def _retry_session() -> requests.Session:
+    """Create a fresh isolated Session with connection-retry resilience for port-forward."""
+    sess = requests.Session()
+    retry = Retry(connect=5, read=3, backoff_factor=0.4, allowed_methods=False)
+    sess.mount("http://", HTTPAdapter(max_retries=retry))
+    sess.mount("https://", HTTPAdapter(max_retries=retry))
+    return sess
+
+
 @pytest.fixture(scope="module")
 def admin_headers() -> dict[str, str]:
     """Authenticate as the dev bootstrap administrator and return Bearer auth headers."""
     # Use a dedicated session so cookies don't leak into unauthenticated tests.
-    with requests.Session() as sess:
+    with _retry_session() as sess:
         resp = sess.post(
             f"{BASE}/api/auth/login",
             json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD},
@@ -39,7 +50,7 @@ def admin_headers() -> dict[str, str]:
 
 class TestUsers:
     def test_unauthenticated_users_access_returns_401(self):
-        with requests.Session() as anon:
+        with _retry_session() as anon:
             resp = anon.get(f"{BASE}/api/users", timeout=10)
             assert resp.status_code == 401
 

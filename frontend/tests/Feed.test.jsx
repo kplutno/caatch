@@ -286,4 +286,91 @@ describe('catch PeopleFeedPage', () => {
 
     expect(mockPush).toHaveBeenCalledWith('/event?id=ev-1&from_person=p-1');
   });
+
+  it('shows time for events happening today and only the date for older events', async () => {
+    const now = new Date();
+    const todayEventDate = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate(),
+      9,
+      15,
+      0
+    );
+    const todayIso = todayEventDate.toISOString();
+    const expectedTodayTime = todayEventDate.toLocaleTimeString('en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url) => {
+        if (String(url).includes('/api/auth/me')) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ user: null, csrf_token: null }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              items: [
+                {
+                  id: 'p-today',
+                  name: 'Donald Tusk',
+                  type: 'person',
+                  description: 'Prime Minister of Poland.',
+                  connection_count: 2,
+                  relevance_score: 5.0,
+                  top_connections: [
+                    {
+                      id: 'c-today',
+                      label: 'ATTENDED',
+                      counterpart_id: 'ev-today',
+                      counterpart_name: 'Morning Cabinet Briefing',
+                      counterpart_type: 'event',
+                      counterpart_occurred_at: todayIso,
+                      freshness: 1.0,
+                      weight: 1.5,
+                      is_ongoing: false,
+                    },
+                    {
+                      id: 'c-older',
+                      label: 'ATTENDED',
+                      counterpart_id: 'ev-older',
+                      counterpart_name: 'Earlier EU Summit',
+                      counterpart_type: 'event',
+                      counterpart_occurred_at: '2025-10-20T14:30:00',
+                      freshness: 0.7,
+                      weight: 1.0,
+                      is_ongoing: false,
+                    },
+                  ],
+                  sources: [],
+                },
+              ],
+              total: 1,
+              page: 1,
+              page_size: 30,
+              total_pages: 1,
+            }),
+        });
+      })
+    );
+
+    render(<PeopleFeedPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Morning Cabinet Briefing')).toBeInTheDocument();
+    });
+
+    expect(
+      screen.getByText(`Today, ${expectedTodayTime}`)
+    ).toBeInTheDocument();
+    expect(screen.getByText('Oct 20, 2025')).toBeInTheDocument();
+    expect(screen.queryByText(/14:30/)).not.toBeInTheDocument();
+  });
 });

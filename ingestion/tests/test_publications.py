@@ -101,3 +101,85 @@ async def test_rss_feed_parsing_and_known_entity_mention_linking() -> None:
     assert ds.entities["url"][0] == "https://bbc.com/news/europe-12345"
     target_ids = set(ds.connections["target_id"].to_list())
     assert {tusk_id, eu_id} <= target_ids
+
+
+@pytest.mark.asyncio
+async def test_rss_multilingual_surname_matching_and_event_promotion() -> None:
+    pl_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <title>TVN24 Polska</title>
+      <item>
+        <title>Tusk i Sikorski rozmawiali z Zełenskim o bezpieczeństwie</title>
+        <link>https://tvn24.pl/polska/tusk-sikorski-zelenski-st999</link>
+        <description>Premier odniósł się także do stanowiska Kaczyńskiego.</description>
+        <pubDate>Tue, 29 Dec 2026 09:00:00 GMT</pubDate>
+      </item>
+    </channel></rss>"""
+
+    de_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <title>Tagesschau</title>
+      <item>
+        <title>Merz trifft Meloni und warnt mit Selenskyj vor Russland</title>
+        <link>https://www.tagesschau.de/ausland/europa/merz-meloni-100.html</link>
+        <description>Europäische Gipfelgespräche in Berlin.</description>
+        <pubDate>Tue, 29 Dec 2026 09:30:00 GMT</pubDate>
+      </item>
+    </channel></rss>"""
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if "tvn24.pl" in str(request.url):
+            return httpx.Response(200, text=pl_xml)
+        return httpx.Response(200, text=de_xml)
+
+    tusk_id = "22222222-2222-2222-2222-222222222222"
+    sikorski_id = "33333333-3333-3333-3333-333333333333"
+    kaczynski_id = "44444444-4444-4444-4444-444444444444"
+    zelensky_id = "55555555-5555-5555-5555-555555555555"
+    merz_id = "66666666-6666-6666-6666-666666666666"
+    meloni_id = "77777777-7777-7777-7777-777777777777"
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        ds = await fetch_rss_publications(
+            [
+                "https://tvn24.pl/polska.xml",
+                "https://www.tagesschau.de/infoservices/alle-meldungen-100~rss2.xml",
+            ],
+            fetch_config=FetchConfig(),
+            known_by_name={
+                ("person", "donald tusk"): tusk_id,
+                ("person", "radosław sikorski"): sikorski_id,
+                ("person", "jarosław kaczyński"): kaczynski_id,
+                ("person", "volodymyr zelenskyy"): zelensky_id,
+                ("person", "friedrich merz"): merz_id,
+                ("person", "giorgia meloni"): meloni_id,
+            },
+            http_client=client,
+            fetched_at=datetime(2026, 12, 29, 10, 0, tzinfo=UTC),
+            create_events=True,
+        )
+
+    # 2 publications + 2 promoted events
+    pubs = ds.entities.filter(ds.entities["entity_type"] == "publication")
+    events = ds.entities.filter(ds.entities["entity_type"] == "event")
+    assert pubs.height == 2
+    assert events.height == 2
+    assert set(events["country_code"].to_list()) == {"PL", "DE"}
+    assert set(pubs["publisher"].to_list()) == {"TVN24", "Tagesschau"}
+
+    # Every matched person has an ATTENDED edge to the promoted RSS event
+    attended = ds.connections.filter(ds.connections["label"] == "ATTENDED")
+    attended_people = set(attended["source_id"].to_list())
+    assert attended_people == {
+        tusk_id,
+        sikorski_id,
+        kaczynski_id,
+        zelensky_id,
+        merz_id,
+        meloni_id,
+    }
+
+    # Each publication MENTIONS its promoted event
+    mentions = ds.connections.filter(ds.connections["label"] == "MENTIONS")
+    event_ids = set(events["id"].to_list())
+    assert event_ids <= set(mentions["target_id"].to_list())

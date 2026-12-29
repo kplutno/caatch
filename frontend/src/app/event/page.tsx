@@ -5,7 +5,6 @@ import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
   ArrowLeftIcon,
-  ArrowUpRightIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
 } from '@heroicons/react/24/outline';
@@ -373,60 +372,42 @@ function EventDetailContent() {
                 fallbackSources.length === 0 ? null : mentions.length > 0 ? (
                 <ol className="rounded-lg border border-[#E5E3DD] bg-white divide-y divide-[#EFECE6] overflow-hidden shadow-[0_1px_2px_rgba(20,20,19,0.03)]">
                   {mentions.map((mention) => {
-                    const publishedDate = formatFullDate(
+                    const mentionDate = formatFullDate(
                       mention.counterpart_published_at ||
                         mention.counterpart_occurred_at
                     );
-                    const updatedDate = formatFullDate(
-                      mention.counterpart_source_updated_at
+                    const mentionUrl =
+                      mention.counterpart_url || mention.sources?.[0]?.url;
+                    const meta = [mention.counterpart_publisher, mentionDate]
+                      .filter(Boolean)
+                      .join(' · ');
+
+                    const content = (
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="text-[13.5px] font-semibold text-[#141413] group-hover:text-[#E54D2E] leading-snug transition-colors">
+                          {mention.counterpart_name}
+                        </div>
+                        {meta && (
+                          <div className="text-[11px] tabular-nums text-[#8A8780] leading-4">
+                            {meta}
+                          </div>
+                        )}
+                      </div>
                     );
 
                     return (
-                      <li key={mention.id} className="px-4 py-3.5 space-y-1.5">
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
-                            {mention.counterpart_url ? (
-                              <a
-                                href={mention.counterpart_url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 text-[13.5px] font-semibold text-[#141413] hover:text-[#E54D2E] leading-5 transition-colors"
-                              >
-                                <span>{mention.counterpart_name}</span>
-                                <ArrowUpRightIcon className="w-3 h-3 text-[#8A8780] shrink-0" />
-                              </a>
-                            ) : (
-                              <h3 className="text-[13.5px] font-semibold text-[#141413] leading-5">
-                                {mention.counterpart_name}
-                              </h3>
-                            )}
-                            {mention.counterpart_publisher && (
-                              <span className="text-[11px] font-medium text-[#8A8780] leading-5 shrink-0">
-                                {mention.counterpart_publisher}
-                              </span>
-                            )}
-                          </div>
-
-                          {(publishedDate || updatedDate) && (
-                            <div className="flex flex-col items-end gap-0.5 shrink-0">
-                              {publishedDate && (
-                                <span className="text-[11px] tabular-nums text-[#6B6965] leading-5">
-                                  Published {publishedDate}
-                                </span>
-                              )}
-                              {updatedDate && (
-                                <span className="text-[10px] tabular-nums text-[#8A8780] leading-4">
-                                  Updated {updatedDate}
-                                </span>
-                              )}
-                            </div>
-                          )}
-                        </div>
-
-                        {mention.counterpart_description && (
-                          <p className="text-[13px] text-[#5E5C57] leading-relaxed line-clamp-2">
-                            {mention.counterpart_description}
-                          </p>
+                      <li key={mention.id}>
+                        {mentionUrl ? (
+                          <a
+                            href={mentionUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="group block px-4 py-3 hover:bg-[#FAF9F7] focus:outline-none focus:bg-[#FAF9F7] transition-colors cursor-pointer"
+                          >
+                            {content}
+                          </a>
+                        ) : (
+                          <div className="px-4 py-3">{content}</div>
                         )}
                       </li>
                     );
@@ -436,42 +417,33 @@ function EventDetailContent() {
                 <ol className="rounded-lg border border-[#E5E3DD] bg-white divide-y divide-[#EFECE6] overflow-hidden shadow-[0_1px_2px_rgba(20,20,19,0.03)]">
                   {fallbackSources.map((src) => {
                     const pubDate = formatFullDate(src.published_at);
-                    const updDate = formatFullDate(src.source_updated_at);
+                    const sourceLabel = formatSourceLabel(
+                      src.source_name,
+                      src.title
+                    );
+                    const meta = [sourceLabel, pubDate]
+                      .filter(Boolean)
+                      .join(' · ');
+
                     return (
-                      <li key={src.id} className="px-4 py-3.5 space-y-1">
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
-                            <a
-                              href={src.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 text-[13.5px] font-semibold text-[#141413] hover:text-[#E54D2E] leading-5 transition-colors"
-                            >
-                              <span>
-                                {src.title ||
-                                  formatSourceLabel(src.source_name, src.title)}
-                              </span>
-                              <ArrowUpRightIcon className="w-3 h-3 text-[#8A8780] shrink-0" />
-                            </a>
-                            <span className="text-[11px] font-medium text-[#8A8780] leading-5 shrink-0">
-                              {formatSourceLabel(src.source_name, src.title)}
-                            </span>
-                          </div>
-                          {(pubDate || updDate) && (
-                            <div className="flex flex-col items-end gap-0.5 shrink-0">
-                              {pubDate && (
-                                <span className="text-[11px] tabular-nums text-[#6B6965] leading-5">
-                                  Published {pubDate}
-                                </span>
-                              )}
-                              {updDate && (
-                                <span className="text-[10px] tabular-nums text-[#8A8780] leading-4">
-                                  Updated {updDate}
-                                </span>
-                              )}
+                      <li key={src.id}>
+                        <a
+                          href={src.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="group block px-4 py-3 hover:bg-[#FAF9F7] focus:outline-none focus:bg-[#FAF9F7] transition-colors cursor-pointer"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="text-[13.5px] font-semibold text-[#141413] group-hover:text-[#E54D2E] leading-snug transition-colors">
+                              {src.title || sourceLabel}
                             </div>
-                          )}
-                        </div>
+                            {meta && (
+                              <div className="text-[11px] tabular-nums text-[#8A8780] leading-4">
+                                {meta}
+                              </div>
+                            )}
+                          </div>
+                        </a>
                       </li>
                     );
                   })}

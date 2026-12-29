@@ -105,32 +105,6 @@ jobs:
             --for=condition=available \
             --timeout=120s
 
-      - name: Start port-forwarding and wait for backend
-        run: |
-          nohup kubectl port-forward svc/caatch-backend  8000:8000 --address 0.0.0.0 > /tmp/pf-backend.log  2>&1 &
-          nohup kubectl port-forward svc/caatch-frontend 3000:3000 --address 0.0.0.0 > /tmp/pf-frontend.log 2>&1 &
-
-          # Give the tunnels a moment to establish before polling
-          sleep 3
-
-          echo "Polling backend health endpoint..."
-          for i in $(seq 1 30); do
-            if curl -sf http://localhost:8000/api/health > /dev/null; then
-              echo "Backend is ready."
-              exit 0
-            fi
-            echo "Attempt $i/30 — not ready yet, retrying in 2s..."
-            sleep 2
-          done
-          echo "Backend did not become ready in time."
-          echo "--- port-forward backend log ---"
-          cat /tmp/pf-backend.log || true
-          echo "--- port-forward frontend log ---"
-          cat /tmp/pf-frontend.log || true
-          kubectl describe pods
-          kubectl logs -l app=backend --tail=50
-          exit 1
-
       - name: Set up Python for Integration
         uses: actions/setup-python@v5
         with:
@@ -139,8 +113,59 @@ jobs:
       - name: Install Test Requirements
         run: pip install requests pytest
 
-      - name: Run Integration Tests
-        run: pytest tests/integration/ -v
+      - name: Start port-forwarding and run integration tests
+        run: |
+          # Keep port-forwards alive in the same step as pytest so the runner never
+          # reaps background tunnels between steps, and auto-restart on transient drops.
+          (while true; do
+            kubectl port-forward svc/caatch-backend 8000:8000 --address 127.0.0.1 >> /tmp/pf-backend.log 2>&1 || true
+            sleep 0.5
+          done) </dev/null &
+          PF_BE_PID=$!
+
+          (while true; do
+            kubectl port-forward svc/caatch-frontend 3000:3000 --address 127.0.0.1 >> /tmp/pf-frontend.log 2>&1 || true
+            sleep 0.5
+          done) </dev/null &
+          PF_FE_PID=$!
+
+          cleanup() {
+            kill "$PF_BE_PID" "$PF_FE_PID" 2>/dev/null || true
+            pkill -P "$PF_BE_PID" 2>/dev/null || true
+            pkill -P "$PF_FE_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          echo "Polling backend health endpoint..."
+          BACKEND_READY=0
+          for i in $(seq 1 45); do
+            if curl -sf http://localhost:8000/api/health > /dev/null; then
+              echo "Backend is ready."
+              BACKEND_READY=1
+              break
+            fi
+            echo "Attempt $i/45 — backend not ready yet, retrying in 2s..."
+            sleep 2
+          done
+
+          if [ "$BACKEND_READY" -ne 1 ]; then
+            echo "Backend did not become ready in time."
+            cat /tmp/pf-backend.log || true
+            kubectl get pods -o wide
+            kubectl logs deployment/caatch-backend --tail=50 || true
+            exit 1
+          fi
+
+          echo "Polling frontend..."
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:3000 > /dev/null; then
+              echo "Frontend is ready."
+              break
+            fi
+            sleep 1
+          done
+
+          pytest tests/integration/ -v
 
       - name: Dump Kubernetes debug info on failure
         if: failure()

@@ -17,9 +17,11 @@ import {
 import {
   API_URL,
   formatDateSpan,
+  formatEventDateSpan,
   formatFullDate,
   formatRelationLabel,
   formatSourceLabel,
+  getEntityDetailHref,
 } from '../lib/format';
 
 const CONNECTIONS_PAGE_SIZE = 15;
@@ -384,12 +386,13 @@ function PersonDetailContent() {
               ) : (
                 <ol className="rounded-lg border border-[#E5E3DD] bg-white divide-y divide-[#EFECE6] overflow-hidden shadow-[0_1px_2px_rgba(20,20,19,0.03)]">
                   {connections.map((conn) => {
-                    const isEvent = conn.counterpart_type === 'event';
                     const isPublication =
                       conn.counterpart_type === 'publication';
-                    const eventHref = isEvent
-                      ? `/event?id=${encodeURIComponent(conn.counterpart_id)}${personId ? `&from_person=${encodeURIComponent(personId)}` : ''}`
-                      : null;
+                    const detailHref = getEntityDetailHref(
+                      conn.counterpart_type,
+                      conn.counterpart_id,
+                      personId || undefined
+                    );
                     const publishedDate = formatFullDate(
                       conn.counterpart_published_at
                     );
@@ -399,28 +402,34 @@ function PersonDetailContent() {
                     const range = isPublication
                       ? publishedDate ||
                         formatFullDate(conn.counterpart_occurred_at)
-                      : formatDateSpan(
-                          conn.start_time || conn.counterpart_occurred_at,
-                          conn.end_time || conn.counterpart_ended_at,
-                          conn.is_ongoing
-                        );
+                      : conn.counterpart_type === 'event'
+                        ? formatEventDateSpan(
+                            conn.start_time || conn.counterpart_occurred_at,
+                            conn.end_time || conn.counterpart_ended_at,
+                            conn.is_ongoing
+                          )
+                        : formatDateSpan(
+                            conn.start_time || conn.counterpart_occurred_at,
+                            conn.end_time || conn.counterpart_ended_at,
+                            conn.is_ongoing
+                          );
 
                     return (
                       <li
                         key={conn.id}
                         onClick={
-                          eventHref
+                          detailHref
                             ? (e) => {
                                 const target = e.target as HTMLElement | null;
                                 if (target?.closest('a, button')) {
                                   return;
                                 }
-                                router.push(eventHref);
+                                router.push(detailHref);
                               }
                             : undefined
                         }
                         className={`px-4 py-3.5 space-y-2${
-                          eventHref
+                          detailHref
                             ? ' cursor-pointer hover:bg-[#FAF9F7] transition-colors'
                             : ''
                         }`}
@@ -435,23 +444,13 @@ function PersonDetailContent() {
                                 )}
                               </span>
                             )}
-                            {eventHref ? (
+                            {detailHref ? (
                               <Link
-                                href={eventHref}
+                                href={detailHref}
                                 className="text-[13.5px] font-semibold text-[#141413] hover:text-[#E54D2E] leading-5 transition-colors"
                               >
                                 {conn.counterpart_name}
                               </Link>
-                            ) : conn.counterpart_url ? (
-                              <a
-                                href={conn.counterpart_url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 text-[13.5px] font-semibold text-[#141413] hover:text-[#E54D2E] leading-5 transition-colors"
-                              >
-                                <span>{conn.counterpart_name}</span>
-                                <ArrowUpRightIcon className="w-3 h-3 text-[#8A8780] shrink-0" />
-                              </a>
                             ) : (
                               <h2 className="text-[13.5px] font-semibold text-[#141413] leading-5">
                                 {conn.counterpart_name}
