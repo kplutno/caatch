@@ -30,6 +30,12 @@ from typing import Any, Protocol, runtime_checkable
 
 import httpx
 
+from caatch_ingestion.storyline_i18n import (
+    DEFAULT_STORYLINE_LANGUAGE,
+    LANGUAGE_DISPLAY_NAMES,
+    resolve_storyline_language,
+)
+
 logger = logging.getLogger("caatch_ingestion.storyline_llm")
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
@@ -42,20 +48,27 @@ _NOISE_RE = re.compile(
     re.IGNORECASE,
 )
 
-STORYLINE_SYSTEM_PROMPT = """You are a neutral international newsroom editor.
-Given a cluster of related article headlines (possibly in multiple languages), key people,
-and countries, synthesize ONE artificial Storyline title and ONE concise plain-English summary.
+def build_storyline_system_prompt(target_language: str = DEFAULT_STORYLINE_LANGUAGE) -> str:
+    """Build the system prompt instructing any pluggable LLM to write in `target_language`."""
+    code = resolve_storyline_language(target_language)
+    lang_name = LANGUAGE_DISPLAY_NAMES.get(code, "English")
+    return (
+        "You are a neutral international newsroom editor.\n"
+        "Given a cluster of related article headlines (possibly in multiple languages), key people,\n"
+        f"and countries, synthesize ONE artificial Storyline title and ONE concise plain-{lang_name} summary.\n\n"
+        "Return STRICT JSON only:\n"
+        f'{{"title": "<short neutral {lang_name} headline, 4-9 words, max 72 chars>", '
+        f'"description": "<one factual plain-{lang_name} sentence, max 145 chars>"}}\n\n'
+        "Rules:\n"
+        f"- Write strictly in clear, neutral {lang_name} even when input headlines are in other languages.\n"
+        "- NEVER copy any single source headline verbatim.\n"
+        "- NEVER use clickbait, exclamation marks, outlet names, quotes, or trailing ellipses.\n"
+        "- Name the core countries/subjects and concrete event.\n"
+        "- Keep the description simple, concrete, and strictly 1 sentence.\n"
+    )
 
-Return STRICT JSON only:
-{"title": "<short neutral English headline, 4-9 words, max 72 chars>", "description": "<one factual plain-English sentence, max 145 chars>"}
 
-Rules:
-- Write in clear, neutral English even when input headlines are in Polish, German, Spanish, French, Turkish, etc.
-- NEVER copy any single source headline verbatim.
-- NEVER use clickbait, exclamation marks, outlet names, quotes, or trailing ellipses.
-- Name the core countries/subjects and concrete event (e.g. "US-Cuba Military Strikes", "Russia-Finland Airspace Incursion").
-- Keep the description simple, concrete, and strictly 1 sentence.
-"""
+STORYLINE_SYSTEM_PROMPT = build_storyline_system_prompt(DEFAULT_STORYLINE_LANGUAGE)
 
 
 @dataclass(frozen=True)
@@ -70,6 +83,7 @@ class StorylineNamingInput:
     subevent_count: int = 1
     earliest: datetime | None = None
     latest: datetime | None = None
+    target_language: str = DEFAULT_STORYLINE_LANGUAGE
 
 
 @dataclass(frozen=True)
@@ -87,6 +101,7 @@ class StorylineLLMConfig:
 
     provider: str = "heuristic"
     model: str = "qwen2.5:0.5b"
+    target_language: str = DEFAULT_STORYLINE_LANGUAGE
     api_base: str | None = None
     api_key_env: str | None = None
     model_path: str | None = None
@@ -103,6 +118,9 @@ class StorylineLLMConfig:
         """Build StorylineLLMConfig from `CAATCH_STORYLINE_LLM_*` environment variables."""
         provider = os.getenv("CAATCH_STORYLINE_LLM_PROVIDER", "heuristic").strip().lower()
         model = os.getenv("CAATCH_STORYLINE_LLM_MODEL", "qwen2.5:0.5b").strip()
+        target_language = resolve_storyline_language(
+            os.getenv("CAATCH_STORYLINE_LANGUAGE")
+        )
         api_base = os.getenv("CAATCH_STORYLINE_LLM_API_BASE", "").strip() or None
         api_key_env = os.getenv("CAATCH_STORYLINE_LLM_API_KEY_ENV", "").strip() or None
         model_path = os.getenv("CAATCH_STORYLINE_LLM_MODEL_PATH", "").strip() or None
@@ -125,6 +143,7 @@ class StorylineLLMConfig:
         return cls(
             provider=provider or "heuristic",
             model=model or "qwen2.5:0.5b",
+            target_language=target_language,
             api_base=api_base,
             api_key_env=api_key_env,
             model_path=model_path,
@@ -328,7 +347,10 @@ class OllamaStorylineProvider(_HttpStorylineProviderBase):
                 "num_thread": self._cfg.cpu_threads,
             },
             "messages": [
-                {"role": "system", "content": STORYLINE_SYSTEM_PROMPT},
+                {
+                    "role": "system",
+                    "content": build_storyline_system_prompt(inp.target_language),
+                },
                 {"role": "user", "content": build_storyline_user_prompt(inp)},
             ],
         }
@@ -367,7 +389,10 @@ class OpenAICompatStorylineProvider(_HttpStorylineProviderBase):
             "max_tokens": self._cfg.max_output_tokens,
             "response_format": {"type": "json_object"},
             "messages": [
-                {"role": "system", "content": STORYLINE_SYSTEM_PROMPT},
+                {
+                    "role": "system",
+                    "content": build_storyline_system_prompt(inp.target_language),
+                },
                 {"role": "user", "content": build_storyline_user_prompt(inp)},
             ],
         }

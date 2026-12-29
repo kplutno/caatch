@@ -33,6 +33,7 @@ from caatch_ingestion.embeddings import (
 from caatch_ingestion.ids import connection_uuid, entity_uuid
 from caatch_ingestion.parent_events import (
     build_parent_description,
+    build_storyline_i18n_json,
     classify_event_scope,
     classify_event_size,
     cluster_active_events_to_parents,
@@ -188,6 +189,7 @@ def materialize_processed_to_snapshot(
                 "source_updated_at": r.get("source_updated_at"),
                 "media_leaning": None,
                 "media_reliability": None,
+                "media_hidden": False,
                 "is_fictional": False,
                 "is_journalist": bool(r.get("is_journalist") or False),
                 "is_parent_event": False,
@@ -195,6 +197,7 @@ def materialize_processed_to_snapshot(
                 "event_size": None,
                 "event_scope": None,
                 "subevent_count": 0,
+                "i18n_json": None,
             }
         )
     ent_spec = SNAPSHOT_TABLE_BY_NAME["entity"]
@@ -816,6 +819,7 @@ def run_promote_publications_on_disk(
                     "source_updated_at": r.get("source_updated_at"),
                     "media_leaning": None,
                     "media_reliability": None,
+                    "media_hidden": False,
                     "is_fictional": False,
                     "is_journalist": False,
                     "is_parent_event": False,
@@ -823,6 +827,7 @@ def run_promote_publications_on_disk(
                     "event_size": None,
                     "event_scope": None,
                     "subevent_count": 0,
+                    "i18n_json": None,
                 }
             )
         else:
@@ -1105,6 +1110,7 @@ async def run_precompute_on_disk(
                     top_person_names=top_names,
                     modal_country_code=modal_cc,
                     earliest=earliest,
+                    target_language=llm_cfg.target_language,
                 )
                 desc = build_parent_description(
                     size=p_size,
@@ -1113,6 +1119,7 @@ async def run_precompute_on_disk(
                     country_count=len(countries),
                     top_person_names=top_names,
                     earliest=earliest,
+                    target_language=llm_cfg.target_language,
                 )
                 if (
                     title_provider.is_llm
@@ -1132,12 +1139,26 @@ async def run_precompute_on_disk(
                             subevent_count=len(members),
                             earliest=earliest,
                             latest=latest,
+                            target_language=llm_cfg.target_language,
                         )
                     )
                     if llm_out is not None:
                         title = llm_out.title
                         if llm_out.description:
                             desc = llm_out.description
+
+                i18n_blob = build_storyline_i18n_json(
+                    members,
+                    size=p_size,
+                    scope=p_scope,
+                    country_count=len(countries),
+                    top_person_names=top_names,
+                    modal_country_code=modal_cc,
+                    earliest=earliest,
+                    primary_language=llm_cfg.target_language,
+                    primary_title=title,
+                    primary_description=desc,
+                )
 
                 sid = str(
                     uuid.uuid5(
@@ -1171,6 +1192,7 @@ async def run_precompute_on_disk(
                         "source_updated_at": None,
                         "media_leaning": None,
                         "media_reliability": None,
+                        "media_hidden": False,
                         "is_fictional": False,
                         "is_journalist": False,
                         "is_parent_event": True,
@@ -1178,6 +1200,7 @@ async def run_precompute_on_disk(
                         "event_size": p_size,
                         "event_scope": p_scope,
                         "subevent_count": len(members),
+                        "i18n_json": i18n_blob,
                     }
                 )
                 for m in members:
@@ -1256,20 +1279,40 @@ async def run_precompute_on_disk(
                         raw_ev_t if isinstance(raw_ev_t, datetime) else now
                     )
                     title = synthesize_storyline_title(
-                        members, top_person_names=[pname], earliest=earliest_b
+                        members,
+                        top_person_names=[pname],
+                        earliest=earliest_b,
+                        target_language=llm_cfg.target_language,
+                    )
+                    tier_b_size = classify_event_size(subevent_count=len(members))
+                    single_desc_b = (
+                        str(members[0].get("description") or "")
+                        if len(members) == 1
+                        else None
                     )
                     desc = build_parent_description(
-                        size=classify_event_size(subevent_count=len(members)),
+                        size=tier_b_size,
                         scope="national",
                         subevent_count=len(members),
                         country_count=1,
                         top_person_names=[pname],
-                        single_event_description=(
-                            str(members[0].get("description") or "")
-                            if len(members) == 1
-                            else None
-                        ),
+                        single_event_description=single_desc_b,
                         earliest=earliest_b,
+                        target_language=llm_cfg.target_language,
+                    )
+                    i18n_b = build_storyline_i18n_json(
+                        members,
+                        size=tier_b_size,
+                        scope="national",
+                        country_count=1,
+                        top_person_names=[pname],
+                        modal_country_code=members[0].get("country_code"),
+                        modal_country_name=members[0].get("country_name"),
+                        single_event_description=single_desc_b,
+                        earliest=earliest_b,
+                        primary_language=llm_cfg.target_language,
+                        primary_title=title,
+                        primary_description=desc,
                     )
                     sid = str(
                         uuid.uuid5(
@@ -1303,13 +1346,15 @@ async def run_precompute_on_disk(
                             "source_updated_at": None,
                             "media_leaning": None,
                             "media_reliability": None,
+                            "media_hidden": False,
                             "is_fictional": False,
                             "is_journalist": False,
                             "is_parent_event": True,
                             "parent_event_id": None,
-                            "event_size": classify_event_size(subevent_count=len(members)),
+                            "event_size": tier_b_size,
                             "event_scope": "national",
                             "subevent_count": len(members),
+                            "i18n_json": i18n_b,
                         }
                     )
                     for m in members:

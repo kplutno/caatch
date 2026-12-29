@@ -21,6 +21,7 @@ from caatch_ingestion.disk_pipelines import (
     run_quality_check_on_disk,
     run_refresh_weights_on_disk,
 )
+from caatch_ingestion.duplicate_candidates import discover_duplicate_people_sql
 from caatch_ingestion.extraction import (
     ArticleLinkExtractor,
     ExtractionConfig,
@@ -32,6 +33,7 @@ from caatch_ingestion.extraction import (
 )
 from caatch_ingestion.geo import BUILTIN_SCOPES, COUNTRIES
 from caatch_ingestion.loader import load_parquet_to_database
+from caatch_ingestion.parent_events import normalize_existing_storyline_titles_sql
 from caatch_ingestion.pipeline import run_ingest, run_refresh, run_transform
 from caatch_ingestion.precompute import run_ingestion_precompute
 from caatch_ingestion.retry import RetryPolicy
@@ -796,6 +798,42 @@ def _build_parser() -> argparse.ArgumentParser:
         "prune", help="Delete older snapshot versions keeping the newest N."
     )
     p_snap_prune.add_argument("--keep", type=int, default=10)
+
+    # find-duplicate-people
+    p_dup_people = subparsers.add_parser(
+        "find-duplicate-people",
+        help="Discover potential duplicate Person pairs using pretrained multilingual bio embeddings for /admin review.",
+    )
+    p_dup_people.add_argument(
+        "--database-url",
+        type=str,
+        default=os.getenv(
+            "DATABASE_URL", "cockroachdb+asyncpg://root@localhost:26257/caatch"
+        ),
+    )
+    p_dup_people.add_argument("--max-people", type=int, default=6000)
+    p_dup_people.add_argument("--min-score", type=float, default=0.72)
+    p_dup_people.add_argument("--min-bio-cosine", type=float, default=0.80)
+    p_dup_people.add_argument("--max-candidates", type=int, default=300)
+
+    # normalize-storyline-titles
+    p_norm_sl = subparsers.add_parser(
+        "normalize-storyline-titles",
+        help="Unify active artificial Storyline titles & descriptions into one language (default: en) + i18n_json.",
+    )
+    p_norm_sl.add_argument(
+        "--database-url",
+        type=str,
+        default=os.getenv(
+            "DATABASE_URL", "cockroachdb+asyncpg://root@localhost:26257/caatch"
+        ),
+    )
+    p_norm_sl.add_argument(
+        "--language",
+        type=str,
+        default=os.getenv("CAATCH_STORYLINE_LANGUAGE", "en"),
+        help="Target ISO-639-1 language for primary Storyline titles (default: en).",
+    )
 
     # inspect
     p_inspect = subparsers.add_parser(
@@ -1774,6 +1812,35 @@ def main(argv: list[str] | None = None) -> int:
             removed = prune_snapshots(snapshots_dir, keep_latest=args.keep)
             print(f"Pruned {removed} older snapshot(s), kept latest {args.keep}.")
             return 0
+
+    if args.command == "find-duplicate-people":
+        dstats = asyncio.run(
+            discover_duplicate_people_sql(
+                args.database_url,
+                max_people=args.max_people,
+                min_score=args.min_score,
+                min_bio_cosine=args.min_bio_cosine,
+                max_candidates=args.max_candidates,
+            )
+        )
+        print(f"People loaded        : {dstats.people_loaded:,}")
+        print(f"Bios embedded (ONNX) : {dstats.bios_embedded:,}")
+        print(f"Cached bio vectors   : {dstats.cached_vectors_used:,}")
+        print(f"Pairs evaluated      : {dstats.pairs_evaluated:,}")
+        print(f"Candidates upserted  : {dstats.candidates_upserted:,}")
+        print(f"Duration (ms)        : {dstats.duration_ms}")
+        return 0
+
+    if args.command == "normalize-storyline-titles":
+        nstats = asyncio.run(
+            normalize_existing_storyline_titles_sql(
+                args.database_url,
+                target_language=args.language,
+            )
+        )
+        print(f"Storylines scanned : {nstats['storylines_scanned']:,}")
+        print(f"Storylines updated : {nstats['storylines_updated']:,}")
+        return 0
 
     if args.command == "inspect":
         _print_inspect(store, args.limit)

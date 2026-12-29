@@ -35,6 +35,7 @@ class EntitySimilarity(SQLModel, table=True):
     __tablename__ = "entity_similarity"
     __table_args__ = (
         Index("ix_entity_similarity_source_score", "source_id", "score", "target_id"),
+        Index("ix_entity_similarity_target_id", "target_id"),
     )
 
     source_id: uuid.UUID = SqlField(

@@ -21,6 +21,7 @@ class EntityBase(SQLModel):
     publisher: str | None = Field(default=None, nullable=True)
     media_leaning: str | None = Field(default=None, nullable=True)
     media_reliability: float | None = Field(default=None, nullable=True)
+    media_hidden: bool = Field(default=False)
     country_code: str | None = Field(default=None, nullable=True, max_length=8)
     country_name: str | None = Field(default=None, nullable=True)
     region: str | None = Field(default=None, nullable=True)
@@ -40,6 +41,7 @@ class EntityBase(SQLModel):
     event_size: str | None = Field(default=None, nullable=True, max_length=16)
     event_scope: str | None = Field(default=None, nullable=True, max_length=16)
     subevent_count: int = Field(default=0)
+    i18n_json: str | None = Field(default=None, nullable=True)
 
 
 class EntityCreate(EntityBase):
@@ -68,6 +70,14 @@ class Entity(EntityBase, table=True):
             "id",
         ),
         Index(
+            "ix_entity_type_journ_score_id",
+            "type",
+            "is_journalist",
+            "relevance_score",
+            "connection_count",
+            "id",
+        ),
+        Index(
             "ix_entity_type_country_city",
             "type",
             "country_code",
@@ -89,6 +99,19 @@ class Entity(EntityBase, table=True):
             "type",
             "is_parent_event",
             "occurred_at",
+        ),
+        Index(
+            "ix_entity_person_missing_bio_conn",
+            "type",
+            "connection_count",
+            "relevance_score",
+            "id",
+        ),
+        Index(
+            "ix_entity_pub_media_hidden",
+            "type",
+            "media_hidden",
+            "published_at",
         ),
     )
 

@@ -40,6 +40,13 @@ from caatch_ingestion.embeddings import (
     format_embedding_text,
 )
 from caatch_ingestion.ids import connection_uuid
+from caatch_ingestion.storyline_i18n import (
+    DEFAULT_STORYLINE_LANGUAGE,
+    SUPPORTED_STORYLINE_LOCALES,
+    get_locale_pack,
+    is_likely_english,
+    resolve_storyline_language,
+)
 from caatch_ingestion.storyline_llm import (
     StorylineLLMConfig,
     StorylineNamingInput,
@@ -187,6 +194,45 @@ _COUNTRY_DISPLAY_NAME: dict[str, str] = {
     "PT": "Portugal",
     "GR": "Greece",
     "RO": "Romania",
+    "AL": "Albania",
+    "SI": "Slovenia",
+    "RS": "Serbia",
+    "HR": "Croatia",
+    "BG": "Bulgaria",
+    "LT": "Lithuania",
+    "LV": "Latvia",
+    "EE": "Estonia",
+    "BY": "Belarus",
+    "IS": "Iceland",
+    "LU": "Luxembourg",
+    "MT": "Malta",
+    "CY": "Cyprus",
+    "BA": "Bosnia and Herzegovina",
+    "ME": "Montenegro",
+    "MK": "North Macedonia",
+    "MD": "Moldova",
+    "GE": "Georgia",
+    "AM": "Armenia",
+    "AZ": "Azerbaijan",
+    "XK": "Kosovo",
+    "VA": "Vatican",
+    "MX": "Mexico",
+    "AR": "Argentina",
+    "CO": "Colombia",
+    "CL": "Chile",
+    "VE": "Venezuela",
+    "ZA": "South Africa",
+    "EG": "Egypt",
+    "SA": "Saudi Arabia",
+    "AE": "United Arab Emirates",
+    "KR": "South Korea",
+    "SG": "Singapore",
+    "NZ": "New Zealand",
+    "PK": "Pakistan",
+    "ID": "Indonesia",
+    "SY": "Syria",
+    "LB": "Lebanon",
+    "IQ": "Iraq",
 }
 
 _UPPERCASE_ACRONYMS: frozenset[str] = frozenset(
@@ -506,6 +552,25 @@ _EVENT_THEME_TAXONOMY: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     (
+        "Healthcare & Public Services",
+        (
+            "healthcare",
+            "nurse",
+            "nurses",
+            "pielegniark",
+            "pielegniarki",
+            "szpital",
+            "zdrowi",
+            "nfz",
+            "lekarz",
+            "kranken",
+            "sante",
+            "salud",
+            "nhs",
+            "hospital",
+        ),
+    ),
+    (
         "Public Health & Outbreaks",
         (
             "covid",
@@ -516,9 +581,47 @@ _EVENT_THEME_TAXONOMY: tuple[tuple[str, tuple[str, ...]], ...] = (
             "gripi",
             "outbreak",
             "epidemic",
-            "hospital",
             "public health",
             "who warning",
+        ),
+    ),
+    (
+        "Fire & Emergency Incidents",
+        (
+            "zagorela",
+            "pozar",
+            "firefighters",
+            "incendie",
+            "incendio",
+            "brand",
+            "house fire",
+        ),
+    ),
+    (
+        "Public Opinion & Polls",
+        (
+            "poll",
+            "polls",
+            "survey",
+            "sondaz",
+            "wyrazne dane",
+            "umfrage",
+            "sondage",
+            "encuesta",
+            "approval rating",
+        ),
+    ),
+    (
+        "Local Governance",
+        (
+            "ayuntamiento",
+            "municipal",
+            "municipality",
+            "mayor",
+            "samorzad",
+            "burmistrz",
+            "city hall",
+            "local council",
         ),
     ),
     (
@@ -591,7 +694,14 @@ _EVENT_THEME_TAXONOMY: tuple[tuple[str, tuple[str, ...]], ...] = (
             "diplomatic",
             "diplomacy",
             "ambassador",
+            "ambasador",
+            "ambasadorem",
+            "botschafter",
+            "ambassadeur",
+            "embajador",
             "embassy",
+            "watykan",
+            "vatican",
             "foreign minister",
             "geopolitical",
             "neutrality",
@@ -599,6 +709,7 @@ _EVENT_THEME_TAXONOMY: tuple[tuple[str, tuple[str, ...]], ...] = (
             "allies",
             "bilateral",
             "dyplomacja",
+            "oswiadczenie",
         ),
     ),
     (
@@ -1110,10 +1221,13 @@ def synthesize_storyline_title(
     top_person_names: Sequence[str] = (),
     modal_country_code: str | None = None,
     earliest: datetime | None = None,
+    target_language: str = DEFAULT_STORYLINE_LANGUAGE,
 ) -> str:
-    """Synthesize a clean artificial Storyline title (never copying raw article headlines)."""
+    """Synthesize a clean artificial Storyline title unified to `target_language` (default: English)."""
+    lang = resolve_storyline_language(target_language)
+    pack = get_locale_pack(lang)
     if not members:
-        return "Developing Storyline"
+        return pack.developing_fallback
 
     cleaned_titles = [
         _clean_base_title(str(m.get("name") or ""))
@@ -1121,42 +1235,99 @@ def synthesize_storyline_title(
         if str(m.get("name") or "").strip()
     ]
     if not cleaned_titles:
-        return "Developing Storyline"
+        return pack.developing_fallback
 
-    # Single-event artificial Storyline: produce a crisp canonical topic label
+    # Single-event artificial Storyline: keep crisp English headline ONLY when already English
+    # and target language is English; otherwise synthesize a unified target-language topic title!
     if len(members) == 1:
         base = cleaned_titles[0]
-        # Drop trailing subtitle/commentary after colon or dash if leading clause is descriptive
-        for sep in (" — ", " – ", " - ", " | ", ": "):
-            if sep in base:
-                left, right = base.split(sep, 1)
-                if 18 <= len(left.strip()) <= 68:
-                    base = left.strip()
-                    break
-                if 18 <= len(right.strip()) <= 68 and len(left.strip()) < 18:
-                    base = right.strip()
-                    break
-        if len(base) > 76:
-            base = base[:73].rsplit(" ", 1)[0].rstrip(",;:-")
+        if lang == "en" and is_likely_english(base):
+            for sep in (" — ", " – ", " - ", " | ", ": "):
+                if sep in base:
+                    left, right = base.split(sep, 1)
+                    if 18 <= len(left.strip()) <= 68:
+                        base = left.strip()
+                        break
+                    if 18 <= len(right.strip()) <= 68 and len(left.strip()) < 18:
+                        base = right.strip()
+                        break
+            if len(base) > 76:
+                base = base[:73].rsplit(" ", 1)[0].rstrip(",;:-")
+            if earliest is not None and earliest.year < datetime.now(UTC).year - 1:
+                yr = str(earliest.year)
+                if yr not in base:
+                    base = f"{base} ({yr})"
+            return base
+
+        # Non-English headline (or non-English target locale): synthesize cleanly via locale pack
+        geos = _extract_geo_entities(base)[:2]
+        folded = _fold_ascii(base)
+        words_set = set(re.findall(r"[a-z0-9]+", folded))
+        matched_theme: str | None = None
+        for theme_label, keywords in _EVENT_THEME_TAXONOMY:
+            if any((kw in folded if " " in kw else kw in words_set) for kw in keywords):
+                matched_theme = theme_label
+                break
+        lead_person = (
+            top_person_names[0].strip()
+            if top_person_names and top_person_names[0].strip()
+            else None
+        )
+        loc_geos = [pack.localize_geo(g) for g in geos]
+        loc_theme = pack.localize_theme(matched_theme) if matched_theme else None
+        modal_geo = (
+            pack.localize_geo(_COUNTRY_DISPLAY_NAME[modal_country_code])
+            if modal_country_code and modal_country_code in _COUNTRY_DISPLAY_NAME
+            else None
+        )
+
+        if len(loc_geos) == 2 and loc_theme:
+            title = f"{loc_geos[0]}–{loc_geos[1]} {loc_theme}"
+        elif len(loc_geos) == 1 and loc_theme and lead_person:
+            sep = " — " if "&" in loc_theme else " & "
+            title = f"{loc_geos[0]}: {lead_person}{sep}{loc_theme}"
+        elif len(loc_geos) == 1 and loc_theme:
+            title = f"{loc_geos[0]} {loc_theme}"
+        elif modal_geo and lead_person and loc_theme:
+            sep = " — " if "&" in loc_theme else " & "
+            title = f"{modal_geo}: {lead_person}{sep}{loc_theme}"
+        elif lead_person and loc_theme:
+            title = f"{lead_person}: {loc_theme}"
+        elif modal_geo and loc_theme:
+            title = f"{modal_geo} {loc_theme}"
+        elif len(loc_geos) == 2:
+            title = f"{loc_geos[0]}–{loc_geos[1]} {pack.developments_word}"
+        elif modal_geo and lead_person:
+            title = f"{modal_geo}: {lead_person} {pack.developments_word}"
+        elif loc_geos and lead_person:
+            title = f"{loc_geos[0]}: {lead_person} {pack.developments_word}"
+        elif lead_person:
+            title = f"{lead_person}: {pack.key_developments_suffix}"
+        elif loc_geos:
+            title = f"{loc_geos[0]} {pack.political_regional_suffix}"
+        elif modal_geo:
+            title = f"{modal_geo} {pack.political_regional_suffix}"
+        else:
+            title = pack.regional_political_fallback
+
         if earliest is not None and earliest.year < datetime.now(UTC).year - 1:
             yr = str(earliest.year)
-            if yr not in base:
-                base = f"{base} ({yr})"
-        return base
+            if yr not in title:
+                title = f"{title} ({yr})"
+        if len(title) > 78:
+            title = title[:75].rsplit(" ", 1)[0].rstrip(",;:-")
+        return title or pack.developing_fallback
 
-    # Multi-event Storyline: synthesize strictly from cross-cluster consensus entities + theme
+    # Multi-event Storyline: synthesize strictly from cross-cluster canonical entities + theme
+    # localized into `target_language` (never leaking untranslated foreign tokens!).
     entity_df: Counter[str] = Counter()
     theme_df: Counter[str] = Counter()
-    token_df: Counter[str] = Counter()
-    token_display: dict[str, str] = {}
 
     for raw_t in cleaned_titles:
         folded = _fold_ascii(raw_t)
-        # 1. Geo/canonical entity document frequency
         for geo in _extract_geo_entities(raw_t):
             entity_df[geo] += 1
 
-        # 2. Event theme document frequency
         words_set = set(re.findall(r"[a-z0-9]+", folded))
         for theme_label, keywords in _EVENT_THEME_TAXONOMY:
             if any(
@@ -1164,123 +1335,86 @@ def synthesize_storyline_title(
             ):
                 theme_df[theme_label] += 1
 
-        # 3. Salient Unicode token frequency (for fallback / specificity)
-        seen_toks: set[str] = set()
-        for raw_tok in _TOKEN_RE.findall(raw_t):
-            tok = raw_tok.strip("'-")
-            low = _fold_ascii(tok).strip("'-")
-            if (
-                len(low) < 3
-                or low in _TITLE_STOPWORDS
-                or low.isdigit()
-                or low in seen_toks
-            ):
-                continue
-            seen_toks.add(low)
-            token_df[low] += 1
-            if low not in token_display or (tok and tok[0].isupper()):
-                token_display[low] = _format_topic_token(tok)
-
     n = len(cleaned_titles)
     min_support = max(2, math.ceil(n * 0.18))
 
-    # Select top 1-2 consensus geographic/named entities
     top_geos = [g for g, cnt in entity_df.most_common(4) if cnt >= min_support]
     if not top_geos and entity_df:
         top_geos = [entity_df.most_common(1)[0][0]]
-    # Prefer specific places over broad 'Europe' when a specific European country is also strong
     if len(top_geos) >= 2 and "Europe" in top_geos and len(top_geos) > 2:
         top_geos = [g for g in top_geos if g != "Europe"]
     top_geos = top_geos[:2]
 
-    # Select strongest event theme
     best_theme: str | None = None
     if theme_df:
         cand_theme, cand_cnt = theme_df.most_common(1)[0]
         if cand_cnt >= max(2, math.ceil(n * 0.20)):
             best_theme = cand_theme
 
-    # Check if a single key person is strongly central to the cluster
-    lead_person: str | None = None
+    lead_person_m: str | None = None
     if top_person_names:
         cand_p = top_person_names[0].strip()
         surname = _fold_ascii(cand_p.split()[-1]) if cand_p else ""
         if surname and len(surname) >= 4:
             p_hits = sum(1 for t in cleaned_titles if surname in _fold_ascii(t))
             if p_hits >= max(2, math.ceil(n * 0.28)):
-                lead_person = cand_p
+                lead_person_m = cand_p
 
-    # Compose clean artificial Storyline title (never raw foreign fragments or single-word stubs)
-    if len(top_geos) == 2 and best_theme:
+    loc_geos = [pack.localize_geo(g) for g in top_geos]
+    loc_theme = pack.localize_theme(best_theme) if best_theme else None
+    modal_geo = (
+        pack.localize_geo(_COUNTRY_DISPLAY_NAME[modal_country_code])
+        if modal_country_code and modal_country_code in _COUNTRY_DISPLAY_NAME
+        else None
+    )
+
+    if len(loc_geos) == 2 and loc_theme:
         if top_geos[1] in {"Sikh Temple"}:
-            subject = f"{top_geos[0]} {top_geos[1]}"
+            subject = f"{loc_geos[0]} {loc_geos[1]}"
         else:
-            subject = f"{top_geos[0]}–{top_geos[1]}"
-        title = f"{subject} {best_theme}"
-    elif len(top_geos) == 1 and best_theme:
-        geo0 = top_geos[0]
-        if lead_person and best_theme in {
+            subject = f"{loc_geos[0]}–{loc_geos[1]}"
+        title = f"{subject} {loc_theme}"
+    elif len(loc_geos) == 1 and loc_theme:
+        geo0 = loc_geos[0]
+        if lead_person_m and best_theme in {
             "Presidential Campaign",
             "Government Unrest",
             "Parliamentary & Legal Developments",
             "Diplomatic Summit",
             "Foreign Affairs & Diplomacy",
+            "Healthcare & Public Services",
+            "Public Opinion & Polls",
         }:
-            title = f"{geo0}: {lead_person} & {best_theme}"
+            sep = " — " if "&" in loc_theme else " & "
+            title = f"{geo0}: {lead_person_m}{sep}{loc_theme}"
         else:
-            title = f"{geo0} {best_theme}"
-    elif best_theme:
-        if lead_person:
-            title = f"{lead_person}: {best_theme}"
+            title = f"{geo0} {loc_theme}"
+    elif loc_theme:
+        if lead_person_m:
+            title = f"{lead_person_m}: {loc_theme}"
         elif earliest is not None and best_theme == "Cyberattacks":
-            title = f"{earliest.year} Major {best_theme}"
-        elif modal_country_code and modal_country_code in _COUNTRY_DISPLAY_NAME:
-            title = f"{_COUNTRY_DISPLAY_NAME[modal_country_code]} {best_theme}"
+            title = f"{earliest.year} {pack.major_prefix} {loc_theme}"
+        elif modal_geo:
+            title = f"{modal_geo} {loc_theme}"
         else:
-            title = f"Major {best_theme}"
-    elif len(top_geos) >= 2:
-        title = f"{top_geos[0]}–{top_geos[1]} Developments"
-    elif lead_person and top_geos:
-        title = f"{top_geos[0]}: {lead_person} Developments"
-    elif lead_person:
-        title = f"{lead_person}: Key Developments"
-    elif top_geos:
-        geo0 = top_geos[0]
-        geo_low = _fold_ascii(geo0)
-        # Only use consensus words if they have strong cross-cluster agreement and clean ASCII length
-        consensus_words = [
-            token_display[k]
-            for k, cnt in token_df.most_common(6)
-            if cnt >= max(2, math.ceil(n * 0.40))
-            and len(k) >= 4
-            and k != geo_low
-            and k not in _CANONICAL_ENTITY_ALIASES
-            and all("a" <= ch <= "z" for ch in k)
-        ]
-        if len(consensus_words) >= 2:
-            title = f"{geo0}: {' '.join(consensus_words[:3])}"
-        else:
-            title = f"{geo0} Political & Regional Developments"
-    elif modal_country_code and modal_country_code in _COUNTRY_DISPLAY_NAME:
-        title = f"{_COUNTRY_DISPLAY_NAME[modal_country_code]} Regional Developments"
+            title = f"{pack.major_prefix} {loc_theme}"
+    elif len(loc_geos) >= 2:
+        title = f"{loc_geos[0]}–{loc_geos[1]} {pack.developments_word}"
+    elif lead_person_m and loc_geos:
+        title = f"{loc_geos[0]}: {lead_person_m} {pack.developments_word}"
+    elif lead_person_m:
+        title = f"{lead_person_m}: {pack.key_developments_suffix}"
+    elif loc_geos:
+        title = f"{loc_geos[0]} {pack.political_regional_suffix}"
+    elif modal_geo:
+        title = f"{modal_geo} {pack.regional_developments_suffix}"
     else:
-        consensus_words = [
-            token_display[k]
-            for k, cnt in token_df.most_common(4)
-            if cnt >= max(2, math.ceil(n * 0.40))
-            and len(k) >= 4
-            and all("a" <= ch <= "z" for ch in k)
-        ]
-        title = (
-            f"{' '.join(consensus_words[:3])} Developments"
-            if len(consensus_words) >= 2
-            else "Regional Political Developments"
-        )
+        title = pack.regional_political_fallback
 
     title = re.sub(r"\s+", " ", title).strip(" '-–—:")
     if len(title) > 78:
         title = title[:75].rsplit(" ", 1)[0].rstrip(",;:-")
-    return title or "Developing Storyline"
+    return title or pack.developing_fallback
 
 
 def select_parent_medoid_title(
@@ -1302,7 +1436,6 @@ def _first_clean_sentence(text: str | None, max_len: int = 140) -> str | None:
         return None
     if _TRUNCATED_END_RE.search(clean) and len(clean) > max_len:
         return None
-    # Take first sentence
     sent = re.split(r"(?<=[.!?])\s+", clean, maxsplit=1)[0].strip()
     if len(sent) > max_len:
         sent = sent[: max_len - 1].rsplit(" ", 1)[0].rstrip(",;:- ") + "."
@@ -1321,53 +1454,68 @@ def build_parent_description(
     modal_country_name: str | None = None,
     single_event_description: str | None = None,
     earliest: datetime | None = None,
+    target_language: str = DEFAULT_STORYLINE_LANGUAGE,
 ) -> str:
-    """Build a simple, concise 1-sentence Storyline description (<= 150 chars)."""
-    names = [n.strip() for n in top_person_names if n and n.strip()][:3]
-    people_clause = ""
-    if len(names) == 1:
-        people_clause = f" involving {names[0]}"
-    elif len(names) == 2:
-        people_clause = f" involving {names[0]} and {names[1]}"
-    elif len(names) >= 3:
-        people_clause = f" involving {names[0]}, {names[1]}, and {names[2]}"
-
-    if subevent_count <= 1:
+    """Build a simple, concise 1-sentence Storyline description unified to `target_language`."""
+    lang = resolve_storyline_language(target_language)
+    pack = get_locale_pack(lang)
+    if subevent_count <= 1 and lang == "en":
         clean_single = _first_clean_sentence(single_event_description, max_len=140)
-        if clean_single:
+        if clean_single and is_likely_english(clean_single):
             return clean_single
-        where = f" in {modal_country_name}" if modal_country_name else ""
-        when = f" ({earliest.strftime('%b %Y')})" if earliest else ""
-        base = f"Key development{where}{when}{people_clause}."
-        return base[:150]
+    return pack.format_description(
+        size=size,
+        scope=scope,
+        subevent_count=subevent_count,
+        country_count=country_count,
+        top_person_names=tuple(top_person_names),
+        modal_country_name=modal_country_name,
+        earliest_label=earliest.strftime("%b %Y") if earliest else None,
+    )
 
-    size_prefix = f"{size.capitalize()} " if size == "major" else ""
-    if scope in {"global", "international"} and country_count >= 2:
-        desc = (
-            f"{size_prefix}{scope} storyline covering {subevent_count} developments "
-            f"across {country_count} countries{people_clause}."
-        )
-    elif modal_country_name:
-        desc = (
-            f"{size_prefix}{scope} storyline in {modal_country_name} covering "
-            f"{subevent_count} developments{people_clause}."
-        )
-    else:
-        desc = (
-            f"{size_prefix}Storyline covering {subevent_count} related developments"
-            f"{people_clause}."
-        )
 
-    desc = desc[0].upper() + desc[1:]
-    if len(desc) > 155 and people_clause:
-        # Trim to 2 people to stay concise
-        short_people = (
-            f" involving {names[0]} and {names[1]}"
-            if len(names) >= 2
-            else f" involving {names[0]}"
-        )
-        desc = desc.replace(people_clause, short_people)
-    return desc
+def build_storyline_i18n_json(
+    members: Sequence[dict[str, Any]],
+    *,
+    size: str,
+    scope: str,
+    country_count: int,
+    top_person_names: Sequence[str],
+    modal_country_code: str | None = None,
+    modal_country_name: str | None = None,
+    single_event_description: str | None = None,
+    earliest: datetime | None = None,
+    primary_language: str = DEFAULT_STORYLINE_LANGUAGE,
+    primary_title: str | None = None,
+    primary_description: str | None = None,
+) -> str:
+    """Generate multi-language JSON (`{"en": {...}, "pl": {...}}`) for future localized UIs."""
+    primary = resolve_storyline_language(primary_language)
+    locales: dict[str, dict[str, str]] = {}
+    for code in SUPPORTED_STORYLINE_LOCALES:
+        if code == primary and primary_title and primary_description:
+            locales[code] = {"name": primary_title, "description": primary_description}
+        else:
+            t_loc = synthesize_storyline_title(
+                members,
+                top_person_names=top_person_names,
+                modal_country_code=modal_country_code,
+                earliest=earliest,
+                target_language=code,
+            )
+            d_loc = build_parent_description(
+                size=size,
+                scope=scope,
+                subevent_count=len(members),
+                country_count=country_count,
+                top_person_names=top_person_names,
+                modal_country_name=modal_country_name,
+                single_event_description=single_event_description,
+                earliest=earliest,
+                target_language=code,
+            )
+            locales[code] = {"name": t_loc, "description": d_loc}
+    return json.dumps(locales, ensure_ascii=False)
 
 
 def _event_geo_set(ev: dict[str, Any]) -> set[str]:
@@ -1747,62 +1895,125 @@ async def _upsert_storyline_cluster(
     ranked_people: Sequence[tuple[uuid.UUID, dict[str, Any]]],
     centroid: np.ndarray | None,
     event_vector_version: str,
+    i18n_json: str | None = None,
+    has_i18n_col: bool = False,
 ) -> tuple[int, set[uuid.UUID]]:
     """Persist one artificial Storyline entity, PART_OF links, and Person ATTENDED rollups."""
-    await conn.execute(
-        """
-        INSERT INTO entity (
-            id, type, name, description, country_code, country_name,
-            occurred_at, ended_at, ingested_at, origin,
-            connection_count, relevance_score,
-            is_parent_event, parent_event_id, event_size, event_scope, subevent_count
+    if has_i18n_col:
+        await conn.execute(
+            """
+            INSERT INTO entity (
+                id, type, name, description, country_code, country_name,
+                occurred_at, ended_at, ingested_at, origin,
+                connection_count, relevance_score,
+                is_parent_event, parent_event_id, event_size, event_scope, subevent_count, i18n_json
+            )
+            VALUES (
+                $1, 'event', $2, $3, $4, $5,
+                $6, $7, $8, 'storyline',
+                $9, $10,
+                true, NULL, $11, $12, $13, $14
+            )
+            ON CONFLICT (id) DO UPDATE SET
+                name = CASE
+                    WHEN entity.origin = 'manual' OR EXCLUDED.subevent_count < entity.subevent_count
+                    THEN entity.name ELSE EXCLUDED.name
+                END,
+                description = CASE
+                    WHEN entity.origin = 'manual' OR EXCLUDED.subevent_count < entity.subevent_count
+                    THEN entity.description ELSE EXCLUDED.description
+                END,
+                i18n_json = CASE
+                    WHEN entity.origin = 'manual' OR EXCLUDED.subevent_count < entity.subevent_count
+                    THEN entity.i18n_json ELSE COALESCE(EXCLUDED.i18n_json, entity.i18n_json)
+                END,
+                country_code = COALESCE(EXCLUDED.country_code, entity.country_code),
+                country_name = COALESCE(EXCLUDED.country_name, entity.country_name),
+                occurred_at = LEAST(COALESCE(entity.occurred_at, EXCLUDED.occurred_at), EXCLUDED.occurred_at),
+                ended_at = GREATEST(COALESCE(entity.ended_at, EXCLUDED.ended_at), EXCLUDED.ended_at),
+                connection_count = GREATEST(entity.connection_count, EXCLUDED.connection_count),
+                relevance_score = GREATEST(entity.relevance_score, EXCLUDED.relevance_score),
+                is_parent_event = true,
+                event_size = CASE
+                    WHEN EXCLUDED.subevent_count < entity.subevent_count THEN entity.event_size
+                    ELSE EXCLUDED.event_size
+                END,
+                event_scope = CASE
+                    WHEN EXCLUDED.subevent_count < entity.subevent_count THEN entity.event_scope
+                    ELSE EXCLUDED.event_scope
+                END,
+                subevent_count = GREATEST(entity.subevent_count, EXCLUDED.subevent_count)
+            """,
+            storyline_id,
+            title,
+            description,
+            modal_cc,
+            modal_cn,
+            earliest,
+            latest,
+            now,
+            len(members) + total_mentions,
+            parent_rel,
+            p_size,
+            p_scope,
+            len(members),
+            i18n_json,
         )
-        VALUES (
-            $1, 'event', $2, $3, $4, $5,
-            $6, $7, $8, 'storyline',
-            $9, $10,
-            true, NULL, $11, $12, $13
+    else:
+        await conn.execute(
+            """
+            INSERT INTO entity (
+                id, type, name, description, country_code, country_name,
+                occurred_at, ended_at, ingested_at, origin,
+                connection_count, relevance_score,
+                is_parent_event, parent_event_id, event_size, event_scope, subevent_count
+            )
+            VALUES (
+                $1, 'event', $2, $3, $4, $5,
+                $6, $7, $8, 'storyline',
+                $9, $10,
+                true, NULL, $11, $12, $13
+            )
+            ON CONFLICT (id) DO UPDATE SET
+                name = CASE
+                    WHEN entity.origin = 'manual' OR EXCLUDED.subevent_count < entity.subevent_count
+                    THEN entity.name ELSE EXCLUDED.name
+                END,
+                description = CASE
+                    WHEN entity.origin = 'manual' OR EXCLUDED.subevent_count < entity.subevent_count
+                    THEN entity.description ELSE EXCLUDED.description
+                END,
+                country_code = COALESCE(EXCLUDED.country_code, entity.country_code),
+                country_name = COALESCE(EXCLUDED.country_name, entity.country_name),
+                occurred_at = LEAST(COALESCE(entity.occurred_at, EXCLUDED.occurred_at), EXCLUDED.occurred_at),
+                ended_at = GREATEST(COALESCE(entity.ended_at, EXCLUDED.ended_at), EXCLUDED.ended_at),
+                connection_count = GREATEST(entity.connection_count, EXCLUDED.connection_count),
+                relevance_score = GREATEST(entity.relevance_score, EXCLUDED.relevance_score),
+                is_parent_event = true,
+                event_size = CASE
+                    WHEN EXCLUDED.subevent_count < entity.subevent_count THEN entity.event_size
+                    ELSE EXCLUDED.event_size
+                END,
+                event_scope = CASE
+                    WHEN EXCLUDED.subevent_count < entity.subevent_count THEN entity.event_scope
+                    ELSE EXCLUDED.event_scope
+                END,
+                subevent_count = GREATEST(entity.subevent_count, EXCLUDED.subevent_count)
+            """,
+            storyline_id,
+            title,
+            description,
+            modal_cc,
+            modal_cn,
+            earliest,
+            latest,
+            now,
+            len(members) + total_mentions,
+            parent_rel,
+            p_size,
+            p_scope,
+            len(members),
         )
-        ON CONFLICT (id) DO UPDATE SET
-            name = CASE
-                WHEN entity.origin = 'manual' OR EXCLUDED.subevent_count < entity.subevent_count
-                THEN entity.name ELSE EXCLUDED.name
-            END,
-            description = CASE
-                WHEN entity.origin = 'manual' OR EXCLUDED.subevent_count < entity.subevent_count
-                THEN entity.description ELSE EXCLUDED.description
-            END,
-            country_code = COALESCE(EXCLUDED.country_code, entity.country_code),
-            country_name = COALESCE(EXCLUDED.country_name, entity.country_name),
-            occurred_at = LEAST(COALESCE(entity.occurred_at, EXCLUDED.occurred_at), EXCLUDED.occurred_at),
-            ended_at = GREATEST(COALESCE(entity.ended_at, EXCLUDED.ended_at), EXCLUDED.ended_at),
-            connection_count = GREATEST(entity.connection_count, EXCLUDED.connection_count),
-            relevance_score = GREATEST(entity.relevance_score, EXCLUDED.relevance_score),
-            is_parent_event = true,
-            event_size = CASE
-                WHEN EXCLUDED.subevent_count < entity.subevent_count THEN entity.event_size
-                ELSE EXCLUDED.event_size
-            END,
-            event_scope = CASE
-                WHEN EXCLUDED.subevent_count < entity.subevent_count THEN entity.event_scope
-                ELSE EXCLUDED.event_scope
-            END,
-            subevent_count = GREATEST(entity.subevent_count, EXCLUDED.subevent_count)
-        """,
-        storyline_id,
-        title,
-        description,
-        modal_cc,
-        modal_cn,
-        earliest,
-        latest,
-        now,
-        len(members) + total_mentions,
-        parent_rel,
-        p_size,
-        p_scope,
-        len(members),
-    )
 
     if centroid is not None and centroid.size > 0:
         cent_rounded = [round(float(x), 5) for x in centroid.tolist()]
@@ -2099,6 +2310,13 @@ async def _group_parent_events_sql_impl(
 
     now = datetime.now(UTC).replace(tzinfo=None)
     cutoff = now - timedelta(hours=lookback_hours)
+    target_language = resolve_storyline_language(llm_config.target_language)
+    has_i18n_col = bool(
+        await conn.fetchval(
+            "SELECT COUNT(*) = 1 FROM information_schema.columns "
+            "WHERE table_name = 'entity' AND column_name = 'i18n_json'"
+        )
+    )
 
     # ── STEP 0: Embed unembedded active leaf events across ALL languages/countries ──
     if embedder is not None and person_ids is None and max_events_to_embed > 0:
@@ -2362,6 +2580,7 @@ async def _group_parent_events_sql_impl(
                 top_person_names=top_person_names,
                 modal_country_code=modal_cc,
                 earliest=earliest,
+                target_language=target_language,
             )
             description = build_parent_description(
                 size=p_size,
@@ -2371,6 +2590,7 @@ async def _group_parent_events_sql_impl(
                 top_person_names=top_person_names,
                 modal_country_name=modal_cn,
                 earliest=earliest,
+                target_language=target_language,
             )
 
             # Optional pluggable LLM synthesis for macro Storylines (strictly budgeted + safe fallback)
@@ -2395,12 +2615,27 @@ async def _group_parent_events_sql_impl(
                         subevent_count=len(members),
                         earliest=earliest,
                         latest=latest,
+                        target_language=target_language,
                     )
                 )
                 if llm_out is not None:
                     title = llm_out.title
                     if llm_out.description:
                         description = llm_out.description
+
+            i18n_payload = build_storyline_i18n_json(
+                members,
+                size=p_size,
+                scope=p_scope,
+                country_count=len(countries),
+                top_person_names=top_person_names,
+                modal_country_code=modal_cc,
+                modal_country_name=modal_cn,
+                earliest=earliest,
+                primary_language=target_language,
+                primary_title=title,
+                primary_description=description,
+            )
 
             if parent_id is None:
                 parent_id = _deterministic_storyline_id(title, earliest)
@@ -2427,6 +2662,8 @@ async def _group_parent_events_sql_impl(
                 ranked_people=ranked_people,
                 centroid=centroid,
                 event_vector_version=event_vector_version,
+                i18n_json=i18n_payload,
+                has_i18n_col=has_i18n_col,
             )
             total_subevents_linked += len(members)
             total_person_rollups += rollups
@@ -2607,6 +2844,7 @@ async def _group_parent_events_sql_impl(
         b_ent_sizes: list[str] = []
         b_ent_scopes: list[str] = []
         b_ent_subcnts: list[int] = []
+        b_ent_i18ns: list[str] = []
         b_seen_story_ids: set[uuid.UUID] = set()
 
         b_child_ids: list[uuid.UUID] = []
@@ -2772,6 +3010,7 @@ async def _group_parent_events_sql_impl(
                     top_person_names=[pname],
                     modal_country_code=modal_cc,
                     earliest=earliest,
+                    target_language=target_language,
                 )
                 single_desc = (
                     str(members[0].get("description") or "")
@@ -2787,6 +3026,21 @@ async def _group_parent_events_sql_impl(
                     modal_country_name=modal_cn,
                     single_event_description=single_desc,
                     earliest=earliest,
+                    target_language=target_language,
+                )
+                b_i18n = build_storyline_i18n_json(
+                    members,
+                    size=p_size,
+                    scope=p_scope,
+                    country_count=len(countries),
+                    top_person_names=[pname],
+                    modal_country_code=modal_cc,
+                    modal_country_name=modal_cn,
+                    single_event_description=single_desc,
+                    earliest=earliest,
+                    primary_language=target_language,
+                    primary_title=title,
+                    primary_description=description,
                 )
                 storyline_id = _deterministic_storyline_id(
                     title, earliest, salt=f"p:{str(pid)[:8]}"
@@ -2815,6 +3069,7 @@ async def _group_parent_events_sql_impl(
                     b_ent_sizes.append(p_size)
                     b_ent_scopes.append(p_scope)
                     b_ent_subcnts.append(len(members))
+                    b_ent_i18ns.append(b_i18n)
 
                 for m in members:
                     cid_leaf = m["id"]
@@ -2905,62 +3160,125 @@ async def _group_parent_events_sql_impl(
         # Execute batched unnest upserts (500 rows/chunk -> finishes 5,000+ storylines in ~4 seconds!)
         for off in range(0, len(b_ent_ids), 500):
             sl = slice(off, off + 500)
-            await conn.execute(
-                """
-                INSERT INTO entity (
-                    id, type, name, description, country_code, country_name,
-                    occurred_at, ended_at, ingested_at, origin,
-                    connection_count, relevance_score,
-                    is_parent_event, parent_event_id, event_size, event_scope, subevent_count
+            if has_i18n_col:
+                await conn.execute(
+                    """
+                    INSERT INTO entity (
+                        id, type, name, description, country_code, country_name,
+                        occurred_at, ended_at, ingested_at, origin,
+                        connection_count, relevance_score,
+                        is_parent_event, parent_event_id, event_size, event_scope, subevent_count, i18n_json
+                    )
+                    SELECT
+                        u.id, 'event', u.name, u.descr, u.cc, u.cn,
+                        u.st, u.en, $14::timestamp, 'storyline',
+                        u.ccnt, u.rel,
+                        true, NULL, u.sz, u.sc, u.subc, u.i18n
+                    FROM unnest(
+                        $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[],
+                        $6::timestamp[], $7::timestamp[], $8::int4[], $9::float8[],
+                        $10::text[], $11::text[], $12::int4[], $13::text[]
+                    ) AS u(id, name, descr, cc, cn, st, en, ccnt, rel, sz, sc, subc, i18n)
+                    ON CONFLICT (id) DO UPDATE SET
+                        name = CASE
+                            WHEN entity.origin = 'manual' OR EXCLUDED.subevent_count < entity.subevent_count
+                            THEN entity.name ELSE EXCLUDED.name
+                        END,
+                        description = CASE
+                            WHEN entity.origin = 'manual' OR EXCLUDED.subevent_count < entity.subevent_count
+                            THEN entity.description ELSE EXCLUDED.description
+                        END,
+                        i18n_json = CASE
+                            WHEN entity.origin = 'manual' OR EXCLUDED.subevent_count < entity.subevent_count
+                            THEN entity.i18n_json ELSE COALESCE(EXCLUDED.i18n_json, entity.i18n_json)
+                        END,
+                        occurred_at = LEAST(COALESCE(entity.occurred_at, EXCLUDED.occurred_at), EXCLUDED.occurred_at),
+                        ended_at = GREATEST(COALESCE(entity.ended_at, EXCLUDED.ended_at), EXCLUDED.ended_at),
+                        connection_count = GREATEST(entity.connection_count, EXCLUDED.connection_count),
+                        relevance_score = GREATEST(entity.relevance_score, EXCLUDED.relevance_score),
+                        is_parent_event = true,
+                        event_size = CASE
+                            WHEN EXCLUDED.subevent_count < entity.subevent_count THEN entity.event_size
+                            ELSE EXCLUDED.event_size
+                        END,
+                        event_scope = CASE
+                            WHEN EXCLUDED.subevent_count < entity.subevent_count THEN entity.event_scope
+                            ELSE EXCLUDED.event_scope
+                        END,
+                        subevent_count = GREATEST(entity.subevent_count, EXCLUDED.subevent_count)
+                    """,
+                    b_ent_ids[sl],
+                    b_ent_names[sl],
+                    b_ent_descs[sl],
+                    b_ent_ccs[sl],
+                    b_ent_cns[sl],
+                    b_ent_starts[sl],
+                    b_ent_ends[sl],
+                    b_ent_conncnts[sl],
+                    b_ent_rels[sl],
+                    b_ent_sizes[sl],
+                    b_ent_scopes[sl],
+                    b_ent_subcnts[sl],
+                    b_ent_i18ns[sl],
+                    now,
                 )
-                SELECT
-                    u.id, 'event', u.name, u.descr, u.cc, u.cn,
-                    u.st, u.en, $13::timestamp, 'storyline',
-                    u.ccnt, u.rel,
-                    true, NULL, u.sz, u.sc, u.subc
-                FROM unnest(
-                    $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[],
-                    $6::timestamp[], $7::timestamp[], $8::int4[], $9::float8[],
-                    $10::text[], $11::text[], $12::int4[]
-                ) AS u(id, name, descr, cc, cn, st, en, ccnt, rel, sz, sc, subc)
-                ON CONFLICT (id) DO UPDATE SET
-                    name = CASE
-                        WHEN entity.origin = 'manual' OR EXCLUDED.subevent_count < entity.subevent_count
-                        THEN entity.name ELSE EXCLUDED.name
-                    END,
-                    description = CASE
-                        WHEN entity.origin = 'manual' OR EXCLUDED.subevent_count < entity.subevent_count
-                        THEN entity.description ELSE EXCLUDED.description
-                    END,
-                    occurred_at = LEAST(COALESCE(entity.occurred_at, EXCLUDED.occurred_at), EXCLUDED.occurred_at),
-                    ended_at = GREATEST(COALESCE(entity.ended_at, EXCLUDED.ended_at), EXCLUDED.ended_at),
-                    connection_count = GREATEST(entity.connection_count, EXCLUDED.connection_count),
-                    relevance_score = GREATEST(entity.relevance_score, EXCLUDED.relevance_score),
-                    is_parent_event = true,
-                    event_size = CASE
-                        WHEN EXCLUDED.subevent_count < entity.subevent_count THEN entity.event_size
-                        ELSE EXCLUDED.event_size
-                    END,
-                    event_scope = CASE
-                        WHEN EXCLUDED.subevent_count < entity.subevent_count THEN entity.event_scope
-                        ELSE EXCLUDED.event_scope
-                    END,
-                    subevent_count = GREATEST(entity.subevent_count, EXCLUDED.subevent_count)
-                """,
-                b_ent_ids[sl],
-                b_ent_names[sl],
-                b_ent_descs[sl],
-                b_ent_ccs[sl],
-                b_ent_cns[sl],
-                b_ent_starts[sl],
-                b_ent_ends[sl],
-                b_ent_conncnts[sl],
-                b_ent_rels[sl],
-                b_ent_sizes[sl],
-                b_ent_scopes[sl],
-                b_ent_subcnts[sl],
-                now,
-            )
+            else:
+                await conn.execute(
+                    """
+                    INSERT INTO entity (
+                        id, type, name, description, country_code, country_name,
+                        occurred_at, ended_at, ingested_at, origin,
+                        connection_count, relevance_score,
+                        is_parent_event, parent_event_id, event_size, event_scope, subevent_count
+                    )
+                    SELECT
+                        u.id, 'event', u.name, u.descr, u.cc, u.cn,
+                        u.st, u.en, $13::timestamp, 'storyline',
+                        u.ccnt, u.rel,
+                        true, NULL, u.sz, u.sc, u.subc
+                    FROM unnest(
+                        $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[],
+                        $6::timestamp[], $7::timestamp[], $8::int4[], $9::float8[],
+                        $10::text[], $11::text[], $12::int4[]
+                    ) AS u(id, name, descr, cc, cn, st, en, ccnt, rel, sz, sc, subc)
+                    ON CONFLICT (id) DO UPDATE SET
+                        name = CASE
+                            WHEN entity.origin = 'manual' OR EXCLUDED.subevent_count < entity.subevent_count
+                            THEN entity.name ELSE EXCLUDED.name
+                        END,
+                        description = CASE
+                            WHEN entity.origin = 'manual' OR EXCLUDED.subevent_count < entity.subevent_count
+                            THEN entity.description ELSE EXCLUDED.description
+                        END,
+                        occurred_at = LEAST(COALESCE(entity.occurred_at, EXCLUDED.occurred_at), EXCLUDED.occurred_at),
+                        ended_at = GREATEST(COALESCE(entity.ended_at, EXCLUDED.ended_at), EXCLUDED.ended_at),
+                        connection_count = GREATEST(entity.connection_count, EXCLUDED.connection_count),
+                        relevance_score = GREATEST(entity.relevance_score, EXCLUDED.relevance_score),
+                        is_parent_event = true,
+                        event_size = CASE
+                            WHEN EXCLUDED.subevent_count < entity.subevent_count THEN entity.event_size
+                            ELSE EXCLUDED.event_size
+                        END,
+                        event_scope = CASE
+                            WHEN EXCLUDED.subevent_count < entity.subevent_count THEN entity.event_scope
+                            ELSE EXCLUDED.event_scope
+                        END,
+                        subevent_count = GREATEST(entity.subevent_count, EXCLUDED.subevent_count)
+                    """,
+                    b_ent_ids[sl],
+                    b_ent_names[sl],
+                    b_ent_descs[sl],
+                    b_ent_ccs[sl],
+                    b_ent_cns[sl],
+                    b_ent_starts[sl],
+                    b_ent_ends[sl],
+                    b_ent_conncnts[sl],
+                    b_ent_rels[sl],
+                    b_ent_sizes[sl],
+                    b_ent_scopes[sl],
+                    b_ent_subcnts[sl],
+                    now,
+                )
 
         for off in range(0, len(b_child_ids), 500):
             sl = slice(off, off + 500)
@@ -3083,3 +3401,195 @@ async def _group_parent_events_sql_impl(
         person_rollups_written=total_person_rollups,
     )
     return stats, touched_parents, touched_people
+
+
+async def normalize_existing_storyline_titles_sql(
+    database_url: str,
+    *,
+    target_language: str = DEFAULT_STORYLINE_LANGUAGE,
+) -> dict[str, int]:
+    """Unify all active synthetic Storyline titles & descriptions in place into `target_language` + `i18n_json`.
+
+    Runs strictly as in-place `UPDATE`s (zero entity deletions), updating titles/descriptions
+    and writing localized `i18n_json` (`{"en": ..., "pl": ...}`) for every active Storyline.
+    """
+    lang = resolve_storyline_language(target_language)
+    dsn = (
+        database_url.replace("cockroachdb+asyncpg://", "postgresql://")
+        .replace("postgresql+asyncpg://", "postgresql://")
+        .replace("cockroachdb://", "postgresql://")
+    )
+    conn = await asyncpg.connect(dsn)
+    try:
+        has_i18n = bool(
+            await conn.fetchval(
+                "SELECT COUNT(*) = 1 FROM information_schema.columns "
+                "WHERE table_name = 'entity' AND column_name = 'i18n_json'"
+            )
+        )
+        storylines = await conn.fetch(
+            """
+            SELECT id, name, description, country_code, country_name,
+                   occurred_at, event_size, event_scope, subevent_count
+            FROM entity
+            WHERE type = 'event'
+              AND is_parent_event = true
+              AND origin != 'manual'
+              AND subevent_count > 0
+            """
+        )
+        if not storylines:
+            return {"storylines_scanned": 0, "storylines_updated": 0}
+
+        s_ids = [r["id"] for r in storylines]
+        children_by_parent: dict[uuid.UUID, list[dict[str, Any]]] = defaultdict(list)
+        for off in range(0, len(s_ids), 500):
+            for ch in await conn.fetch(
+                """
+                SELECT id, parent_event_id, name, description, country_code, country_name, occurred_at
+                FROM entity
+                WHERE type = 'event' AND parent_event_id = ANY($1::uuid[])
+                """,
+                s_ids[off : off + 500],
+            ):
+                children_by_parent[ch["parent_event_id"]].append(dict(ch))
+
+        people_by_story: dict[uuid.UUID, list[str]] = defaultdict(list)
+        for off in range(0, len(s_ids), 500):
+            for pr in await conn.fetch(
+                """
+                SELECT c.target_id AS sid, p.name AS pname
+                FROM connection c
+                JOIN entity p ON p.id = c.source_id
+                WHERE c.target_id = ANY($1::uuid[])
+                  AND c.label = 'ATTENDED'
+                  AND p.type = 'person'
+                  AND p.is_journalist = false
+                ORDER BY c.weight DESC
+                """,
+                s_ids[off : off + 500],
+            ):
+                lst = people_by_story[pr["sid"]]
+                if pr["pname"] not in lst and len(lst) < 4:
+                    lst.append(str(pr["pname"]))
+
+        rename_rows: list[tuple[uuid.UUID, str, str, str]] = []
+        meta_ids: list[uuid.UUID] = []
+        meta_descs: list[str] = []
+        meta_i18ns: list[str] = []
+
+        for st in storylines:
+            sid = st["id"]
+            members = children_by_parent.get(sid) or [dict(st)]
+            top_people = people_by_story.get(sid, [])
+            countries = {
+                str(m["country_code"]).upper()
+                for m in members
+                if m.get("country_code")
+            }
+            modal_cc = (
+                str(st["country_code"]).upper() if st.get("country_code") else None
+            )
+            modal_cn = st.get("country_name") or (
+                _COUNTRY_DISPLAY_NAME.get(modal_cc) if modal_cc else None
+            )
+            earliest = st.get("occurred_at")
+            size = str(st.get("event_size") or "minor")
+            scope = str(st.get("event_scope") or "national")
+            single_desc = (
+                str(members[0].get("description") or "") if len(members) == 1 else None
+            )
+
+            new_title = synthesize_storyline_title(
+                members,
+                top_person_names=top_people,
+                modal_country_code=modal_cc,
+                earliest=earliest,
+                target_language=lang,
+            )
+            new_desc = build_parent_description(
+                size=size,
+                scope=scope,
+                subevent_count=len(members),
+                country_count=len(countries),
+                top_person_names=top_people,
+                modal_country_name=modal_cn,
+                single_event_description=single_desc,
+                earliest=earliest,
+                target_language=lang,
+            )
+            new_i18n = build_storyline_i18n_json(
+                members,
+                size=size,
+                scope=scope,
+                country_count=len(countries),
+                top_person_names=top_people,
+                modal_country_code=modal_cc,
+                modal_country_name=modal_cn,
+                single_event_description=single_desc,
+                earliest=earliest,
+                primary_language=lang,
+                primary_title=new_title,
+                primary_description=new_desc,
+            )
+            old_title = str(st.get("name") or "")
+            if new_title != old_title:
+                rename_rows.append((sid, new_title, new_desc, new_i18n))
+            else:
+                meta_ids.append(sid)
+                meta_descs.append(new_desc)
+                meta_i18ns.append(new_i18n)
+
+        # 1. Bulk-update unchanged-name rows (never touches GIN trigram index -> 500 rows in ~20ms!)
+        for off in range(0, len(meta_ids), 500):
+            sl = slice(off, off + 500)
+            if has_i18n:
+                await conn.execute(
+                    """
+                    UPDATE entity AS e
+                    SET description = u.descr, i18n_json = u.i18n
+                    FROM unnest($1::uuid[], $2::text[], $3::text[]) AS u(id, descr, i18n)
+                    WHERE e.id = u.id
+                    """,
+                    meta_ids[sl],
+                    meta_descs[sl],
+                    meta_i18ns[sl],
+                )
+            else:
+                await conn.execute(
+                    """
+                    UPDATE entity AS e
+                    SET description = u.descr
+                    FROM unnest($1::uuid[], $2::text[]) AS u(id, descr)
+                    WHERE e.id = u.id
+                    """,
+                    meta_ids[sl],
+                    meta_descs[sl],
+                )
+
+        # 2. Single-row update ONLY when `name` actually changed (avoids CockroachDB O(K²) GIN lock contention)
+        for sid, new_title, new_desc, new_i18n in rename_rows:
+            if has_i18n:
+                await conn.execute(
+                    "UPDATE entity SET name = $2, description = $3, i18n_json = $4 WHERE id = $1",
+                    sid,
+                    new_title,
+                    new_desc,
+                    new_i18n,
+                )
+            else:
+                await conn.execute(
+                    "UPDATE entity SET name = $2, description = $3 WHERE id = $1",
+                    sid,
+                    new_title,
+                    new_desc,
+                )
+
+        return {
+            "storylines_scanned": len(storylines),
+            "storylines_renamed": len(rename_rows),
+            "storylines_metadata_updated": len(meta_ids),
+            "storylines_updated": len(rename_rows) + len(meta_ids),
+        }
+    finally:
+        await conn.close()

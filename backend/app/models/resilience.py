@@ -60,3 +60,6 @@ class PipelineRun(SQLModel, table=True):
     error_message: str | None = Field(
         default=None, sa_column=Column(Text, nullable=True)
     )
+    error_traceback: str | None = Field(
+        default=None, sa_column=Column(Text, nullable=True)
+    )

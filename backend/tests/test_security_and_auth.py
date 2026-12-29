@@ -127,10 +127,10 @@ async def test_rbac_matrix_for_anon_user_moderator_and_admin(
     for u in (u_member, u_mod, u_admin):
         await db_session.refresh(u)
 
-    # 1. Anonymous user -> 401 on admin, system pipelines, and user directory
+    # 1. Anonymous user -> 401 on admin, read-only pipeline telemetry, and user directory
     assert (await anon_client.get("/api/admin/overview")).status_code == 401
     assert (await anon_client.get("/api/admin/hitl-queue")).status_code == 401
-    assert (await anon_client.post("/api/system/quality-check")).status_code == 401
+    assert (await anon_client.get("/api/system/pipelines/catalog")).status_code == 401
     assert (await anon_client.get("/api/users")).status_code == 401
 
     # 2. Regular member -> 403 on all admin/moderator/system endpoints
@@ -142,11 +142,11 @@ async def test_rbac_matrix_for_anon_user_moderator_and_admin(
         await anon_client.get("/api/admin/hitl-queue", headers=member_hdr)
     ).status_code == 403
     assert (
-        await anon_client.post("/api/system/quality-check", headers=member_hdr)
+        await anon_client.get("/api/system/pipelines/catalog", headers=member_hdr)
     ).status_code == 403
     assert (await anon_client.get("/api/users", headers=member_hdr)).status_code == 403
 
-    # 3. Moderator -> 200 on Data Quality & HITL queues, 403 on Admin-only user mgmt & pipelines
+    # 3. Moderator -> 200 on Data Quality, HITL queues & read-only pipeline status, 403 on user mgmt
     mod_hdr = {"Authorization": f"Bearer {create_access_token(u_mod)}"}
     assert (
         await anon_client.get("/api/admin/overview", headers=mod_hdr)
@@ -155,17 +155,17 @@ async def test_rbac_matrix_for_anon_user_moderator_and_admin(
         await anon_client.get("/api/admin/hitl-queue", headers=mod_hdr)
     ).status_code == 200
     assert (
-        await anon_client.post("/api/system/quality-check", headers=mod_hdr)
-    ).status_code == 403
+        await anon_client.get("/api/system/pipelines/catalog", headers=mod_hdr)
+    ).status_code == 200
     assert (await anon_client.get("/api/users", headers=mod_hdr)).status_code == 403
 
-    # 4. Admin -> 200 on all admin, pipeline, and user management endpoints
+    # 4. Admin -> 200 on all admin, pipeline telemetry, and user management endpoints
     admin_hdr = {"Authorization": f"Bearer {create_access_token(u_admin)}"}
     assert (
         await anon_client.get("/api/admin/overview", headers=admin_hdr)
     ).status_code == 200
     assert (
-        await anon_client.post("/api/system/quality-check", headers=admin_hdr)
+        await anon_client.get("/api/system/pipelines/catalog", headers=admin_hdr)
     ).status_code == 200
     users_resp = await anon_client.get(
         "/api/users?page=1&page_size=2", headers=admin_hdr
@@ -459,7 +459,7 @@ async def test_editorial_feedback_rbac_and_pipeline_readonly_for_moderators(
     assert resolved.json()["status"] == "resolved"
     assert resolved.json()["resolved_by_email"] == "fb-admin@example.com"
 
-    # Moderator can read pipeline runs status, CANNOT trigger any pipeline
+    # Moderator can read pipeline runs status; compute trigger endpoints are removed (K8s CronJobs only)
     assert (
         await anon_client.get("/api/system/pipeline-runs", headers=mod_hdr)
     ).status_code == 200
@@ -468,13 +468,13 @@ async def test_editorial_feedback_rbac_and_pipeline_readonly_for_moderators(
     ).status_code == 200
     assert (
         await anon_client.post("/api/system/quality-check", headers=mod_hdr)
-    ).status_code == 403
+    ).status_code in {404, 405}
     assert (
         await anon_client.post("/api/system/jobs/refresh_weights", headers=mod_hdr)
-    ).status_code == 403
+    ).status_code in {404, 405}
     assert (
         await anon_client.post("/api/admin/media-outlets/seed", headers=mod_hdr)
-    ).status_code == 403
+    ).status_code in {404, 405}
 
 
 async def test_security_headers_request_id_sanitization_and_password_change_rate_limit(

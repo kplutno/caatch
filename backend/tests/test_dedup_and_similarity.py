@@ -124,15 +124,14 @@ async def test_smart_dedup_merges_true_duplicates_and_vetoes_false_positives(
     await db_session.commit()
 
     # Dry-run finds clusters without deleting rows
-    dry = await client.post("/api/system/deduplicate?dry_run=true")
-    assert dry.status_code == 200
-    assert dry.json()["clusters_found"] >= 2
+    from app.batch_jobs import run_batch_job
+
+    dry = await run_batch_job(db_session, "deduplicate", dry_run=True)
+    assert dry["clusters_found"] >= 2
     assert (await client.get(f"/api/persons/{p_dup['id']}")).status_code == 200
 
     # Real run merges duplicates safely
-    real = await client.post("/api/system/deduplicate?dry_run=false")
-    assert real.status_code == 200
-    r = real.json()
+    r = await run_batch_job(db_session, "deduplicate", dry_run=False)
     assert r["entities_merged"] == 2
     assert r["connections_relinked"] == 1
     assert r["sources_relinked"] == 1
@@ -159,7 +158,9 @@ async def test_smart_dedup_merges_true_duplicates_and_vetoes_false_positives(
 
 
 @pytest.mark.asyncio
-async def test_dedup_repairs_misclassified_gdelt_place_persons(client: AsyncClient):
+async def test_dedup_repairs_misclassified_gdelt_place_persons(
+    client: AsyncClient, db_session: AsyncSession
+):
     """GDELT NER false positives like 'Los Angeles' tagged as person are repaired to place."""
     la_place = (
         await client.post(
@@ -192,9 +193,10 @@ async def test_dedup_repairs_misclassified_gdelt_place_persons(client: AsyncClie
         },
     )
 
-    resp = await client.post("/api/system/deduplicate?dry_run=false")
-    assert resp.status_code == 200
-    assert resp.json()["misclassified_repaired"] == 1
+    from app.batch_jobs import run_batch_job
+
+    resp = await run_batch_job(db_session, "deduplicate", dry_run=False)
+    assert resp["misclassified_repaired"] == 1
 
     # Bogus person row is gone, canonical Place survives and now has the relinked event!
     assert (
@@ -211,7 +213,9 @@ async def test_dedup_repairs_misclassified_gdelt_place_persons(client: AsyncClie
 
 
 @pytest.mark.asyncio
-async def test_people_vector_and_similarity_pipeline(client: AsyncClient):
+async def test_people_vector_and_similarity_pipeline(
+    client: AsyncClient, db_session: AsyncSession
+):
     """Hybrid 128-dim vector + inverted-index Top-K similarity ranks related leaders highest."""
     p1 = (
         await client.post(
@@ -270,12 +274,12 @@ async def test_people_vector_and_similarity_pipeline(client: AsyncClient):
             json={"source_id": pid, "target_id": summit["id"], "label": "ATTENDED"},
         )
 
-    await client.post("/api/system/refresh-weights")
-    sim_run = await client.post(
-        "/api/system/compute-similarities?top_k=5&min_score=0.05"
+    from app.batch_jobs import run_batch_job
+
+    await run_batch_job(db_session, "refresh_weights")
+    stats = await run_batch_job(
+        db_session, "compute_similarities", top_k=5, min_score=0.05
     )
-    assert sim_run.status_code == 200
-    stats = sim_run.json()
     assert stats["people_processed"] == 3
     assert stats["vectors_stored"] == 3
     assert stats["vector_dim"] == 128
@@ -295,7 +299,9 @@ async def test_people_vector_and_similarity_pipeline(client: AsyncClient):
 
 
 @pytest.mark.asyncio
-async def test_dedup_across_events_orgs_places_and_publications(client: AsyncClient):
+async def test_dedup_across_events_orgs_places_and_publications(
+    client: AsyncClient, db_session: AsyncSession
+):
     """Verify multi-type deduplication works for events, organizations, places, and publications."""
     # 1. Organizations: "EU" vs "European Union" (alias), and "Acme Corp." vs "The Acme" (suffix/article)
     org_eu_wd = (
@@ -450,9 +456,9 @@ async def test_dedup_across_events_orgs_places_and_publications(client: AsyncCli
         )
     ).json()
 
-    res = await client.post("/api/system/deduplicate?dry_run=false")
-    assert res.status_code == 200
-    stats = res.json()
+    from app.batch_jobs import run_batch_job
+
+    stats = await run_batch_job(db_session, "deduplicate", dry_run=False)
     # Expected merges: EU(1) + Acme(1) + Krakow(1) + adjacent-day Event(1) + Publications(2) = 6
     assert stats["entities_merged"] == 6
 
@@ -507,6 +513,7 @@ async def test_dedup_across_events_orgs_places_and_publications(client: AsyncCli
 @pytest.mark.asyncio
 async def test_dedup_repairs_multilingual_non_persons_and_merges_polish_l_variants(
     client: AsyncClient,
+    db_session: AsyncSession,
 ):
     """Estados Unidos & non-human bios are repaired; Polish ł/Ł variants merge cleanly."""
     us_place = (
@@ -573,9 +580,12 @@ async def test_dedup_repairs_multilingual_non_persons_and_merges_polish_l_varian
     ).json()
     assert p_pl["id"] != p_ascii["id"]
 
-    dedup = await client.post("/api/system/deduplicate?entity_type=person")
-    assert dedup.status_code == 200
-    stats = dedup.json()
+    from app.batch_jobs import run_batch_job
+    from app.models.entity import EntityType
+
+    stats = await run_batch_job(
+        db_session, "deduplicate", entity_type=EntityType.person
+    )
     assert stats["misclassified_repaired"] >= 2
     assert stats["entities_merged"] >= 1
 

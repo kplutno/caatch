@@ -44,6 +44,7 @@ observability:
   elk:
     enabled: true
     kibana:
+      publicUrl: "http://localhost:5601"
       dashboards:
         enabled: true
     filebeat:

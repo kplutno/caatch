@@ -52,10 +52,10 @@ async def test_link_weight_pipeline_persists_pair_weights_and_supports_increment
         )
     ).json()
 
-    # Run full link weight calculation pipeline
-    run1 = await client.post("/api/system/refresh-weights?batch_size=100")
-    assert run1.status_code == 200
-    s1 = run1.json()
+    # Run full link weight calculation batch job
+    from app.batch_jobs import run_batch_job
+
+    s1 = await run_batch_job(db_session, "refresh_weights", batch_size=100)
     assert s1["mode"] == "full"
     assert s1["links_processed"] == 3
     assert s1["links_updated"] == 3
@@ -88,14 +88,12 @@ async def test_link_weight_pipeline_persists_pair_weights_and_supports_increment
     await db_session.commit()
 
     # Incremental refresh with stale_after_hours=6 skips freshly updated links
-    run_inc = await client.post("/api/system/refresh-weights?stale_after_hours=6")
-    assert run_inc.status_code == 200
-    assert run_inc.json()["mode"] == "incremental"
-    assert run_inc.json()["links_processed"] == 0
+    run_inc = await run_batch_job(db_session, "refresh_weights", stale_after_hours=6)
+    assert run_inc["mode"] == "incremental"
+    assert run_inc["links_processed"] == 0
 
     # Full refresh picks up the provenance confidence boost
-    run_full = await client.post("/api/system/refresh-weights")
-    assert run_full.status_code == 200
+    await run_batch_job(db_session, "refresh_weights")
     conns_after = {
         c["id"]: c
         for c in (await client.get("/api/connections?page_size=20")).json()["items"]

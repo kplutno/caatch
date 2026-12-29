@@ -99,7 +99,10 @@ ingestion:
     snapshot: "30 3 * * *"
     compact: "45 3 * * *"
     weights: "0 */6 * * *"
+    promotePublications: "15 */6 * * *"
+    mediaSync: "30 */6 * * *"
     dedup: "15 4 * * *"
+    findDuplicatePeople: "25 4 * * *"
     similarity: "30 4 * * *"
     enrich: "0 5 * * *"
     quality: "45 5 * * *"
@@ -134,6 +137,7 @@ ingestion:
   storylineLlm:
     # Pluggable Storyline headline/summary LLM: heuristic (default) | ollama | llamacpp | openai | gemini | anthropic
     provider: "heuristic"
+    language: "en"
     model: "qwen2.5:0.5b"
     apiBase: ""
     maxCallsPerRun: "60"
@@ -184,6 +188,7 @@ observability:
     kibana:
       image: docker.elastic.co/kibana/kibana:8.17.4
       port: 5601
+      publicUrl: ""
       resources:
         requests:
           cpu: 150m

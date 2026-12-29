@@ -4,11 +4,13 @@ from datetime import UTC, datetime
 
 import pytest
 from httpx import AsyncClient
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 
 @pytest.mark.asyncio
 async def test_journalist_excluded_from_main_feed_and_zero_weight_on_articles(
     client: AsyncClient,
+    db_session: AsyncSession,
 ) -> None:
     now = datetime.now(UTC).replace(tzinfo=None)
 
@@ -78,9 +80,11 @@ async def test_journalist_excluded_from_main_feed_and_zero_weight_on_articles(
     )
     assert j_mention.status_code == 200
 
-    # Run full link weight pipeline
-    wr = await client.post("/api/system/refresh-weights")
-    assert wr.status_code == 200
+    # Run full link weight batch job
+    from app.batch_jobs import run_batch_job
+
+    wr = await run_batch_job(db_session, "refresh_weights")
+    assert wr["links_processed"] >= 1
 
     # 1. Main feed (/api/persons default) MUST exclude journalists
     main_feed = (await client.get("/api/persons")).json()

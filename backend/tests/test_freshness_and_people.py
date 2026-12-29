@@ -3,6 +3,7 @@ from datetime import datetime
 
 import pytest
 from httpx import AsyncClient
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.models.connection import Connection, ConnectionLabel
 from app.models.entity import Entity, EntityType
@@ -206,6 +207,7 @@ def test_ongoing_org_membership_scores_heavier_than_ended_membership() -> None:
 @pytest.mark.asyncio
 async def test_persons_sorted_by_weighted_relevance_and_include_connections(
     client: AsyncClient,
+    db_session: AsyncSession,
 ) -> None:
     # Person A: 1 recent 2026 event + 1 ongoing org membership -> highest score
     p_recent = (
@@ -267,9 +269,11 @@ async def test_persons_sorted_by_weighted_relevance_and_include_connections(
         },
     )
 
-    # Run offline weight pipeline (connections enqueue dirty work instead of blocking writes)
-    wr = await client.post("/api/system/refresh-weights")
-    assert wr.status_code == 200
+    # Run offline weight batch job (connections enqueue dirty work instead of blocking writes)
+    from app.batch_jobs import run_batch_job
+
+    wr = await run_batch_job(db_session, "refresh_weights")
+    assert wr["links_processed"] >= 1
 
     resp = await client.get(
         "/api/persons?sort=relevance&include_connections=true&include_sources=true"

@@ -79,3 +79,33 @@ class EventMentionProjection(SQLModel, table=True):
     article_copies_count: int = Field(default=1)
     payload_json: str = Field(sa_column=Column(Text, nullable=False))
     updated_at: NaiveDatetime = Field(default_factory=_utc_now_naive)
+
+
+class PersonFeedScopeMeta(SQLModel, table=True):
+    """Precomputed scope totals for the homepage People feed (zero runtime COUNT(*))."""
+
+    __tablename__ = "person_feed_scope_meta"
+
+    scope_key: str = Field(
+        sa_column=Column(AutoString(24), primary_key=True),
+    )
+    total_count: int = Field(default=0)
+    materialized_count: int = Field(default=0)
+    updated_at: NaiveDatetime = Field(default_factory=_utc_now_naive)
+
+
+class PersonFeedScopeRank(SQLModel, table=True):
+    """Batch-materialized ranked homepage cards per scope (1 PK range scan, zero compute)."""
+
+    __tablename__ = "person_feed_scope_rank"
+    __table_args__ = (Index("ix_person_feed_scope_person", "person_id"),)
+
+    scope_key: str = Field(
+        sa_column=Column(AutoString(24), primary_key=True),
+    )
+    rank_order: int = Field(primary_key=True)
+    person_id: uuid.UUID = Field(
+        sa_column=Column(UUID(as_uuid=True), nullable=False),
+    )
+    payload_json: str = Field(sa_column=Column(Text, nullable=False))
+    updated_at: NaiveDatetime = Field(default_factory=_utc_now_naive)

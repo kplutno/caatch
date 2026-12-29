@@ -93,9 +93,9 @@ async def test_dedup_records_entity_alias_purges_junk_and_logs_pipeline_run(
         )
     ).json()
 
-    resp = await client.post("/api/system/deduplicate?dry_run=false")
-    assert resp.status_code == 200
-    stats = resp.json()
+    from app.batch_jobs import run_batch_job
+
+    stats = await run_batch_job(db_session, "deduplicate", dry_run=False)
     assert stats["entities_merged"] == 1
     assert stats["misclassified_repaired"] == 2
 
@@ -109,7 +109,7 @@ async def test_dedup_records_entity_alias_purges_junk_and_logs_pipeline_run(
     assert alias.canonical_id == uuid.UUID(canonical["id"])
     assert alias.entity_type == "person"
 
-    # PipelineRun audit log persisted and queryable via API
+    # PipelineRun audit log persisted and queryable via read-only API
     runs_resp = await client.get("/api/system/pipeline-runs?pipeline_name=deduplicate")
     assert runs_resp.status_code == 200
     items = runs_resp.json()["items"]
@@ -129,28 +129,33 @@ async def test_dedup_records_entity_alias_purges_junk_and_logs_pipeline_run(
 
 
 @pytest.mark.asyncio
-async def test_async_pipeline_job_endpoint_runs_and_persists_status(
+async def test_batch_job_runner_persists_status_and_api_has_no_async_compute_jobs(
     client: AsyncClient,
+    db_session: AsyncSession,
 ) -> None:
-    import asyncio
+    from app.batch_jobs import run_batch_job
 
-    resp = await client.post("/api/system/jobs/refresh_weights")
-    assert resp.status_code == 202
-    body = resp.json()
-    assert body["pipeline_name"] == "refresh_weights"
-    assert body["status"] == "running"
-    poll_url = body["poll_url"]
+    # No in-API async or heavy compute endpoints remain exposed
+    for removed_path in (
+        "/api/system/jobs/refresh_weights",
+        "/api/system/refresh-weights",
+        "/api/system/deduplicate",
+        "/api/system/quality-check",
+        "/api/admin/duplicate-people/scan",
+        "/api/admin/media-outlets/seed",
+    ):
+        resp = await client.post(removed_path)
+        assert resp.status_code in {404, 405}, (
+            f"Expected {removed_path} to be removed from API, got {resp.status_code}"
+        )
 
-    # Wait briefly for in-memory SQLite async job to complete
-    final = None
-    for _ in range(40):
-        poll = await client.get(poll_url)
-        assert poll.status_code == 200
-        final = poll.json()
-        if final["status"] in {"succeeded", "failed"}:
-            break
-        await asyncio.sleep(0.02)
+    # Batch runner executes refresh_weights directly and records PipelineRun
+    summary = await run_batch_job(db_session, "refresh_weights")
+    assert summary["mode"] == "full"
 
-    assert final is not None
-    assert final["status"] == "succeeded"
-    assert final["summary"]["mode"] == "full"
+    runs = (
+        await client.get("/api/system/pipeline-runs?pipeline_name=refresh_weights")
+    ).json()["items"]
+    assert len(runs) >= 1
+    assert runs[0]["status"] == "succeeded"
+    assert runs[0]["summary"]["mode"] == "full"

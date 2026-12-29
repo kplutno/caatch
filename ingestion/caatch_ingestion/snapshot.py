@@ -118,6 +118,7 @@ SNAPSHOT_TABLE_SPECS: tuple[SnapshotTableSpec, ...] = (
             ColumnSpec("source_updated_at", "datetime"),
             ColumnSpec("media_leaning", "str"),
             ColumnSpec("media_reliability", "float"),
+            ColumnSpec("media_hidden", "bool", nullable=False),
             ColumnSpec("is_fictional", "bool", nullable=False),
             ColumnSpec("is_journalist", "bool", nullable=False),
             ColumnSpec("is_parent_event", "bool", nullable=False),
@@ -125,6 +126,7 @@ SNAPSHOT_TABLE_SPECS: tuple[SnapshotTableSpec, ...] = (
             ColumnSpec("event_size", "str"),
             ColumnSpec("event_scope", "str"),
             ColumnSpec("subevent_count", "int", nullable=False),
+            ColumnSpec("i18n_json", "str"),
         ),
     ),
     SnapshotTableSpec(
@@ -141,6 +143,8 @@ SNAPSHOT_TABLE_SPECS: tuple[SnapshotTableSpec, ...] = (
             ColumnSpec("reliability_tier", "str", nullable=False),
             ColumnSpec("reliability_score", "float", nullable=False),
             ColumnSpec("is_state_media", "bool", nullable=False),
+            ColumnSpec("is_filtered_out", "bool", nullable=False),
+            ColumnSpec("publication_count", "int", nullable=False),
             ColumnSpec("human_verified", "bool", nullable=False),
             ColumnSpec("notes", "str"),
             ColumnSpec("updated_at", "datetime", nullable=False),
@@ -255,6 +259,27 @@ SNAPSHOT_TABLE_SPECS: tuple[SnapshotTableSpec, ...] = (
         ),
     ),
     SnapshotTableSpec(
+        name="person_feed_scope_meta",
+        primary_keys=("scope_key",),
+        columns=(
+            ColumnSpec("scope_key", "str", nullable=False),
+            ColumnSpec("total_count", "int", nullable=False),
+            ColumnSpec("materialized_count", "int", nullable=False),
+            ColumnSpec("updated_at", "datetime", nullable=False),
+        ),
+    ),
+    SnapshotTableSpec(
+        name="person_feed_scope_rank",
+        primary_keys=("scope_key", "rank_order"),
+        columns=(
+            ColumnSpec("scope_key", "str", nullable=False),
+            ColumnSpec("rank_order", "int", nullable=False),
+            ColumnSpec("person_id", "uuid", nullable=False),
+            ColumnSpec("payload_json", "str", nullable=False),
+            ColumnSpec("updated_at", "datetime", nullable=False),
+        ),
+    ),
+    SnapshotTableSpec(
         name="editorial_feedback",
         primary_keys=("id",),
         keyset_col="id",
@@ -274,6 +299,26 @@ SNAPSHOT_TABLE_SPECS: tuple[SnapshotTableSpec, ...] = (
         ),
     ),
     SnapshotTableSpec(
+        name="person_duplicate_candidate",
+        primary_keys=("id",),
+        keyset_col="id",
+        columns=(
+            ColumnSpec("id", "uuid", nullable=False),
+            ColumnSpec("person_a_id", "uuid", nullable=False),
+            ColumnSpec("person_b_id", "uuid", nullable=False),
+            ColumnSpec("similarity_score", "float", nullable=False),
+            ColumnSpec("description_similarity", "float", nullable=False),
+            ColumnSpec("name_similarity", "float", nullable=False),
+            ColumnSpec("shared_neighbors", "int", nullable=False),
+            ColumnSpec("match_reasons_json", "str"),
+            ColumnSpec("status", "str", nullable=False),
+            ColumnSpec("merged_into_id", "uuid"),
+            ColumnSpec("reviewed_by_email", "str"),
+            ColumnSpec("reviewed_at", "datetime"),
+            ColumnSpec("created_at", "datetime", nullable=False),
+        ),
+    ),
+    SnapshotTableSpec(
         name="pipeline_run",
         primary_keys=("id",),
         keyset_col="id",
@@ -286,6 +331,7 @@ SNAPSHOT_TABLE_SPECS: tuple[SnapshotTableSpec, ...] = (
             ColumnSpec("duration_ms", "float"),
             ColumnSpec("summary_json", "str"),
             ColumnSpec("error_message", "str"),
+            ColumnSpec("error_traceback", "str"),
         ),
     ),
     SnapshotTableSpec(
@@ -585,8 +631,16 @@ def _normalize_frame_to_spec(df: pl.DataFrame, spec: SnapshotTableSpec) -> pl.Da
         if col_spec.name in df.columns:
             exprs.append(pl.col(col_spec.name).cast(col_spec.polars_dtype))
         else:
+            default_val: Any = None
+            if not col_spec.nullable:
+                default_val = {
+                    "bool": False,
+                    "int": 0,
+                    "float": 0.0,
+                    "str": "",
+                }.get(col_spec.kind)
             exprs.append(
-                pl.lit(None).cast(col_spec.polars_dtype).alias(col_spec.name)
+                pl.lit(default_val).cast(col_spec.polars_dtype).alias(col_spec.name)
             )
     return df.select(exprs)
 

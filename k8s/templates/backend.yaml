@@ -92,6 +92,12 @@ spec:
         {{- if and .Values.observability.enabled .Values.observability.elk.enabled }}
         - name: LOGSTASH_HTTP_URL
           value: {{ printf "http://%s-logstash:8080" (include "caatch.fullname" .) | quote }}
+        - name: KIBANA_DATA_VIEW_ID
+          value: {{ printf "%s-%s" (.Values.observability.indexPrefix | default "caatch-logs") .Values.environment | quote }}
+        {{- if .Values.observability.elk.kibana.publicUrl }}
+        - name: KIBANA_PUBLIC_URL
+          value: {{ .Values.observability.elk.kibana.publicUrl | quote }}
+        {{- end }}
         {{- end }}
         - name: CAATCH_JWT_SECRET
           valueFrom:

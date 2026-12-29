@@ -175,6 +175,13 @@ async def read_person_connections(
             description="When entity_type='event', return artificial Storyline entities only (is_parent_event=true)"
         ),
     ] = False,
+    lang: Annotated[
+        str | None,
+        Query(
+            max_length=12,
+            description="Optional ISO-639-1 language code for localized Storyline titles/descriptions",
+        ),
+    ] = None,
     page: int = Query(default=1, ge=1, description="1-based page number"),
     page_size: int = Query(default=15, ge=1, le=100, description="Items per page"),
 ):
@@ -188,6 +195,7 @@ async def read_person_connections(
         event_sort=sort if entity_type == EntityType.event else None,
         major_events_only=major_only and entity_type == EntityType.event,
         storylines_only=storylines_only and entity_type == EntityType.event,
+        lang=lang,
         page=page,
         page_size=page_size,
     )

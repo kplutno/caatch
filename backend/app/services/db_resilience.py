@@ -1,12 +1,14 @@
-"""CockroachDB serializable retry helpers & persistent PipelineRun execution tracking."""
+"""CockroachDB serializable retry helpers, PipelineRun audit tracking, and Kibana log links."""
 
 import asyncio
 import json
 import math
 import random
 import time
+import traceback
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, TypeVar
 
@@ -16,6 +18,7 @@ from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.models.resilience import PipelineRun
+from app.observability import build_kibana_pipeline_logs_url, log_pipeline_event
 
 T = TypeVar("T")
 
@@ -28,6 +31,96 @@ _RETRYABLE_MARKERS: tuple[str, ...] = (
     "abort_reason_pusher_aborted",
     "deadlock detected",
 )
+
+
+@dataclass(frozen=True)
+class PipelineCatalogEntry:
+    pipeline_name: str
+    label: str
+    description: str
+    schedule: str = "Scheduled CronJob"
+    k8s_cronjob: str | None = None
+    execution_mode: str = "k8s_cronjob"
+    trigger_endpoint: str | None = None
+    trigger_method: str = "POST"
+
+
+PIPELINE_CATALOG: tuple[PipelineCatalogEntry, ...] = (
+    PipelineCatalogEntry(
+        pipeline_name="precompute",
+        label="Feed projections & Storylines",
+        description="Embeds active news, unifies multilingual Storylines, and materializes homepage feed pages & event mentions.",
+        schedule="Every 2 min",
+        k8s_cronjob="caatch-precompute-worker",
+    ),
+    PipelineCatalogEntry(
+        pipeline_name="ingest_stream",
+        label="News & RSS ingestion stream",
+        description="Streams GDELT and European/Polish RSS press into Parquet and CockroachDB.",
+        schedule="Every 15 min",
+        k8s_cronjob="caatch-ingest-stream",
+    ),
+    PipelineCatalogEntry(
+        pipeline_name="refresh_weights",
+        label="Relevance & freshness refresh",
+        description="Recomputes link freshness, source corroboration weights, and entity scores.",
+        schedule="Every 6 hours",
+        k8s_cronjob="caatch-weight-refresh",
+    ),
+    PipelineCatalogEntry(
+        pipeline_name="promote_publications",
+        label="Article indexing",
+        description="Promotes raw news provenance URLs into first-class Publication entities.",
+        schedule="Every 6 hours",
+        k8s_cronjob="caatch-promote-publications",
+    ),
+    PipelineCatalogEntry(
+        pipeline_name="media_enrichment",
+        label="Media outlet ratings & visibility",
+        description="Discovers unrated news domains, syncs ratings, and updates UI visibility.",
+        schedule="Every 6 hours",
+        k8s_cronjob="caatch-media-sync",
+    ),
+    PipelineCatalogEntry(
+        pipeline_name="deduplicate",
+        label="Automatic duplicate cleanup",
+        description="Safely merges high-confidence duplicates across people, places, events, and orgs.",
+        schedule="Daily 04:15 UTC",
+        k8s_cronjob="caatch-dedup",
+    ),
+    PipelineCatalogEntry(
+        pipeline_name="find_duplicate_people",
+        label="Duplicate people scan",
+        description="Uses 384-dim biography & name embeddings to queue likely duplicate people for review.",
+        schedule="Daily 04:25 UTC",
+        k8s_cronjob="caatch-find-duplicate-people",
+    ),
+    PipelineCatalogEntry(
+        pipeline_name="compute_similarities",
+        label="Related people calculation",
+        description="Computes Top-K related people vectors and shared context reasons.",
+        schedule="Daily 04:30 UTC",
+        k8s_cronjob="caatch-similarity",
+    ),
+    PipelineCatalogEntry(
+        pipeline_name="enrich_descriptions",
+        label="Biography enrichment",
+        description="Backfills missing or placeholder biographies from Wikipedia.",
+        schedule="Daily 05:00 UTC",
+        k8s_cronjob="caatch-enrich",
+    ),
+    PipelineCatalogEntry(
+        pipeline_name="quality_check",
+        label="Data quality check",
+        description="Runs all 13 automated accuracy, integrity, completeness, and media checks.",
+        schedule="Daily 05:45 UTC",
+        k8s_cronjob="caatch-quality-check",
+    ),
+)
+
+_CATALOG_BY_NAME: dict[str, PipelineCatalogEntry] = {
+    entry.pipeline_name: entry for entry in PIPELINE_CATALOG
+}
 
 
 def is_retryable_db_error(exc: BaseException) -> bool:
@@ -89,7 +182,7 @@ async def record_pipeline_run(
     existing_run_id: uuid.UUID | None = None,
     suppress_errors: bool = False,
 ) -> dict[str, Any]:
-    """Run a pipeline with optional CockroachDB retry and persist a `PipelineRun` audit row."""
+    """Run a pipeline with optional CockroachDB retry, persist `PipelineRun`, and emit ELK telemetry."""
     t0 = time.perf_counter()
     if existing_run_id is not None:
         run_id = existing_run_id
@@ -115,11 +208,18 @@ async def record_pipeline_run(
                 await session.commit()
 
         await run_with_db_retry(session, _mark_succeeded)
+        log_pipeline_event(
+            pipeline_name,
+            run_id=str(run_id),
+            stats={**result, "duration_ms": duration_ms},
+            status="succeeded",
+        )
         return result
     except Exception as exc:
         await session.rollback()
         duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         err_text = f"{type(exc).__name__}: {exc}"[:2000]
+        tb_text = traceback.format_exc()[-8000:]
 
         async def _mark_failed() -> None:
             persisted = await session.get(PipelineRun, run_id)
@@ -128,12 +228,22 @@ async def record_pipeline_run(
                 persisted.finished_at = datetime.now(UTC).replace(tzinfo=None)
                 persisted.duration_ms = duration_ms
                 persisted.error_message = err_text
+                persisted.error_traceback = tb_text
                 session.add(persisted)
                 await session.commit()
 
         await run_with_db_retry(session, _mark_failed)
+        log_pipeline_event(
+            pipeline_name,
+            run_id=str(run_id),
+            stats={"duration_ms": duration_ms, "error": err_text},
+            status="failed",
+            error_type=type(exc).__name__,
+            error_message=err_text,
+            error_traceback=tb_text,
+        )
         if suppress_errors:
-            return {"status": "failed", "error": err_text}
+            return {"status": "failed", "run_id": str(run_id), "error": err_text}
         raise
 
 
@@ -153,6 +263,14 @@ def _serialize_pipeline_run(row: PipelineRun) -> dict[str, Any]:
         "duration_ms": row.duration_ms,
         "summary": summary,
         "error_message": row.error_message,
+        "error_traceback": row.error_traceback,
+        "kibana_logs_url": build_kibana_pipeline_logs_url(
+            run_id=str(row.id),
+            pipeline_name=row.pipeline_name,
+            started_at=row.started_at,
+            finished_at=row.finished_at,
+            status=row.status,
+        ),
     }
 
 
@@ -217,3 +335,85 @@ async def list_pipeline_runs_paginated(
         "page_size": page_size,
         "total_pages": total_pages,
     }
+
+
+async def get_pipeline_catalog(session: AsyncSession) -> list[dict[str, Any]]:
+    """Return one summary tile per pipeline (latest run + count); history loads on demand."""
+    # Single grouped query for per-pipeline run counts & latest timestamp
+    agg_rows = (
+        await session.exec(
+            select(
+                col(PipelineRun.pipeline_name),
+                func.count(),
+                func.max(col(PipelineRun.started_at)),
+            ).group_by(col(PipelineRun.pipeline_name))
+        )
+    ).all()
+    counts_by_name: dict[str, int] = {}
+    extra_names: list[str] = []
+    for pname, cnt, _max_ts in agg_rows:
+        counts_by_name[str(pname)] = int(cnt)
+        if str(pname) not in _CATALOG_BY_NAME:
+            extra_names.append(str(pname))
+
+    # Fetch only the latest 1 run per pipeline using a window function
+    ranked_subq = select(
+        col(PipelineRun.id).label("rid"),
+        func.row_number()
+        .over(
+            partition_by=col(PipelineRun.pipeline_name),
+            order_by=(
+                col(PipelineRun.started_at).desc(),
+                col(PipelineRun.id).desc(),
+            ),
+        )
+        .label("rn"),
+    ).subquery()
+    latest_ids = [
+        r[0]
+        for r in (
+            await session.execute(
+                select(ranked_subq.c.rid).where(ranked_subq.c.rn == 1)
+            )
+        ).all()
+    ]
+    latest_by_name: dict[str, dict[str, Any]] = {}
+    if latest_ids:
+        latest_rows = (
+            await session.exec(
+                select(PipelineRun).where(col(PipelineRun.id).in_(latest_ids))
+            )
+        ).all()
+        for row in latest_rows:
+            latest_by_name[row.pipeline_name] = _serialize_pipeline_run(row)
+
+    ordered_entries: list[PipelineCatalogEntry] = [
+        *PIPELINE_CATALOG,
+        *(
+            PipelineCatalogEntry(
+                pipeline_name=pname,
+                label=pname.replace("_", " ").capitalize(),
+                description="Recorded background or ingestion pipeline.",
+                trigger_endpoint=None,
+            )
+            for pname in sorted(extra_names)
+        ),
+    ]
+
+    items: list[dict[str, Any]] = []
+    for entry in ordered_entries:
+        items.append(
+            {
+                "pipeline_name": entry.pipeline_name,
+                "label": entry.label,
+                "description": entry.description,
+                "schedule": entry.schedule,
+                "k8s_cronjob": entry.k8s_cronjob,
+                "execution_mode": entry.execution_mode,
+                "trigger_endpoint": entry.trigger_endpoint,
+                "trigger_method": entry.trigger_method,
+                "total_runs": counts_by_name.get(entry.pipeline_name, 0),
+                "latest_run": latest_by_name.get(entry.pipeline_name),
+            }
+        )
+    return items

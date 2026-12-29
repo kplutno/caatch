@@ -76,8 +76,10 @@ async def test_source_name_pushdown_and_sql_windowed_top_connections(
     )
     await db_session.commit()
 
-    # Run link weight pipeline so connection freshness/weight are populated
-    await client.post("/api/system/refresh-weights")
+    # Run link weight batch job so connection freshness/weight are populated
+    from app.batch_jobs import run_batch_job
+
+    await run_batch_job(db_session, "refresh_weights")
 
     # Query with source_name=wikipedia + windowed top connections (max 10 events)
     resp = await client.get(

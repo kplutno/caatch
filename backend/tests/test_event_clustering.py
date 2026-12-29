@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import AsyncClient
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.services.event_clustering_pipeline import (
     build_hybrid_embedding,
@@ -51,6 +52,7 @@ def test_lightweight_embeddings_align_inflected_polish_and_cross_lingual_entitie
 @pytest.mark.asyncio
 async def test_event_driven_publication_creation_groups_to_active_event_and_skips_old_events(
     client: AsyncClient,
+    db_session: AsyncSession,
 ) -> None:
     now = datetime.now(UTC).replace(tzinfo=None)
     # Create an active recent event and an old historical event (> 7 days ago)
@@ -92,11 +94,12 @@ async def test_event_driven_publication_creation_groups_to_active_event_and_skip
         )
     ).json()
 
-    # Offline/nearline clustering pipeline embeds the new publication and matches active events
-    first_run = await client.post("/api/system/cluster-events?only_unembedded=true")
-    assert first_run.status_code == 200
-    assert first_run.json()["publications_scanned"] == 1
-    assert first_run.json()["links_created"] >= 1
+    # Offline/nearline clustering batch job embeds the new publication and matches active events
+    from app.batch_jobs import run_batch_job
+
+    first_run = await run_batch_job(db_session, "cluster_events", only_unembedded=True)
+    assert first_run["publications_scanned"] == 1
+    assert first_run["links_created"] >= 1
 
     # The active event gained the new publication as a mention
     active_pubs = (
@@ -110,10 +113,8 @@ async def test_event_driven_publication_creation_groups_to_active_event_and_skip
     ]
     assert all(p["counterpart_id"] != new_pub["id"] for p in old_pubs)
 
-    # Repeat incremental run skips already-embedded publications (0 redundant work!)
-    inc_resp = await client.post("/api/system/cluster-events?only_unembedded=true")
-    assert inc_resp.status_code == 200
-    inc_stats = inc_resp.json()
+    # Repeat incremental batch run skips already-embedded publications (0 redundant work!)
+    inc_stats = await run_batch_job(db_session, "cluster_events", only_unembedded=True)
     assert inc_stats["mode"] == "incremental"
     assert inc_stats["publications_scanned"] == 0
     assert inc_stats["links_created"] == 0

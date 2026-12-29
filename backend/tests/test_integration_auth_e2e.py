@@ -97,13 +97,13 @@ async def test_end_to_end_authenticated_moderation_media_weighting_and_public_fe
     assert login.status_code == 200
     csrf_hdr = {CSRF_HEADER_NAME: login.json()["csrf_token"]}
 
-    # 3. Admin seeds media outlets (Reuters=0.96 high vs Daily Mail=0.42 low) and refreshes weights
-    seed = await anon_client.post("/api/admin/media-outlets/seed", headers=csrf_hdr)
-    assert seed.status_code == 200
-    assert seed.json()["publications_matched"] == 2
+    # 3. Batch media_enrichment & refresh_weights jobs (Reuters=0.96 high vs Daily Mail=0.42 low)
+    from app.batch_jobs import run_batch_job
 
-    weights = await anon_client.post("/api/system/refresh-weights", headers=csrf_hdr)
-    assert weights.status_code == 200
+    seed = await run_batch_job(db_session, "media_enrichment")
+    assert seed["publications_matched"] == 2
+
+    await run_batch_job(db_session, "refresh_weights")
 
     # 4. Admin curates Jarosław Kaczyński's placeholder biography (locking origin='manual')
     patch_bio = await anon_client.patch(
@@ -116,10 +116,9 @@ async def test_end_to_end_authenticated_moderation_media_weighting_and_public_fe
     assert patch_bio.status_code == 200
     assert patch_bio.json()["origin"] == "manual"
 
-    # 5. Admin runs 13-check quality evaluation
-    qc = await anon_client.post("/api/system/quality-check", headers=csrf_hdr)
-    assert qc.status_code == 200
-    assert len(qc.json()["checks"]) == 13
+    # 5. Batch 13-check quality evaluation job
+    qc = await run_batch_job(db_session, "quality_check")
+    assert len(qc["checks"]) == 13
 
     # 6. Public People Feed returns Jarosław Kaczyński with reliable event ranked ABOVE tabloid event!
     feed = await anon_client.get(

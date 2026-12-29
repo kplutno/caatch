@@ -14,8 +14,9 @@ import sys
 import time
 import uuid
 from contextvars import ContextVar
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
@@ -184,33 +185,122 @@ def _status_class(status_code: int) -> str:
     return "5xx"
 
 
+def build_kibana_pipeline_logs_url(
+    *,
+    run_id: str,
+    pipeline_name: str,
+    started_at: datetime,
+    finished_at: datetime | None = None,
+    status: str = "failed",
+) -> str | None:
+    """Build a direct Kibana Discover URL scoped to a pipeline run's exact ID, name, and time window.
+
+    Returns `None` when no Kibana public URL is configured outside dev ELK.
+    """
+    public_url = os.getenv("KIBANA_PUBLIC_URL", "").strip().rstrip("/")
+    if not public_url:
+        if (
+            os.getenv("ENVIRONMENT", "dev").lower() == "dev"
+            and os.getenv("LOGSTASH_HTTP_URL", "").strip()
+        ):
+            public_url = "http://localhost:5601"
+        else:
+            return None
+
+    env = os.getenv("ENVIRONMENT", "dev").strip() or "dev"
+    data_view_id = os.getenv("KIBANA_DATA_VIEW_ID", "").strip() or f"caatch-logs-{env}"
+
+    start_utc = (
+        started_at.replace(tzinfo=UTC)
+        if started_at.tzinfo is None
+        else started_at.astimezone(UTC)
+    )
+    end_ref = finished_at or (start_utc.replace(tzinfo=None) + timedelta(minutes=5))
+    end_utc = (
+        end_ref.replace(tzinfo=UTC)
+        if end_ref.tzinfo is None
+        else end_ref.astimezone(UTC)
+    )
+    win_from = (start_utc - timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    win_to = (end_utc + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    safe_run_id = re.sub(r"[^A-Za-z0-9._-]", "", run_id)
+    safe_pipe = re.sub(r"[^A-Za-z0-9._-]", "", pipeline_name)
+    if status == "failed":
+        kql = (
+            f'pipeline.run_id:"{safe_run_id}" or '
+            f'(pipeline.name:"{safe_pipe}" and (event.outcome:"failed" or level:"ERROR"))'
+        )
+    else:
+        kql = f'pipeline.run_id:"{safe_run_id}" or pipeline.name:"{safe_pipe}"'
+
+    # Escape single quotes for Kibana RISON query string
+    kql_rison = kql.replace("'", "!'")
+    g_state = f"(time:(from:'{win_from}',to:'{win_to}'))"
+    a_state = (
+        f"(columns:!(level,service.name,pipeline.name,pipeline.run_id,"
+        f"error.type,error.message,message),"
+        f"dataViewId:'{data_view_id}',"
+        f"query:(language:kuery,query:'{kql_rison}'),"
+        f"sort:!(!('@timestamp',desc)))"
+    )
+    return (
+        f"{public_url}/app/discover#/"
+        f"?_g={quote(g_state, safe="():,!-*'")}"
+        f"&_a={quote(a_state, safe="():,!-*'")}"
+    )
+
+
 def log_pipeline_event(
     pipeline_name: str,
     *,
     stats: dict[str, Any],
     status: str = "success",
+    run_id: str | None = None,
+    error_type: str | None = None,
+    error_message: str | None = None,
+    error_traceback: str | None = None,
 ) -> None:
-    """Emit a structured telemetry event for a completed backend pipeline run."""
+    """Emit a structured telemetry event for a backend pipeline run (correlated by `pipeline.run_id`)."""
     duration_ms = float(stats.get("duration_ms") or 0.0)
+    is_error = status.lower() in {"failed", "failure", "error"}
+    pipeline_payload: dict[str, Any] = {
+        "name": pipeline_name,
+        "status": status,
+        "duration_ms": duration_ms,
+        "stats": stats,
+    }
+    if run_id:
+        pipeline_payload["run_id"] = run_id
+
     event_fields: dict[str, Any] = {
         "event": {"kind": "pipeline_run", "category": "pipeline", "outcome": status},
-        "pipeline": {
-            "name": pipeline_name,
-            "duration_ms": duration_ms,
-            "stats": stats,
-        },
+        "pipeline": pipeline_payload,
         "latency_ms": duration_ms,
     }
-    obs_logger.info(
-        f"pipeline.{pipeline_name} completed in {duration_ms:.1f}ms",
-        extra=event_fields,
+    if is_error or error_message or error_traceback:
+        event_fields["error"] = {
+            "type": error_type or "PipelineError",
+            "message": error_message or str(stats.get("error") or ""),
+            "stack_trace": error_traceback or "",
+        }
+
+    msg = (
+        f"pipeline.{pipeline_name} FAILED in {duration_ms:.1f}ms: {error_message or 'unknown error'}"
+        if is_error
+        else f"pipeline.{pipeline_name} completed in {duration_ms:.1f}ms"
     )
+    if is_error:
+        obs_logger.error(msg, extra=event_fields)
+    else:
+        obs_logger.info(msg, extra=event_fields)
+
     _schedule_ship(
         {
             "@timestamp": datetime.now(UTC).isoformat(),
-            "level": "INFO" if status == "success" else "ERROR",
+            "level": "ERROR" if is_error else "INFO",
             "logger": "caatch.pipeline",
-            "message": f"pipeline.{pipeline_name} completed in {duration_ms:.1f}ms",
+            "message": msg,
             "service": {
                 "name": "backend",
                 "version": os.getenv("IMAGE_TAG", "local-dev"),

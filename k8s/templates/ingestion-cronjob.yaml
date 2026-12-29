@@ -2,15 +2,9 @@
 {{- $fullName := include "caatch.fullname" . -}}
 {{- $secretName := include "caatch.secretName" . -}}
 {{- $saName := include "caatch.serviceAccountName" . -}}
-{{- $recomputeUrl := printf "http://%s-backend:%v/api/system/refresh-weights" $fullName .Values.backend.service.port -}}
-{{- $streamRecomputeUrl := printf "http://%s-backend:%v/api/system/jobs/refresh_weights?stale_after_hours=6" $fullName .Values.backend.service.port -}}
-{{- $dedupUrl := printf "http://%s-backend:%v/api/system/deduplicate" $fullName .Values.backend.service.port -}}
-{{- $similarityUrl := printf "http://%s-backend:%v/api/system/compute-similarities" $fullName .Values.backend.service.port -}}
-{{- $enrichUrl := printf "http://%s-backend:%v/api/system/enrich-descriptions" $fullName .Values.backend.service.port -}}
-{{- $qualityUrl := printf "http://%s-backend:%v/api/system/quality-check" $fullName .Values.backend.service.port -}}
 
 {{- if eq .Values.ingestion.mode "cronjob" }}
-# 1. Frequent low-memory streaming CronJob (live delta + automatic failed-window backfill)
+# 1. Frequent low-memory streaming CronJob (live GDELT + RSS delta + inline precompute)
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -75,15 +69,6 @@ spec:
                   secretKeyRef:
                     name: {{ $secretName }}
                     key: database-url
-              - name: INTERNAL_SERVICE_TOKEN
-                valueFrom:
-                  secretKeyRef:
-                    name: {{ $secretName }}
-                    key: internal-service-token
-              {{- if .Values.ingestion.autoLoad }}
-              - name: RECOMPUTE_SCORES_URL
-                value: {{ $streamRecomputeUrl | quote }}
-              {{- end }}
               - name: POLARS_MAX_THREADS
                 value: {{ .Values.ingestion.polarsMaxThreads | quote }}
               - name: ENVIRONMENT
@@ -104,6 +89,8 @@ spec:
               {{- end }}
               - name: CAATCH_STORYLINE_LLM_PROVIDER
                 value: {{ .Values.ingestion.storylineLlm.provider | quote }}
+              - name: CAATCH_STORYLINE_LANGUAGE
+                value: {{ .Values.ingestion.storylineLlm.language | default "en" | quote }}
               - name: CAATCH_STORYLINE_LLM_MODEL
                 value: {{ .Values.ingestion.storylineLlm.model | quote }}
               - name: CAATCH_STORYLINE_LLM_MAX_CALLS
@@ -202,6 +189,8 @@ spec:
               {{- end }}
               - name: CAATCH_STORYLINE_LLM_PROVIDER
                 value: {{ .Values.ingestion.storylineLlm.provider | quote }}
+              - name: CAATCH_STORYLINE_LANGUAGE
+                value: {{ .Values.ingestion.storylineLlm.language | default "en" | quote }}
               - name: CAATCH_STORYLINE_LLM_MODEL
                 value: {{ .Values.ingestion.storylineLlm.model | quote }}
               - name: CAATCH_STORYLINE_LLM_MAX_CALLS
@@ -232,7 +221,7 @@ spec:
               emptyDir: {}
               {{- end }}
 ---
-# 3. Nightly Parquet compaction, raw snapshot pruning & score decay maintenance
+# 3. Nightly Parquet compaction & raw snapshot pruning CronJob
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -298,6 +287,8 @@ spec:
               {{- end }}
               - name: CAATCH_STORYLINE_LLM_PROVIDER
                 value: {{ .Values.ingestion.storylineLlm.provider | quote }}
+              - name: CAATCH_STORYLINE_LANGUAGE
+                value: {{ .Values.ingestion.storylineLlm.language | default "en" | quote }}
               - name: CAATCH_STORYLINE_LLM_MODEL
                 value: {{ .Values.ingestion.storylineLlm.model | quote }}
               - name: CAATCH_STORYLINE_LLM_MAX_CALLS
@@ -328,14 +319,14 @@ spec:
               emptyDir: {}
               {{- end }}
 ---
-# 4. Periodic Link Weight Calculation Pipeline CronJob
+# 4. Periodic Link Weight Calculation Batch CronJob (direct DB execution, zero API calls)
 apiVersion: batch/v1
 kind: CronJob
 metadata:
   name: {{ $fullName }}-weight-refresh
   labels:
     {{- include "caatch.labels" . | nindent 4 }}
-    app: ingestion
+    app: batch-jobs
     job: weight-refresh
 spec:
   schedule: {{ .Values.ingestion.schedules.weights | quote }}
@@ -352,7 +343,7 @@ spec:
         metadata:
           labels:
             {{- include "caatch.selectorLabels" . | nindent 12 }}
-            app: ingestion
+            app: batch-jobs
             job: weight-refresh
         spec:
           serviceAccountName: {{ $saName }}
@@ -367,48 +358,181 @@ spec:
           restartPolicy: OnFailure
           containers:
           - name: weight-refresh
-            image: "{{ .Values.ingestion.image.repository }}:{{ .Values.ingestion.image.tag }}"
-            imagePullPolicy: {{ .Values.ingestion.image.pullPolicy }}
+            image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
+            imagePullPolicy: {{ .Values.backend.image.pullPolicy }}
+            command: ["python", "-m", "app.batch_jobs", "refresh_weights"]
             args:
-              - refresh-weights
-              - --url
-              - {{ $recomputeUrl | quote }}
               - --stale-after-hours
               - {{ .Values.ingestion.weightRefreshStaleAfterHours | quote }}
               - --batch-size
               - {{ .Values.ingestion.weightRefreshBatchSize | quote }}
-              - --max-retries
-              - {{ .Values.ingestion.retry.maxAttempts | quote }}
-              - --backoff-base
-              - {{ .Values.ingestion.retry.baseDelaySeconds | quote }}
-              - --backoff-max
-              - {{ .Values.ingestion.retry.maxDelaySeconds | quote }}
-            resources:
-              requests:
-                cpu: 25m
-                memory: 64Mi
-              limits:
-                cpu: 250m
-                memory: 256Mi
             env:
-              - name: INTERNAL_SERVICE_TOKEN
+              - name: DATABASE_URL
                 valueFrom:
                   secretKeyRef:
                     name: {{ $secretName }}
-                    key: internal-service-token
+                    key: database-url
+              - name: ENVIRONMENT
+                value: {{ .Values.environment | quote }}
+              - name: IMAGE_TAG
+                value: {{ .Values.backend.image.tag | quote }}
+              - name: LOG_FORMAT
+                value: {{ .Values.observability.logging.format | quote }}
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                cpu: 1000m
+                memory: 1024Mi
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:
                 drop: ["ALL"]
 ---
-# 5. Nightly Context-Aware Entity Deduplication Pipeline CronJob
+# 5. Periodic Publication Promotion Batch CronJob (direct DB execution)
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullName }}-promote-publications
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: batch-jobs
+    job: promote-publications
+spec:
+  schedule: {{ .Values.ingestion.schedules.promotePublications | default "15 */6 * * *" | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      backoffLimit: {{ .Values.ingestion.backoffLimit }}
+      activeDeadlineSeconds: {{ .Values.ingestion.activeDeadlineSeconds }}
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            {{- include "caatch.selectorLabels" . | nindent 12 }}
+            app: batch-jobs
+            job: promote-publications
+        spec:
+          serviceAccountName: {{ $saName }}
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          restartPolicy: OnFailure
+          containers:
+          - name: promote-publications
+            image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
+            imagePullPolicy: {{ .Values.backend.image.pullPolicy }}
+            command: ["python", "-m", "app.batch_jobs", "promote_publications"]
+            args:
+              - --limit
+              - "5000"
+            env:
+              - name: DATABASE_URL
+                valueFrom:
+                  secretKeyRef:
+                    name: {{ $secretName }}
+                    key: database-url
+              - name: ENVIRONMENT
+                value: {{ .Values.environment | quote }}
+              - name: IMAGE_TAG
+                value: {{ .Values.backend.image.tag | quote }}
+              - name: LOG_FORMAT
+                value: {{ .Values.observability.logging.format | quote }}
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                cpu: 1000m
+                memory: 1024Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+---
+# 6. Periodic Media Ratings & UI Visibility Sync Batch CronJob (direct DB execution)
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullName }}-media-sync
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: batch-jobs
+    job: media-sync
+spec:
+  schedule: {{ .Values.ingestion.schedules.mediaSync | default "30 */6 * * *" | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      backoffLimit: {{ .Values.ingestion.backoffLimit }}
+      activeDeadlineSeconds: {{ .Values.ingestion.activeDeadlineSeconds }}
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            {{- include "caatch.selectorLabels" . | nindent 12 }}
+            app: batch-jobs
+            job: media-sync
+        spec:
+          serviceAccountName: {{ $saName }}
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          restartPolicy: OnFailure
+          containers:
+          - name: media-sync
+            image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
+            imagePullPolicy: {{ .Values.backend.image.pullPolicy }}
+            command: ["python", "-m", "app.batch_jobs", "media_enrichment"]
+            env:
+              - name: DATABASE_URL
+                valueFrom:
+                  secretKeyRef:
+                    name: {{ $secretName }}
+                    key: database-url
+              - name: ENVIRONMENT
+                value: {{ .Values.environment | quote }}
+              - name: IMAGE_TAG
+                value: {{ .Values.backend.image.tag | quote }}
+              - name: LOG_FORMAT
+                value: {{ .Values.observability.logging.format | quote }}
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                cpu: 1000m
+                memory: 1024Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+---
+# 7. Nightly Context-Aware Entity Deduplication Batch CronJob (direct DB execution)
 apiVersion: batch/v1
 kind: CronJob
 metadata:
   name: {{ $fullName }}-dedup
   labels:
     {{- include "caatch.labels" . | nindent 4 }}
-    app: ingestion
+    app: batch-jobs
     job: dedup
 spec:
   schedule: {{ .Values.ingestion.schedules.dedup | quote }}
@@ -425,7 +549,7 @@ spec:
         metadata:
           labels:
             {{- include "caatch.selectorLabels" . | nindent 12 }}
-            app: ingestion
+            app: batch-jobs
             job: dedup
         spec:
           serviceAccountName: {{ $saName }}
@@ -440,48 +564,125 @@ spec:
           restartPolicy: OnFailure
           containers:
           - name: dedup
-            image: "{{ .Values.ingestion.image.repository }}:{{ .Values.ingestion.image.tag }}"
-            imagePullPolicy: {{ .Values.ingestion.image.pullPolicy }}
+            image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
+            imagePullPolicy: {{ .Values.backend.image.pullPolicy }}
+            command: ["python", "-m", "app.batch_jobs", "deduplicate"]
             args:
-              - deduplicate
-              - --url
-              - {{ $dedupUrl | quote }}
               - --min-similarity
               - {{ .Values.ingestion.dedupMinSimilarity | quote }}
               - --max-merges
               - {{ .Values.ingestion.dedupMaxMerges | quote }}
-              - --max-retries
-              - {{ .Values.ingestion.retry.maxAttempts | quote }}
-              - --backoff-base
-              - {{ .Values.ingestion.retry.baseDelaySeconds | quote }}
-              - --backoff-max
-              - {{ .Values.ingestion.retry.maxDelaySeconds | quote }}
-            resources:
-              requests:
-                cpu: 25m
-                memory: 64Mi
-              limits:
-                cpu: 250m
-                memory: 256Mi
             env:
-              - name: INTERNAL_SERVICE_TOKEN
+              - name: DATABASE_URL
                 valueFrom:
                   secretKeyRef:
                     name: {{ $secretName }}
-                    key: internal-service-token
+                    key: database-url
+              - name: ENVIRONMENT
+                value: {{ .Values.environment | quote }}
+              - name: IMAGE_TAG
+                value: {{ .Values.backend.image.tag | quote }}
+              - name: LOG_FORMAT
+                value: {{ .Values.observability.logging.format | quote }}
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                cpu: 1000m
+                memory: 1024Mi
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:
                 drop: ["ALL"]
 ---
-# 6. Nightly Hybrid People Vector & Top-K Similarity Pipeline CronJob
+# 8. Nightly ONNX Embedding Duplicate People Discovery CronJob (populates HITL review queue)
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullName }}-find-duplicate-people
+  labels:
+    {{- include "caatch.labels" . | nindent 4 }}
+    app: ingestion
+    job: find-duplicate-people
+spec:
+  schedule: {{ .Values.ingestion.schedules.findDuplicatePeople | default "25 4 * * *" | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 900
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            {{- include "caatch.selectorLabels" . | nindent 12 }}
+            app: ingestion
+            job: find-duplicate-people
+        spec:
+          serviceAccountName: {{ $saName }}
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          restartPolicy: OnFailure
+          containers:
+          - name: find-duplicate-people
+            image: "{{ .Values.ingestion.image.repository }}:{{ .Values.ingestion.image.tag }}"
+            imagePullPolicy: {{ .Values.ingestion.image.pullPolicy }}
+            args:
+              - find-duplicate-people
+              - --max-people
+              - "6000"
+              - --min-score
+              - "0.70"
+              - --max-candidates
+              - "250"
+            env:
+              - name: DATABASE_URL
+                valueFrom:
+                  secretKeyRef:
+                    name: {{ $secretName }}
+                    key: database-url
+              - name: ENVIRONMENT
+                value: {{ .Values.environment | quote }}
+              - name: IMAGE_TAG
+                value: {{ .Values.ingestion.image.tag | quote }}
+              - name: LOG_FORMAT
+                value: {{ .Values.observability.logging.format | quote }}
+              - name: CAATCH_EMBEDDING_BACKEND
+                value: {{ .Values.ingestion.embeddings.backend | quote }}
+              - name: CAATCH_EMBEDDING_MODEL
+                value: {{ .Values.ingestion.embeddings.model | quote }}
+              - name: CAATCH_EMBEDDING_THREADS
+                value: {{ .Values.ingestion.embeddings.threads | quote }}
+            resources:
+              requests:
+                cpu: 200m
+                memory: 512Mi
+              limits:
+                cpu: 2000m
+                memory: 1536Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+---
+# 9. Nightly Hybrid People Vector & Top-K Similarity Batch CronJob (direct DB execution)
 apiVersion: batch/v1
 kind: CronJob
 metadata:
   name: {{ $fullName }}-similarity
   labels:
     {{- include "caatch.labels" . | nindent 4 }}
-    app: ingestion
+    app: batch-jobs
     job: similarity
 spec:
   schedule: {{ .Values.ingestion.schedules.similarity | quote }}
@@ -498,7 +699,7 @@ spec:
         metadata:
           labels:
             {{- include "caatch.selectorLabels" . | nindent 12 }}
-            app: ingestion
+            app: batch-jobs
             job: similarity
         spec:
           serviceAccountName: {{ $saName }}
@@ -513,48 +714,46 @@ spec:
           restartPolicy: OnFailure
           containers:
           - name: similarity
-            image: "{{ .Values.ingestion.image.repository }}:{{ .Values.ingestion.image.tag }}"
-            imagePullPolicy: {{ .Values.ingestion.image.pullPolicy }}
+            image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
+            imagePullPolicy: {{ .Values.backend.image.pullPolicy }}
+            command: ["python", "-m", "app.batch_jobs", "compute_similarities"]
             args:
-              - compute-similarities
-              - --url
-              - {{ $similarityUrl | quote }}
               - --top-k
               - {{ .Values.ingestion.similarityTopK | quote }}
               - --min-score
               - {{ .Values.ingestion.similarityMinScore | quote }}
-              - --max-retries
-              - {{ .Values.ingestion.retry.maxAttempts | quote }}
-              - --backoff-base
-              - {{ .Values.ingestion.retry.baseDelaySeconds | quote }}
-              - --backoff-max
-              - {{ .Values.ingestion.retry.maxDelaySeconds | quote }}
-            resources:
-              requests:
-                cpu: 25m
-                memory: 64Mi
-              limits:
-                cpu: 250m
-                memory: 256Mi
             env:
-              - name: INTERNAL_SERVICE_TOKEN
+              - name: DATABASE_URL
                 valueFrom:
                   secretKeyRef:
                     name: {{ $secretName }}
-                    key: internal-service-token
+                    key: database-url
+              - name: ENVIRONMENT
+                value: {{ .Values.environment | quote }}
+              - name: IMAGE_TAG
+                value: {{ .Values.backend.image.tag | quote }}
+              - name: LOG_FORMAT
+                value: {{ .Values.observability.logging.format | quote }}
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                cpu: 1000m
+                memory: 1024Mi
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:
                 drop: ["ALL"]
 ---
-# 7. Nightly Wikipedia Bio Enrichment Pipeline CronJob
+# 10. Nightly Wikipedia Bio Enrichment Batch CronJob (direct DB execution)
 apiVersion: batch/v1
 kind: CronJob
 metadata:
   name: {{ $fullName }}-enrich
   labels:
     {{- include "caatch.labels" . | nindent 4 }}
-    app: ingestion
+    app: batch-jobs
     job: enrich
 spec:
   schedule: {{ .Values.ingestion.schedules.enrich | quote }}
@@ -571,7 +770,7 @@ spec:
         metadata:
           labels:
             {{- include "caatch.selectorLabels" . | nindent 12 }}
-            app: ingestion
+            app: batch-jobs
             job: enrich
         spec:
           serviceAccountName: {{ $saName }}
@@ -586,46 +785,44 @@ spec:
           restartPolicy: OnFailure
           containers:
           - name: enrich
-            image: "{{ .Values.ingestion.image.repository }}:{{ .Values.ingestion.image.tag }}"
-            imagePullPolicy: {{ .Values.ingestion.image.pullPolicy }}
+            image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
+            imagePullPolicy: {{ .Values.backend.image.pullPolicy }}
+            command: ["python", "-m", "app.batch_jobs", "enrich_descriptions"]
             args:
-              - enrich-descriptions
-              - --url
-              - {{ $enrichUrl | quote }}
               - --limit
               - {{ .Values.ingestion.enrichLimit | quote }}
-              - --max-retries
-              - {{ .Values.ingestion.retry.maxAttempts | quote }}
-              - --backoff-base
-              - {{ .Values.ingestion.retry.baseDelaySeconds | quote }}
-              - --backoff-max
-              - {{ .Values.ingestion.retry.maxDelaySeconds | quote }}
-            resources:
-              requests:
-                cpu: 25m
-                memory: 64Mi
-              limits:
-                cpu: 250m
-                memory: 256Mi
             env:
-              - name: INTERNAL_SERVICE_TOKEN
+              - name: DATABASE_URL
                 valueFrom:
                   secretKeyRef:
                     name: {{ $secretName }}
-                    key: internal-service-token
+                    key: database-url
+              - name: ENVIRONMENT
+                value: {{ .Values.environment | quote }}
+              - name: IMAGE_TAG
+                value: {{ .Values.backend.image.tag | quote }}
+              - name: LOG_FORMAT
+                value: {{ .Values.observability.logging.format | quote }}
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                cpu: 1000m
+                memory: 1024Mi
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:
                 drop: ["ALL"]
 ---
-# 8. Nightly Automated Data Quality & Golden-Link Verification CronJob
+# 11. Nightly Automated Data Quality & Golden-Link Verification Batch CronJob (direct DB execution)
 apiVersion: batch/v1
 kind: CronJob
 metadata:
   name: {{ $fullName }}-quality-check
   labels:
     {{- include "caatch.labels" . | nindent 4 }}
-    app: ingestion
+    app: batch-jobs
     job: quality-check
 spec:
   schedule: {{ .Values.ingestion.schedules.quality | quote }}
@@ -642,7 +839,7 @@ spec:
         metadata:
           labels:
             {{- include "caatch.selectorLabels" . | nindent 12 }}
-            app: ingestion
+            app: batch-jobs
             job: quality-check
         spec:
           serviceAccountName: {{ $saName }}
@@ -657,40 +854,38 @@ spec:
           restartPolicy: OnFailure
           containers:
           - name: quality-check
-            image: "{{ .Values.ingestion.image.repository }}:{{ .Values.ingestion.image.tag }}"
-            imagePullPolicy: {{ .Values.ingestion.image.pullPolicy }}
+            image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
+            imagePullPolicy: {{ .Values.backend.image.pullPolicy }}
+            command: ["python", "-m", "app.batch_jobs", "quality_check"]
             args:
-              - quality-check
-              - --url
-              - {{ $qualityUrl | quote }}
-              - --min-score
+              - --quality-min-score
               - {{ .Values.ingestion.qualityMinScore | quote }}
               - --fail-on-error
-              - --max-retries
-              - {{ .Values.ingestion.retry.maxAttempts | quote }}
-              - --backoff-base
-              - {{ .Values.ingestion.retry.baseDelaySeconds | quote }}
-              - --backoff-max
-              - {{ .Values.ingestion.retry.maxDelaySeconds | quote }}
-            resources:
-              requests:
-                cpu: 25m
-                memory: 64Mi
-              limits:
-                cpu: 250m
-                memory: 256Mi
             env:
-              - name: INTERNAL_SERVICE_TOKEN
+              - name: DATABASE_URL
                 valueFrom:
                   secretKeyRef:
                     name: {{ $secretName }}
-                    key: internal-service-token
+                    key: database-url
+              - name: ENVIRONMENT
+                value: {{ .Values.environment | quote }}
+              - name: IMAGE_TAG
+                value: {{ .Values.backend.image.tag | quote }}
+              - name: LOG_FORMAT
+                value: {{ .Values.observability.logging.format | quote }}
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                cpu: 1000m
+                memory: 1024Mi
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:
                 drop: ["ALL"]
 ---
-# 9. Lightweight Nearline Precompute Worker CronJob (drains dirty_work_queue every 2 min)
+# 12. Nearline Precompute Worker CronJob (every 2 min: embeddings, Storylines, homepage feed pages & mentions)
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -758,6 +953,8 @@ spec:
               {{- end }}
               - name: CAATCH_STORYLINE_LLM_PROVIDER
                 value: {{ .Values.ingestion.storylineLlm.provider | quote }}
+              - name: CAATCH_STORYLINE_LANGUAGE
+                value: {{ .Values.ingestion.storylineLlm.language | default "en" | quote }}
               - name: CAATCH_STORYLINE_LLM_MODEL
                 value: {{ .Values.ingestion.storylineLlm.model | quote }}
               - name: CAATCH_STORYLINE_LLM_MAX_CALLS
@@ -793,7 +990,7 @@ spec:
               emptyDir: {}
               {{- end }}
 ---
-# 10. Nightly Versioned Database Disk Snapshot CronJob (Parquet / JSONL on persistent PVC)
+# 13. Nightly Versioned Database Disk Snapshot CronJob (Parquet / JSONL on persistent PVC)
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -941,15 +1138,6 @@ spec:
               secretKeyRef:
                 name: {{ $secretName }}
                 key: database-url
-          - name: INTERNAL_SERVICE_TOKEN
-            valueFrom:
-              secretKeyRef:
-                name: {{ $secretName }}
-                key: internal-service-token
-          {{- if .Values.ingestion.autoLoad }}
-          - name: RECOMPUTE_SCORES_URL
-            value: {{ $streamRecomputeUrl | quote }}
-          {{- end }}
           - name: POLARS_MAX_THREADS
             value: {{ .Values.ingestion.polarsMaxThreads | quote }}
         resources:

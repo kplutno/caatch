@@ -332,9 +332,9 @@ async def test_quality_pipeline_detects_defects_and_exposes_api_reports(
     )
     await db_session.commit()
 
-    resp = await client.post("/api/system/quality-check")
-    assert resp.status_code == 200
-    body = resp.json()
+    from app.batch_jobs import run_batch_job
+
+    body = await run_batch_job(db_session, "quality_check")
     assert body["overall_status"] == "fail"
     assert body["failed_checks"] >= 3
 

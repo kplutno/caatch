@@ -46,6 +46,8 @@ class MediaOutletBase(SQLModel):
         description="Factual reliability score in [0.0, 1.0]",
     )
     is_state_media: bool = Field(default=False)
+    is_filtered_out: bool = Field(default=False, index=True)
+    publication_count: int = Field(default=0)
     human_verified: bool = Field(default=False)
     notes: str | None = Field(default=None, nullable=True)
 

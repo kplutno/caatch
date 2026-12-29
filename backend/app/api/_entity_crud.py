@@ -19,7 +19,12 @@ from app.models.connection import ALLOWED_CONNECTIONS, Connection, ConnectionLab
 from app.models.entity import Entity, EntityBase, EntityType
 from app.models.pagination import PaginatedResponse
 from app.models.person import WeightedConnectionRead
-from app.models.projections import EventMentionProjection, PersonFeedProjection
+from app.models.projections import (
+    EventMentionProjection,
+    PersonFeedProjection,
+    PersonFeedScopeMeta,
+    PersonFeedScopeRank,
+)
 from app.models.source import SourceReference, SourceReferenceRead
 from app.services.article_grouping import group_article_mentions
 from app.services.db_resilience import run_with_db_retry
@@ -33,6 +38,37 @@ SortOrder = Literal["name", "freshness", "relevance"]
 TRead = TypeVar("TRead", bound=EntityBase)
 
 _STALENESS_INTERVAL_RE = re.compile(r"^-\d+(?:ms|s)$")
+
+
+def resolve_entity_locale(
+    name: str,
+    description: str | None,
+    i18n_json: str | None,
+    lang: str | None,
+) -> tuple[str, str | None]:
+    """Overlay localized `(name, description)` from `entity.i18n_json` when `?lang=` is requested."""
+    if not lang or not i18n_json:
+        return name, description
+    code = lang.strip().lower().split("-")[0].split("_")[0]
+    if not code:
+        return name, description
+    try:
+        parsed = json.loads(i18n_json)
+    except (TypeError, ValueError):
+        return name, description
+    if not isinstance(parsed, dict):
+        return name, description
+    entry = parsed.get(code)
+    if not isinstance(entry, dict):
+        return name, description
+    loc_name = entry.get("name")
+    loc_desc = entry.get("description")
+    return (
+        str(loc_name) if isinstance(loc_name, str) and loc_name.strip() else name,
+        str(loc_desc)
+        if isinstance(loc_desc, str) and loc_desc.strip()
+        else description,
+    )
 
 
 def _allowed_edge_directions(
@@ -127,6 +163,7 @@ async def list_typed_entities(
     occurred_to: datetime | None = None,
     is_fictional: bool | None = None,
     is_journalist: bool | None = None,
+    include_hidden_media: bool = False,
     sort: SortOrder = "name",
     include_sources: bool = False,
     source_name: str | None = None,
@@ -155,6 +192,7 @@ async def list_typed_entities(
             occurred_to=occurred_to,
             is_fictional=is_fictional,
             is_journalist=is_journalist,
+            include_hidden_media=include_hidden_media,
             sort=sort,
             include_sources=include_sources,
             source_name=source_name,
@@ -186,6 +224,7 @@ async def _list_typed_entities_once(
     occurred_to: datetime | None = None,
     is_fictional: bool | None = None,
     is_journalist: bool | None = None,
+    include_hidden_media: bool = False,
     sort: SortOrder = "name",
     include_sources: bool = False,
     source_name: str | None = None,
@@ -198,7 +237,81 @@ async def _list_typed_entities_once(
     page_size: int = 20,
     cursor: str | None = None,
 ) -> PaginatedResponse[TRead]:
+    # Batch-precomputed homepage feed fast-path (ZERO COUNT(*), ZERO joins, ZERO CPU work!):
+    # Reads a single contiguous PK range from `person_feed_scope_rank JOIN person_feed_scope_meta`
+    # materialized offline by the `caatch-precompute-worker` Kubernetes CronJob.
+    normalized_scope = (scope or "WORLD").strip().upper()
+    if normalized_scope == "USA":
+        normalized_scope = "US"
+    can_use_scope_projection = (
+        entity_type == EntityType.person
+        and sort == "relevance"
+        and is_journalist is False
+        and not search
+        and is_fictional is None
+        and country is None
+        and region is None
+        and city is None
+        and occurred_from is None
+        and occurred_to is None
+        and not include_sources
+        and not include_breakdown
+        and cursor is None
+        and normalized_scope in {"WORLD", "EUROPE", "US", "POLAND"}
+        and (
+            not include_connections
+            or (connection_entity_type == EntityType.event and dynamic_connections)
+        )
+    )
+    if can_use_scope_projection:
+        rank_start = (page - 1) * page_size + 1
+        rank_end = page * page_size
+        proj_page_stmt = (
+            sa_select(
+                col(PersonFeedScopeRank.payload_json),
+                col(PersonFeedScopeMeta.total_count),
+                col(PersonFeedScopeMeta.materialized_count),
+            )
+            .join(
+                PersonFeedScopeMeta,
+                col(PersonFeedScopeMeta.scope_key)
+                == col(PersonFeedScopeRank.scope_key),
+            )
+            .where(
+                and_(
+                    col(PersonFeedScopeRank.scope_key) == normalized_scope,
+                    col(PersonFeedScopeRank.rank_order) >= rank_start,
+                    col(PersonFeedScopeRank.rank_order) <= rank_end,
+                )
+            )
+            .order_by(col(PersonFeedScopeRank.rank_order).asc())
+        )
+        proj_page_rows = (await session.execute(proj_page_stmt)).all()
+        if proj_page_rows:
+            proj_total = int(proj_page_rows[0][1])
+            proj_items: list[TRead] = []
+            for raw_json, _tot, _mat in proj_page_rows:
+                parsed = read_cls.model_validate_json(raw_json)
+                if hasattr(parsed, "top_connections"):
+                    if not include_connections:
+                        parsed.top_connections = []
+                    elif len(parsed.top_connections) > max_connections_per_entity:
+                        parsed.top_connections = parsed.top_connections[
+                            :max_connections_per_entity
+                        ]
+                proj_items.append(parsed)
+            return PaginatedResponse(
+                items=proj_items,
+                total=proj_total,
+                page=page,
+                page_size=page_size,
+                total_pages=max(1, math.ceil(proj_total / page_size)),
+                next_cursor=None,
+            )
+
     conditions = [col(Entity.type) == entity_type]
+    if entity_type == EntityType.publication and not include_hidden_media:
+        conditions.append(col(Entity.media_hidden) == False)
     if search:
         conditions.append(col(Entity.name).ilike(f"%{search}%"))
     country_codes = resolve_country_codes(scope=scope, country=country)
@@ -747,10 +860,17 @@ async def get_typed_entity_detail(
     include_sources: bool = False,
     include_connections: bool = False,
     max_connections: int = 100,
+    lang: str | None = None,
 ) -> TRead:
     """Return a single entity enriched with optional provenance sources and weighted links."""
     db_obj = await get_typed_entity(session, entity_type, entity_id, label)
     item = read_cls.model_validate(db_obj)
+    if lang:
+        loc_name, loc_desc = resolve_entity_locale(
+            item.name, item.description, db_obj.i18n_json, lang
+        )
+        item.name = loc_name
+        item.description = loc_desc
 
     if db_obj.parent_event_id is not None and hasattr(item, "parent_event_name"):
         parent_ent = await session.get(Entity, db_obj.parent_event_id)
@@ -822,6 +942,8 @@ async def get_typed_entity_detail(
             cp_ent = counterparts_map.get(cp_id)
             if cp_ent is None:
                 continue
+            if cp_ent.type == EntityType.publication and cp_ent.media_hidden:
+                continue
             score = evaluate_connection_freshness(db_obj, c, cp_ent)
             cp_type_key = str(getattr(cp_ent.type, "value", cp_ent.type))
             breakdown[cp_type_key] = breakdown.get(cp_type_key, 0) + 1
@@ -890,6 +1012,7 @@ async def list_entity_connections_paginated(
     event_sort: PersonEventSort | None = None,
     major_events_only: bool = False,
     storylines_only: bool = False,
+    lang: str | None = None,
     page: int = 1,
     page_size: int = 20,
 ) -> PaginatedResponse[WeightedConnectionRead]:
@@ -907,6 +1030,7 @@ async def list_entity_connections_paginated(
             event_sort=event_sort,
             major_events_only=major_events_only,
             storylines_only=storylines_only,
+            lang=lang,
             page=page,
             page_size=page_size,
         ),
@@ -927,6 +1051,7 @@ async def _list_entity_connections_paginated_once(
     event_sort: PersonEventSort | None = None,
     major_events_only: bool = False,
     storylines_only: bool = False,
+    lang: str | None = None,
     page: int = 1,
     page_size: int = 20,
 ) -> PaginatedResponse[WeightedConnectionRead]:
@@ -967,7 +1092,11 @@ async def _list_entity_connections_paginated_once(
     else:
         null_stmt = null_checks[0].limit(1)
     unbackfilled = (await session.execute(null_stmt)).first()
-    use_denorm_fast_path = unbackfilled is None
+    # Publications require SQL-level `media_hidden = false` filtering so unrated / filtered-out
+    # media outlets remain stored and processed in the graph while stay hidden from the UI.
+    use_denorm_fast_path = (
+        unbackfilled is None and counterpart_type != EntityType.publication
+    )
 
     offset = (page - 1) * page_size
     top_cap = offset + page_size
@@ -1050,15 +1179,18 @@ async def _list_entity_connections_paginated_once(
         for c_row, ev_ent, _cnt in major_raw:
             sc = evaluate_connection_freshness(db_obj, c_row, ev_ent)
             use_persisted = c_row.weight_updated_at is not None and c_row.weight > 0.0
+            ev_name, ev_desc = resolve_entity_locale(
+                ev_ent.name, ev_ent.description, ev_ent.i18n_json, lang
+            )
             major_items.append(
                 WeightedConnectionRead(
                     id=c_row.id,
                     label=str(getattr(c_row.label, "value", c_row.label)),
                     description=c_row.description,
                     counterpart_id=ev_ent.id,
-                    counterpart_name=ev_ent.name,
+                    counterpart_name=ev_name,
                     counterpart_type=EntityType.event,
-                    counterpart_description=ev_ent.description,
+                    counterpart_description=ev_desc,
                     counterpart_url=ev_ent.url,
                     counterpart_publisher=ev_ent.publisher,
                     counterpart_country_code=ev_ent.country_code,
@@ -1150,6 +1282,7 @@ async def _list_entity_connections_paginated_once(
                         and_(
                             col(Connection.target_id).in_(member_ids),
                             col(Entity.type) == EntityType.publication,
+                            col(Entity.media_hidden) == False,
                         )
                     )
                     .order_by(
@@ -1480,7 +1613,29 @@ async def _list_entity_connections_paginated_once(
         edge_subq = union_all(outgoing, incoming).subquery()
 
         if counterpart_type is None:
-            count_stmt = sa_select(func.count()).select_from(edge_subq)
+            count_stmt = (
+                sa_select(func.count())
+                .select_from(edge_subq)
+                .join(Entity, col(Entity.id) == edge_subq.c.cp_id)
+                .where(
+                    or_(
+                        col(Entity.type) != EntityType.publication,
+                        col(Entity.media_hidden) == False,
+                    )
+                )
+            )
+        elif counterpart_type == EntityType.publication:
+            count_stmt = (
+                sa_select(func.count())
+                .select_from(edge_subq)
+                .join(Entity, col(Entity.id) == edge_subq.c.cp_id)
+                .where(
+                    and_(
+                        col(Entity.type) == EntityType.publication,
+                        col(Entity.media_hidden) == False,
+                    )
+                )
+            )
         else:
             count_stmt = (
                 sa_select(func.count())
@@ -1503,8 +1658,22 @@ async def _list_entity_connections_paginated_once(
             .select_from(edge_subq)
             .join(Entity, col(Entity.id) == edge_subq.c.cp_id)
         )
-        if counterpart_type is not None:
+        if counterpart_type == EntityType.publication:
+            id_page_stmt = id_page_stmt.where(
+                and_(
+                    col(Entity.type) == EntityType.publication,
+                    col(Entity.media_hidden) == False,
+                )
+            )
+        elif counterpart_type is not None:
             id_page_stmt = id_page_stmt.where(col(Entity.type) == counterpart_type)
+        else:
+            id_page_stmt = id_page_stmt.where(
+                or_(
+                    col(Entity.type) != EntityType.publication,
+                    col(Entity.media_hidden) == False,
+                )
+            )
         id_page_stmt = (
             id_page_stmt.order_by(
                 *(
@@ -1582,15 +1751,18 @@ async def _list_entity_connections_paginated_once(
                     seen_urls.add(src_read.url)
                     merged_sources.append(src_read)
 
+        cp_name, cp_desc = resolve_entity_locale(
+            cp_ent.name, cp_ent.description, cp_ent.i18n_json, lang
+        )
         items.append(
             WeightedConnectionRead(
                 id=c.id,
                 label=str(getattr(c.label, "value", c.label)),
                 description=c.description,
                 counterpart_id=cp_ent.id,
-                counterpart_name=cp_ent.name,
+                counterpart_name=cp_name,
                 counterpart_type=EntityType(cp_type_key),
-                counterpart_description=cp_ent.description,
+                counterpart_description=cp_desc,
                 counterpart_url=cp_ent.url,
                 counterpart_publisher=cp_ent.publisher,
                 counterpart_country_code=cp_ent.country_code,

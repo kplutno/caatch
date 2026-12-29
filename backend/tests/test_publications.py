@@ -81,7 +81,7 @@ async def test_promote_sources_to_publications_backfill(
     client: AsyncClient,
     db_session: AsyncSession,
 ):
-    """POST /api/system/promote-publications turns gdelt_news sources into Publication entities."""
+    """Batch promote_publications job turns gdelt_news sources into Publication entities."""
     ev = (
         await client.post(
             "/api/events",
@@ -104,9 +104,9 @@ async def test_promote_sources_to_publications_backfill(
     )
     await db_session.commit()
 
-    resp = await client.post("/api/system/promote-publications")
-    assert resp.status_code == 200
-    stats = resp.json()
+    from app.batch_jobs import run_batch_job
+
+    stats = await run_batch_job(db_session, "promote_publications")
     assert stats["publications_created"] == 1
     assert stats["mentions_created"] == 1
 

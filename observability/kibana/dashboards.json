@@ -58,6 +58,8 @@
         "pipeline": {
           "properties": {
             "name": { "type": "keyword" },
+            "run_id": { "type": "keyword" },
+            "status": { "type": "keyword" },
             "duration_ms": { "type": "float" }
           }
         },
@@ -87,7 +89,8 @@
         "error": {
           "properties": {
             "type": { "type": "keyword" },
-            "message": { "type": "text" }
+            "message": { "type": "text" },
+            "stack_trace": { "type": "text" }
           }
         }
       }
@@ -315,7 +318,13 @@
       "id": "caatch-search-pipeline-logs-{env}",
       "title": "[{ENV}] Recent Pipeline & Precompute Runs",
       "query": "event.kind : \"pipeline_run\" or service.name : \"ingestion\"",
-      "columns": ["level", "service.name", "pipeline.name", "pipeline.duration_s", "event.outcome", "message"]
+      "columns": ["level", "service.name", "pipeline.name", "pipeline.run_id", "pipeline.duration_s", "event.outcome", "message"]
+    },
+    {
+      "id": "caatch-search-pipeline-errors-{env}",
+      "title": "[{ENV}] Failed Pipeline Runs & Stack Traces",
+      "query": "event.kind : \"pipeline_run\" and (event.outcome : \"failed\" or level : \"ERROR\")",
+      "columns": ["level", "service.name", "pipeline.name", "pipeline.run_id", "pipeline.duration_s", "error.type", "error.message"]
     }
   ],
   "dashboards": [

@@ -132,11 +132,12 @@ async def test_full_end_to_end_pipeline_and_api_integration(
     )
     await db_session.commit()
 
-    # 2. Promote news references into first-class Publication entities
-    promo = await client.post("/api/system/promote-publications?limit=100")
-    assert promo.status_code == 200
-    assert promo.json()["publications_created"] == 1
-    assert promo.json()["mentions_created"] == 1
+    # 2. Batch promote_publications job turns news references into first-class Publication entities
+    from app.batch_jobs import run_batch_job
+
+    promo = await run_batch_job(db_session, "promote_publications", limit=100)
+    assert promo["publications_created"] == 1
+    assert promo["mentions_created"] == 1
 
     # Verify Publication's published_at & source_updated_at are strictly separate from Event's occurred_at
     ev_pubs = (await client.get(f"/api/events/{summit['id']}/publications")).json()
@@ -151,10 +152,8 @@ async def test_full_end_to_end_pipeline_and_api_integration(
     assert pub_conn["counterpart_source_updated_at"] == article_updated_at.isoformat()
     assert pub_conn["counterpart_occurred_at"] is None  # Separate from event date!
 
-    # 3. Run smart deduplication across all entity types (merges Tusk duplicate + repairs Warsaw person)
-    dedup = await client.post("/api/system/deduplicate?dry_run=false")
-    assert dedup.status_code == 200
-    d_stats = dedup.json()
+    # 3. Batch deduplicate job merges Tusk duplicate + repairs Warsaw person
+    d_stats = await run_batch_job(db_session, "deduplicate", dry_run=False)
     assert d_stats["misclassified_repaired"] == 1
     assert d_stats["entities_merged"] >= 1
     assert (await client.get(f"/api/persons/{tusk_dup['id']}")).status_code == 404
@@ -194,15 +193,15 @@ async def test_full_end_to_end_pipeline_and_api_integration(
         )
     assert enrich_stats.enriched_count == 2
 
-    # 5. Refresh persisted link weights (e^(x/24+2)-1 curve) & compute hybrid people vectors/similarities
-    weights = await client.post("/api/system/refresh-weights")
-    assert weights.status_code == 200
-    assert weights.json()["links_processed"] >= 5
+    # 5. Batch refresh_weights & compute_similarities jobs
+    weights = await run_batch_job(db_session, "refresh_weights")
+    assert weights["links_processed"] >= 5
 
-    sims = await client.post("/api/system/compute-similarities?top_k=5&min_score=0.05")
-    assert sims.status_code == 200
-    assert sims.json()["people_processed"] == 2
-    assert sims.json()["similarity_pairs_stored"] >= 2
+    sims = await run_batch_job(
+        db_session, "compute_similarities", top_k=5, min_score=0.05
+    )
+    assert sims["people_processed"] == 2
+    assert sims["similarity_pairs_stored"] >= 2
 
     # 6. Verify People Feed endpoint (ranked people + dynamic events + Wikipedia source)
     feed = (

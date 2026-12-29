@@ -86,6 +86,13 @@ async def read_event(
     include_sources: Annotated[
         bool, Query(description="Include clickable provenance source links")
     ] = False,
+    lang: Annotated[
+        str | None,
+        Query(
+            max_length=12,
+            description="Optional ISO-639-1 language code for localized Storyline title/description (defaults to English)",
+        ),
+    ] = None,
 ):
     return await get_typed_entity_detail(
         session,
@@ -94,6 +101,7 @@ async def read_event(
         EventRead,
         "Event",
         include_sources=include_sources,
+        lang=lang,
     )
 
 

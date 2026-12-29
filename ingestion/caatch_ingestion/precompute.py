@@ -22,6 +22,7 @@ import math
 import os
 import re
 import time
+import traceback
 import unicodedata
 import uuid
 from collections import defaultdict
@@ -154,7 +155,21 @@ class PrecomputeStats:
     event_projections_written: int = 0
     person_projections_written: int = 0
     smart_ranks_updated: int = 0
+    feed_scope_rows_written: int = 0
     duration_ms: float = 0.0
+
+
+FEED_SCOPE_COUNTRIES: dict[str, tuple[str, ...] | None] = {
+    "WORLD": None,
+    "EUROPE": (
+        "AL", "AD", "AT", "BY", "BE", "BA", "BG", "HR", "CY", "CZ", "DK", "EE",
+        "FI", "FR", "DE", "GR", "HU", "IS", "IE", "IT", "XK", "LV", "LI", "LT",
+        "LU", "MT", "MD", "MC", "ME", "NL", "MK", "NO", "PL", "PT", "RO", "RU",
+        "SM", "RS", "SK", "SI", "ES", "SE", "CH", "TR", "UA", "GB", "VA",
+    ),
+    "US": ("US",),
+    "POLAND": ("PL",),
+}
 
 
 def _fold_text(raw: str | None) -> str:
@@ -208,33 +223,138 @@ def _extract_blocking_tokens(title: str | None) -> set[str]:
 
 
 def _emit_ecs_pipeline_log(
-    pipeline_name: str, *, stats: dict[str, Any], status: str = "success"
+    pipeline_name: str,
+    *,
+    stats: dict[str, Any],
+    status: str = "succeeded",
+    run_id: str | None = None,
+    error_type: str | None = None,
+    error_message: str | None = None,
+    error_traceback: str | None = None,
 ) -> None:
-    """Emit an ECS-compatible JSON log line so Filebeat/Logstash populate ELK dashboards."""
+    """Emit an ECS-compatible JSON log line so Filebeat/Logstash populate ELK dashboards & Kibana links."""
     if os.getenv("LOG_FORMAT", "json").lower() != "json":
         return
     duration_ms = float(stats.get("duration_ms") or 0.0)
     env_name = os.getenv("ENVIRONMENT", "dev")
-    payload = {
+    outcome = "failure" if status == "failed" else "success"
+    payload: dict[str, Any] = {
         "@timestamp": datetime.now(UTC).isoformat(),
-        "level": "INFO" if status == "success" else "ERROR",
+        "level": "ERROR" if status == "failed" else "INFO",
         "logger": "caatch.ingestion.pipeline",
-        "message": f"pipeline.{pipeline_name} completed in {duration_ms:.1f}ms",
+        "message": f"pipeline.{pipeline_name} {status} in {duration_ms:.1f}ms",
         "environment": env_name,
         "service": {
             "name": "ingestion",
             "version": os.getenv("IMAGE_TAG", "local-dev"),
             "environment": env_name,
         },
-        "event": {"kind": "pipeline_run", "category": "pipeline", "outcome": status},
+        "event": {"kind": "pipeline_run", "category": "pipeline", "outcome": outcome},
         "pipeline": {
             "name": pipeline_name,
+            "run_id": run_id,
+            "status": status,
             "duration_ms": duration_ms,
             "stats": stats,
         },
         "latency_ms": duration_ms,
     }
+    if error_type or error_message or error_traceback:
+        payload["error"] = {
+            "type": error_type,
+            "message": error_message,
+            "stack_trace": error_traceback,
+        }
     print(json.dumps(payload, default=str, ensure_ascii=False), flush=True)
+
+
+async def start_pipeline_run_sql(
+    conn: asyncpg.Connection, pipeline_name: str
+) -> uuid.UUID | None:
+    """Insert a `running` audit row into `pipeline_run` when the table exists."""
+    has_tbl = bool(
+        await conn.fetchval(
+            "SELECT COUNT(*) = 1 FROM information_schema.tables WHERE table_name = 'pipeline_run'"
+        )
+    )
+    if not has_tbl:
+        return None
+    rid = uuid.uuid4()
+    now = datetime.now(UTC).replace(tzinfo=None)
+    await conn.execute(
+        """
+        INSERT INTO pipeline_run (id, pipeline_name, status, started_at)
+        VALUES ($1, $2, 'running', $3)
+        """,
+        rid,
+        pipeline_name,
+        now,
+    )
+    return rid
+
+
+async def finish_pipeline_run_sql(
+    conn: asyncpg.Connection,
+    run_id: uuid.UUID | None,
+    *,
+    pipeline_name: str,
+    status: str,
+    duration_ms: float,
+    summary: dict[str, Any] | None = None,
+    error_type: str | None = None,
+    error_message: str | None = None,
+    error_traceback: str | None = None,
+) -> None:
+    """Update `pipeline_run` status/summary/traceback and emit matching ECS telemetry."""
+    if run_id is not None:
+        now = datetime.now(UTC).replace(tzinfo=None)
+        has_tb = bool(
+            await conn.fetchval(
+                "SELECT COUNT(*) = 1 FROM information_schema.columns "
+                "WHERE table_name = 'pipeline_run' AND column_name = 'error_traceback'"
+            )
+        )
+        summary_str = json.dumps(summary, default=str)[:8000] if summary else None
+        if has_tb:
+            await conn.execute(
+                """
+                UPDATE pipeline_run
+                SET status = $2, finished_at = $3, duration_ms = $4,
+                    summary_json = $5, error_message = $6, error_traceback = $7
+                WHERE id = $1
+                """,
+                run_id,
+                status,
+                now,
+                round(duration_ms, 2),
+                summary_str,
+                error_message[:2000] if error_message else None,
+                error_traceback[-8000:] if error_traceback else None,
+            )
+        else:
+            await conn.execute(
+                """
+                UPDATE pipeline_run
+                SET status = $2, finished_at = $3, duration_ms = $4,
+                    summary_json = $5, error_message = $6
+                WHERE id = $1
+                """,
+                run_id,
+                status,
+                now,
+                round(duration_ms, 2),
+                summary_str,
+                error_message[:2000] if error_message else None,
+            )
+    _emit_ecs_pipeline_log(
+        pipeline_name,
+        stats={**(summary or {}), "duration_ms": round(duration_ms, 2)},
+        status=status,
+        run_id=str(run_id) if run_id else None,
+        error_type=error_type,
+        error_message=error_message,
+        error_traceback=error_traceback,
+    )
 
 
 def build_pretrained_embedding(
@@ -625,53 +745,195 @@ def _normalize_dsn(database_url: str) -> str:
 
 
 async def _apply_media_ratings_sql(conn: asyncpg.Connection) -> int:
-    """Propagate media_outlet ratings to matching publications in a single bulk SQL pass."""
-    outlets = await conn.fetch(
-        "SELECT domain, political_leaning, reliability_score FROM media_outlet"
-    )
-    if not outlets:
-        return 0
-    lookup = {
-        str(r["domain"]).lower(): (
-            str(r["political_leaning"]),
-            float(r["reliability_score"]),
+    """Discover unrated media domains (filtered out by default) & propagate ratings + media_hidden."""
+    now = datetime.now(UTC).replace(tzinfo=None)
+    has_media_hidden = bool(
+        await conn.fetchval(
+            "SELECT COUNT(*) = 1 FROM information_schema.columns "
+            "WHERE table_name = 'entity' AND column_name = 'media_hidden'"
         )
-        for r in outlets
-    }
-    pubs = await conn.fetch(
-        "SELECT id, url, media_leaning, media_reliability FROM entity WHERE type = 'publication' AND url IS NOT NULL"
     )
-    upd_ids: list[uuid.UUID] = []
-    upd_lean: list[str] = []
-    upd_rel: list[float] = []
-    for p in pubs:
-        host = (urlparse(str(p["url"])).netloc or "").lower()
-        for pref in ("www.", "m.", "amp."):
+    has_filter_cols = bool(
+        await conn.fetchval(
+            "SELECT COUNT(*) = 2 FROM information_schema.columns "
+            "WHERE table_name = 'media_outlet' AND column_name IN ('is_filtered_out', 'publication_count')"
+        )
+    )
+    if has_filter_cols:
+        outlets = await conn.fetch(
+            "SELECT domain, name, aliases_csv, political_leaning, reliability_tier, "
+            "reliability_score, is_filtered_out FROM media_outlet"
+        )
+    else:
+        outlets = await conn.fetch(
+            "SELECT domain, name, aliases_csv, political_leaning, reliability_tier, "
+            "reliability_score, false AS is_filtered_out FROM media_outlet"
+        )
+
+    by_domain: dict[str, dict[str, Any]] = {}
+    by_alias: dict[str, dict[str, Any]] = {}
+    for r in outlets:
+        row_d = dict(r)
+        dom = str(r["domain"]).lower().strip()
+        by_domain[dom] = row_d
+        by_alias[dom] = row_d
+        by_alias[str(r["name"]).lower().strip()] = row_d
+        if r["aliases_csv"]:
+            for part in str(r["aliases_csv"]).split(","):
+                alias = part.strip().lower()
+                if alias:
+                    by_alias[alias] = row_d
+
+    pubs = await conn.fetch(
+        "SELECT id, url, publisher, media_leaning, media_reliability"
+        + (", media_hidden" if has_media_hidden else ", false AS media_hidden")
+        + " FROM entity WHERE type = 'publication'"
+    )
+
+    def _extract_host(raw_val: str | None) -> str | None:
+        if not raw_val:
+            return None
+        s = raw_val.strip()
+        if not s:
+            return None
+        if "://" not in s:
+            s = "https://" + s
+        try:
+            host = (urlparse(s).hostname or "").lower().strip(".")
+        except ValueError:
+            return None
+        for pref in ("www.", "m.", "amp.", "mobile."):
             host = host.removeprefix(pref)
-        parts = host.split(".")
-        matched = lookup.get(host)
-        if matched is None and len(parts) >= 2:
-            matched = lookup.get(".".join(parts[-2:]))
-        if matched is None:
-            continue
-        lean, rel = matched
-        if p["media_leaning"] != lean or p["media_reliability"] != rel:
+        return host or None
+
+    def _match_outlet(url: str | None, publisher: str | None) -> dict[str, Any] | None:
+        host = _extract_host(url)
+        if host:
+            if host in by_domain:
+                return by_domain[host]
+            parts = host.split(".")
+            for i in range(1, max(1, len(parts) - 1)):
+                parent = ".".join(parts[i:])
+                if parent in by_domain:
+                    return by_domain[parent]
+        if publisher:
+            pk = publisher.strip().lower()
+            if pk in by_alias:
+                return by_alias[pk]
+            if pk in by_domain:
+                return by_domain[pk]
+        return None
+
+    counts_by_domain: dict[str, int] = {dom: 0 for dom in by_domain}
+    discovered_names: dict[str, str] = {}
+
+    upd_ids: list[uuid.UUID] = []
+    upd_lean: list[str | None] = []
+    upd_rel: list[float | None] = []
+    upd_hidden: list[bool] = []
+
+    for p in pubs:
+        matched = _match_outlet(p["url"], p["publisher"])
+        if matched is not None:
+            dom = str(matched["domain"]).lower().strip()
+            counts_by_domain[dom] = counts_by_domain.get(dom, 0) + 1
+            tier = str(matched["reliability_tier"]).lower()
+            hidden = bool(matched["is_filtered_out"] or tier == "unrated")
+            if tier != "unrated":
+                lean: str | None = str(matched["political_leaning"])
+                rel: float | None = round(float(matched["reliability_score"]), 3)
+            else:
+                lean = None
+                rel = None
+        else:
+            dom = _extract_host(p["url"]) or _extract_host(p["publisher"])
+            if dom and "." in dom and len(dom) <= 155:
+                counts_by_domain[dom] = counts_by_domain.get(dom, 0) + 1
+                if dom not in discovered_names:
+                    plbl = str(p["publisher"] or "").strip()
+                    discovered_names[dom] = (
+                        plbl
+                        if plbl
+                        and plbl.lower() not in {"rss_feed", "gdelt", "news"}
+                        and len(plbl) <= 120
+                        else dom
+                    )
+            lean = None
+            rel = None
+            hidden = True
+
+        if (
+            p["media_leaning"] != lean
+            or p["media_reliability"] != rel
+            or (has_media_hidden and bool(p["media_hidden"]) != hidden)
+        ):
             upd_ids.append(p["id"])
             upd_lean.append(lean)
             upd_rel.append(rel)
+            upd_hidden.append(hidden)
+
+    if has_filter_cols and counts_by_domain:
+        new_doms = [d for d, c in counts_by_domain.items() if d not in by_domain and c > 0]
+        for off in range(0, len(new_doms), 300):
+            batch_d = new_doms[off : off + 300]
+            await conn.execute(
+                """
+                INSERT INTO media_outlet
+                    (domain, name, political_leaning, leaning_score, reliability_tier,
+                     reliability_score, is_state_media, is_filtered_out, publication_count,
+                     human_verified, updated_at)
+                SELECT u.dom, u.nm, 'unknown', 0.0, 'unrated', 0.5, false, true, u.cnt, false, $4::timestamp
+                FROM unnest($1::text[], $2::text[], $3::int8[]) AS u(dom, nm, cnt)
+                ON CONFLICT (domain) DO NOTHING
+                """,
+                batch_d,
+                [discovered_names.get(d, d) for d in batch_d],
+                [counts_by_domain[d] for d in batch_d],
+                now,
+            )
+        all_doms = list(counts_by_domain.keys())
+        for off in range(0, len(all_doms), 500):
+            batch_d = all_doms[off : off + 500]
+            await conn.execute(
+                """
+                UPDATE media_outlet AS m
+                SET publication_count = u.cnt
+                FROM unnest($1::text[], $2::int8[]) AS u(dom, cnt)
+                WHERE m.domain = u.dom
+                """,
+                batch_d,
+                [counts_by_domain[d] for d in batch_d],
+            )
 
     for off in range(0, len(upd_ids), 500):
-        await conn.execute(
-            """
-            UPDATE entity AS e
-            SET media_leaning = u.leaning, media_reliability = u.rel
-            FROM unnest($1::uuid[], $2::text[], $3::float8[]) AS u(id, leaning, rel)
-            WHERE e.id = u.id
-            """,
-            upd_ids[off : off + 500],
-            upd_lean[off : off + 500],
-            upd_rel[off : off + 500],
-        )
+        sl = slice(off, off + 500)
+        if has_media_hidden:
+            await conn.execute(
+                """
+                UPDATE entity AS e
+                SET media_leaning = u.leaning,
+                    media_reliability = u.rel,
+                    media_hidden = u.hidden
+                FROM unnest($1::uuid[], $2::text[], $3::float8[], $4::bool[]) AS u(id, leaning, rel, hidden)
+                WHERE e.id = u.id
+                """,
+                upd_ids[sl],
+                upd_lean[sl],
+                upd_rel[sl],
+                upd_hidden[sl],
+            )
+        else:
+            await conn.execute(
+                """
+                UPDATE entity AS e
+                SET media_leaning = u.leaning, media_reliability = u.rel
+                FROM unnest($1::uuid[], $2::text[], $3::float8[]) AS u(id, leaning, rel)
+                WHERE e.id = u.id
+                """,
+                upd_ids[sl],
+                upd_lean[sl],
+                upd_rel[sl],
+            )
     return len(upd_ids)
 
 
@@ -1039,6 +1301,13 @@ async def precompute_event_mention_projections(
             "WHERE table_name = 'entity' AND column_name = 'parent_event_id'"
         )
     )
+    has_media_hidden_col = bool(
+        await conn.fetchval(
+            "SELECT COUNT(*) = 1 FROM information_schema.columns "
+            "WHERE table_name = 'entity' AND column_name = 'media_hidden'"
+        )
+    )
+    hidden_filter_sql = " AND pub.media_hidden = false" if has_media_hidden_col else ""
 
     total_written = 0
     for off in range(0, len(target_eids), 250):
@@ -1046,7 +1315,7 @@ async def precompute_event_mention_projections(
         if has_parent_col:
             # For Parent Events, roll up mentions from both direct links AND all child sub-events
             raw_rows = await conn.fetch(
-                """
+                f"""
                 WITH target_map AS (
                     SELECT unnest($1::uuid[]) AS root_event_id, unnest($1::uuid[]) AS member_event_id
                     UNION ALL
@@ -1080,14 +1349,14 @@ async def precompute_event_mention_projections(
                 FROM target_map tm
                 JOIN connection c ON c.target_id = tm.member_event_id
                 JOIN entity pub ON pub.id = c.source_id
-                WHERE c.source_type = 'publication'
+                WHERE c.source_type = 'publication'{hidden_filter_sql}
                 ORDER BY tm.root_event_id, c.weight DESC, c.freshness DESC, c.effective_at DESC NULLS LAST, c.id DESC
                 """,
                 batch_eids,
             )
         else:
             raw_rows = await conn.fetch(
-                """
+                f"""
                 SELECT
                     c.target_id AS event_id,
                     c.id,
@@ -1114,7 +1383,7 @@ async def precompute_event_mention_projections(
                 FROM connection c
                 JOIN entity pub ON pub.id = c.source_id
                 WHERE c.target_id = ANY($1::uuid[])
-                  AND c.source_type = 'publication'
+                  AND c.source_type = 'publication'{hidden_filter_sql}
                 ORDER BY c.target_id, c.weight DESC, c.freshness DESC, c.effective_at DESC NULLS LAST, c.id DESC
                 """,
                 batch_eids,
@@ -1382,6 +1651,256 @@ async def precompute_person_feed_projections(
     return projections_written, smart_ranks_updated
 
 
+def _iso_dt(val: datetime | None) -> str | None:
+    if val is None:
+        return None
+    return val.replace(tzinfo=None).isoformat()
+
+
+async def precompute_person_feed_scope_rankings(
+    conn: asyncpg.Connection,
+    *,
+    top_n_per_scope: int = 600,
+    max_events_per_person: int = 3,
+    force_refresh_projections: bool = False,
+) -> int:
+    """Materialize batch-ranked homepage feed pages (`person_feed_scope_rank` + `person_feed_scope_meta`).
+
+    Eliminates 100% of live `SELECT COUNT(*)`, multi-country `IN (...)` sorts, and
+    runtime connection/freshness computation when serving `/` (World, Europe, US, Poland).
+    """
+    has_tables = bool(
+        await conn.fetchval(
+            "SELECT COUNT(*) = 2 FROM information_schema.tables "
+            "WHERE table_name IN ('person_feed_scope_rank', 'person_feed_scope_meta')"
+        )
+    )
+    if not has_tables:
+        return 0
+
+    now = datetime.now(UTC).replace(tzinfo=None)
+    scope_totals: dict[str, int] = {}
+    scope_rows: dict[str, list[dict[str, Any]]] = {}
+    all_needed_pids: list[uuid.UUID] = []
+    seen_pids: set[uuid.UUID] = set()
+
+    for scope_key, countries in FEED_SCOPE_COUNTRIES.items():
+        if countries is None:
+            tot = int(
+                await conn.fetchval(
+                    "SELECT COUNT(*) FROM entity WHERE type = 'person' AND is_journalist = false"
+                )
+                or 0
+            )
+            rows = await conn.fetch(
+                """
+                SELECT id, type, name, description, url, publisher, media_leaning,
+                       media_reliability, media_hidden, country_code, country_name,
+                       region, city, latitude, longitude, place_kind,
+                       occurred_at, ended_at, published_at, source_updated_at,
+                       external_id, is_fictional, is_journalist, is_parent_event,
+                       parent_event_id, event_size, event_scope, subevent_count,
+                       origin, connection_count, relevance_score
+                FROM entity
+                WHERE type = 'person' AND is_journalist = false
+                ORDER BY relevance_score DESC, connection_count DESC, id DESC
+                LIMIT $1
+                """,
+                top_n_per_scope,
+            )
+        else:
+            cc_list = list(countries)
+            tot = int(
+                await conn.fetchval(
+                    """
+                    SELECT COUNT(*) FROM entity
+                    WHERE type = 'person' AND is_journalist = false
+                      AND country_code = ANY($1::text[])
+                    """,
+                    cc_list,
+                )
+                or 0
+            )
+            rows = await conn.fetch(
+                """
+                SELECT id, type, name, description, url, publisher, media_leaning,
+                       media_reliability, media_hidden, country_code, country_name,
+                       region, city, latitude, longitude, place_kind,
+                       occurred_at, ended_at, published_at, source_updated_at,
+                       external_id, is_fictional, is_journalist, is_parent_event,
+                       parent_event_id, event_size, event_scope, subevent_count,
+                       origin, connection_count, relevance_score
+                FROM entity
+                WHERE type = 'person' AND is_journalist = false
+                  AND country_code = ANY($1::text[])
+                ORDER BY relevance_score DESC, connection_count DESC, id DESC
+                LIMIT $2
+                """,
+                cc_list,
+                top_n_per_scope,
+            )
+        scope_totals[scope_key] = tot
+        scope_rows[scope_key] = [dict(r) for r in rows]
+        for r in rows:
+            pid = r["id"]
+            if pid not in seen_pids:
+                seen_pids.add(pid)
+                all_needed_pids.append(pid)
+
+    if not all_needed_pids:
+        return 0
+
+    # Ensure every person in the top 600 of World/Europe/US/Poland has fresh `person_feed_projection`
+    existing_proj_rows = await conn.fetch(
+        """
+        SELECT person_id, top_events_json, updated_at
+        FROM person_feed_projection
+        WHERE person_id = ANY($1::uuid[])
+        """,
+        all_needed_pids,
+    )
+    existing_proj: dict[uuid.UUID, str] = {}
+    stale_cutoff = now - timedelta(hours=6)
+    missing_or_stale: list[uuid.UUID] = []
+    seen_existing: set[uuid.UUID] = set()
+    for pr in existing_proj_rows:
+        pid = pr["person_id"]
+        seen_existing.add(pid)
+        existing_proj[pid] = str(pr["top_events_json"] or "[]")
+        if force_refresh_projections or (
+            pr["updated_at"] is not None and pr["updated_at"] < stale_cutoff
+        ):
+            missing_or_stale.append(pid)
+    for pid in all_needed_pids:
+        if pid not in seen_existing:
+            missing_or_stale.append(pid)
+
+    if missing_or_stale:
+        await precompute_person_feed_projections(
+            conn,
+            person_ids=missing_or_stale,
+            max_events_per_person=max(10, max_events_per_person),
+        )
+        refreshed_rows = await conn.fetch(
+            """
+            SELECT person_id, top_events_json
+            FROM person_feed_projection
+            WHERE person_id = ANY($1::uuid[])
+            """,
+            missing_or_stale,
+        )
+        for pr in refreshed_rows:
+            existing_proj[pr["person_id"]] = str(pr["top_events_json"] or "[]")
+
+    total_written = 0
+    for scope_key, people in scope_rows.items():
+        ranks: list[int] = []
+        pids: list[uuid.UUID] = []
+        payloads: list[str] = []
+
+        for idx, p in enumerate(people, start=1):
+            pid = p["id"]
+            raw_ev_json = existing_proj.get(pid, "[]")
+            try:
+                parsed_evs = json.loads(raw_ev_json)
+                top_conns = (
+                    parsed_evs[:max_events_per_person]
+                    if isinstance(parsed_evs, list)
+                    else []
+                )
+            except ValueError:
+                top_conns = []
+
+            card = {
+                "id": str(pid),
+                "type": "person",
+                "name": str(p["name"]),
+                "description": p.get("description"),
+                "url": p.get("url"),
+                "publisher": p.get("publisher"),
+                "media_leaning": p.get("media_leaning"),
+                "media_reliability": (
+                    float(p["media_reliability"])
+                    if p.get("media_reliability") is not None
+                    else None
+                ),
+                "media_hidden": bool(p.get("media_hidden") or False),
+                "country_code": p.get("country_code"),
+                "country_name": p.get("country_name"),
+                "region": p.get("region"),
+                "city": p.get("city"),
+                "latitude": (
+                    float(p["latitude"]) if p.get("latitude") is not None else None
+                ),
+                "longitude": (
+                    float(p["longitude"]) if p.get("longitude") is not None else None
+                ),
+                "place_kind": p.get("place_kind"),
+                "occurred_at": _iso_dt(p.get("occurred_at")),
+                "ended_at": _iso_dt(p.get("ended_at")),
+                "published_at": _iso_dt(p.get("published_at")),
+                "source_updated_at": _iso_dt(p.get("source_updated_at")),
+                "external_id": p.get("external_id"),
+                "is_fictional": bool(p.get("is_fictional") or False),
+                "is_journalist": False,
+                "is_parent_event": False,
+                "parent_event_id": None,
+                "event_size": None,
+                "event_scope": None,
+                "subevent_count": 0,
+                "i18n_json": None,
+                "origin": str(p.get("origin") or "ingested"),
+                "connection_count": int(p.get("connection_count") or 0),
+                "relevance_score": float(p.get("relevance_score") or 0.0),
+                "connection_breakdown": {},
+                "top_connections": top_conns,
+                "sources": [],
+            }
+            ranks.append(idx)
+            pids.append(pid)
+            payloads.append(json.dumps(card, ensure_ascii=False))
+
+        # Replace this scope's ranked rows cleanly in chunks (no entity table touches)
+        await conn.execute(
+            "DELETE FROM person_feed_scope_rank WHERE scope_key = $1",
+            scope_key,
+        )
+        for off in range(0, len(ranks), 200):
+            sl = slice(off, off + 200)
+            await conn.execute(
+                """
+                INSERT INTO person_feed_scope_rank
+                    (scope_key, rank_order, person_id, payload_json, updated_at)
+                SELECT $1::text, u.rk, u.pid, u.js, $5::timestamp
+                FROM unnest($2::int4[], $3::uuid[], $4::text[]) AS u(rk, pid, js)
+                """,
+                scope_key,
+                ranks[sl],
+                pids[sl],
+                payloads[sl],
+                now,
+            )
+            total_written += len(ranks[sl])
+
+        await conn.execute(
+            """
+            INSERT INTO person_feed_scope_meta
+                (scope_key, total_count, materialized_count, updated_at)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (scope_key) DO UPDATE SET
+                total_count = EXCLUDED.total_count,
+                materialized_count = EXCLUDED.materialized_count,
+                updated_at = EXCLUDED.updated_at
+            """,
+            scope_key,
+            scope_totals[scope_key],
+            len(ranks),
+            now,
+        )
+
+    return total_written
+
+
 async def run_ingestion_precompute(
     database_url: str,
     *,
@@ -1406,6 +1925,7 @@ async def run_ingestion_precompute(
     t0 = time.perf_counter()
     dsn = _normalize_dsn(database_url)
     conn = await asyncpg.connect(dsn)
+    run_id = await start_pipeline_run_sql(conn, "precompute")
     try:
         # Check if precompute tables exist yet (graceful on unmigrated DBs)
         has_queue = bool(
@@ -1552,6 +2072,48 @@ async def run_ingestion_precompute(
                 now_done,
             )
 
+        # Refresh batch-materialized homepage feed pages (`person_feed_scope_rank` + `meta`)
+        # whenever data changed, on full runs, or when scope rankings are empty/older than 10 min.
+        feed_scope_written = 0
+        should_refresh_scopes = bool(
+            cluster_unembedded
+            or queued_person_ids
+            or queued_event_ids
+            or run_media_sync
+            or rebuild_storylines
+        )
+        if not should_refresh_scopes:
+            has_scope_meta = bool(
+                await conn.fetchval(
+                    "SELECT COUNT(*) = 1 FROM information_schema.tables "
+                    "WHERE table_name = 'person_feed_scope_meta'"
+                )
+            )
+            if has_scope_meta:
+                oldest_meta = await conn.fetchval(
+                    "SELECT MIN(updated_at) FROM person_feed_scope_meta"
+                )
+                meta_cnt = int(
+                    await conn.fetchval("SELECT COUNT(*) FROM person_feed_scope_meta")
+                    or 0
+                )
+                if (
+                    meta_cnt < len(FEED_SCOPE_COUNTRIES)
+                    or oldest_meta is None
+                    or oldest_meta
+                    < datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=10)
+                ):
+                    should_refresh_scopes = True
+
+        if should_refresh_scopes:
+            feed_scope_written = await precompute_person_feed_scope_rankings(
+                conn,
+                top_n_per_scope=600,
+                max_events_per_person=3,
+                force_refresh_projections=bool(rebuild_storylines),
+            )
+
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         stats = PrecomputeStats(
             queue_items_drained=len(queue_ids),
             media_ratings_applied=media_applied,
@@ -1564,9 +2126,30 @@ async def run_ingestion_precompute(
             event_projections_written=ev_proj_written,
             person_projections_written=person_proj_written,
             smart_ranks_updated=smart_ranks,
-            duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            feed_scope_rows_written=feed_scope_written,
+            duration_ms=duration_ms,
         )
-        _emit_ecs_pipeline_log("precompute", stats=asdict(stats), status="success")
+        await finish_pipeline_run_sql(
+            conn,
+            run_id,
+            pipeline_name="precompute",
+            status="succeeded",
+            duration_ms=duration_ms,
+            summary=asdict(stats),
+        )
         return stats
+    except Exception as exc:
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        await finish_pipeline_run_sql(
+            conn,
+            run_id,
+            pipeline_name="precompute",
+            status="failed",
+            duration_ms=duration_ms,
+            error_type=type(exc).__name__,
+            error_message=f"{type(exc).__name__}: {exc}",
+            error_traceback=traceback.format_exc(),
+        )
+        raise
     finally:
         await conn.close()
