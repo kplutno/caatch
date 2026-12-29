@@ -96,6 +96,14 @@ class Connection(ConnectionBase, table=True):
             "effective_at",
             "id",
         ),
+        Index(
+            "ix_conn_src_smart",
+            "source_id",
+            "target_type",
+            "smart_rank_score",
+            "effective_at",
+            "id",
+        ),
     )
 
     id: uuid.UUID = Field(
@@ -122,6 +130,7 @@ class Connection(ConnectionBase, table=True):
     origin: str = Field(default="manual", sa_type=AutoString)
     freshness: float = Field(default=0.0)
     weight: float = Field(default=0.0)
+    smart_rank_score: float = Field(default=0.0)
     weight_updated_at: NaiveDatetime | None = Field(default=None, nullable=True)
 
 

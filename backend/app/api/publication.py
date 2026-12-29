@@ -19,7 +19,7 @@ from app.models.entity import EntityType
 from app.models.pagination import PaginatedResponse
 from app.models.person import WeightedConnectionRead
 from app.models.publication import PublicationCreate, PublicationRead
-from app.services.event_clustering_pipeline import cluster_publications_into_events
+from app.services.dirty_queue import enqueue_dirty_work
 
 router = APIRouter(prefix="/api/publications", tags=["publications"])
 
@@ -30,13 +30,13 @@ async def create_publication(
     session: Annotated[AsyncSession, Depends(get_session)],
 ):
     created = await create_typed_entity(session, EntityType.publication, publication)
-    # Event-driven grouping: immediately match ONLY this newly created publication
-    # against active candidate events in the ±72h window (old events untouched).
-    await cluster_publications_into_events(
+    # Decoupled nearline precompute: enqueue publication for offline ingestion worker
+    # (embedding, ±72h event grouping, and projection refresh) with zero inline latency.
+    await enqueue_dirty_work(
         session,
-        publication_ids=[created.id],
-        only_unembedded=False,
-        recompute_touched_weights=True,
+        reason="publication_created",
+        entity_ids=[created.id],
+        entity_type=EntityType.publication.value,
     )
     return created
 

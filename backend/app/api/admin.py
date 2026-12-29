@@ -29,6 +29,7 @@ from app.models.user import User
 from app.observability import log_pipeline_event
 from app.services.db_resilience import list_pipeline_runs, record_pipeline_run
 from app.services.dedup_pipeline import _NON_PERSON_EXACT, is_junk_person_name
+from app.services.dirty_queue import enqueue_dirty_work
 from app.services.media_registry import (
     apply_media_ratings_to_publications,
     extract_domain,
@@ -336,8 +337,9 @@ async def upsert_media_outlet(
     await session.commit()
     await session.refresh(outlet)
 
-    apply_stats = await apply_media_ratings_to_publications(session)
-    return {"outlet": outlet.model_dump(), **apply_stats}
+    # Offload bulk 56k-publication media rating propagation to ingestion precompute worker
+    await enqueue_dirty_work(session, reason="media_outlet_updated")
+    return {"outlet": outlet.model_dump(), "queued_for_precompute": True}
 
 
 @router.patch("/entities/{entity_id}")
@@ -369,6 +371,12 @@ async def moderate_entity(
     session.add(ent)
     await session.commit()
     await session.refresh(ent)
+    await enqueue_dirty_work(
+        session,
+        reason="entity_updated",
+        entity_ids=[ent.id],
+        entity_type=str(getattr(ent.type, "value", ent.type)),
+    )
     return {
         "id": str(ent.id),
         "name": ent.name,

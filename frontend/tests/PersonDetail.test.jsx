@@ -104,14 +104,18 @@ describe('PersonDetailPage', () => {
       screen.queryByRole('button', { name: /share/i })
     ).not.toBeInTheDocument();
 
-    // Verify backend DB-paginated connections endpoint was called
+    // Verify backend DB-paginated connections endpoint defaults to Events with smart sorting
     expect(global.fetch).toHaveBeenCalledWith(
-      expect.stringContaining('/api/persons/p-1/connections?page=1&page_size=15'),
+      expect.stringContaining(
+        '/api/persons/p-1/connections?page=1&page_size=15&include_sources=true&entity_type=event&sort=smart'
+      ),
       expect.any(Object)
     );
 
-    // On "All" tab, the entity type badge is visible
-    expect(screen.getByText('Event')).toBeInTheDocument();
+    // "All" tab and sort toggle pills are removed; entity type badge is not shown
+    expect(screen.queryByRole('tab', { name: 'All' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Recent' })).not.toBeInTheDocument();
+    expect(screen.queryByText('Event')).not.toBeInTheDocument();
 
     // Pagination controls present & navigate to ?page=2
     expect(screen.getByText('Page 1 of 2')).toBeInTheDocument();
@@ -120,9 +124,9 @@ describe('PersonDetailPage', () => {
       scroll: false,
     });
 
-    // Category tab resets to page 1 and sets ?tab=event
-    await user.click(screen.getByRole('tab', { name: 'Events' }));
-    expect(mockReplace).toHaveBeenCalledWith('/person?id=p-1&tab=event', {
+    // Category tab switches cleanly to Publications
+    await user.click(screen.getByRole('tab', { name: 'Publications' }));
+    expect(mockReplace).toHaveBeenCalledWith('/person?id=p-1&tab=publication', {
       scroll: false,
     });
   });
@@ -218,11 +222,11 @@ describe('PersonDetailPage', () => {
       ).toBeInTheDocument();
     });
 
-    const eventsTab = screen.getByRole('tab', { name: 'Events' });
-    await user.click(eventsTab);
+    const pubsTab = screen.getByRole('tab', { name: 'Publications' });
+    await user.click(pubsTab);
 
     await waitFor(() => {
-      expect(mockReplace).toHaveBeenCalledWith('/person?id=p-1&tab=event', {
+      expect(mockReplace).toHaveBeenCalledWith('/person?id=p-1&tab=publication', {
         scroll: false,
       });
     });

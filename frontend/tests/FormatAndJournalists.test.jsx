@@ -1,5 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+import { render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { formatSourceLabel } from '../src/app/lib/format';
@@ -184,23 +183,19 @@ describe('PersonDetail journalist badge and smart event sort toggle', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders Journalist badge and Smart/Recent/Impact sort toggle on Events tab', async () => {
-    const user = userEvent.setup();
+  it('renders Journalist badge, defaults to Events tab without All tab or sort toggle', async () => {
     render(<PersonDetailPage />);
 
     expect(
       await screen.findByRole('heading', { name: 'Kamil Dziubka' })
     ).toBeInTheDocument();
     expect(screen.getByText('Journalist')).toBeInTheDocument();
-
-    const recentBtn = screen.getByRole('button', { name: 'Recent' });
-    await user.click(recentBtn);
-
-    await waitFor(() => {
-      expect(mockReplace).toHaveBeenCalledWith(
-        '/person?id=j-1&tab=event&sort=recent',
-        { scroll: false }
-      );
-    });
+    expect(screen.queryByRole('tab', { name: 'All' })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('group', { name: 'Sort events' })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('tab', { name: 'Events', selected: true })
+    ).toBeInTheDocument();
   });
 });

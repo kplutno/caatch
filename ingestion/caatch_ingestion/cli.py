@@ -21,6 +21,7 @@ from caatch_ingestion.extraction import (
 from caatch_ingestion.geo import BUILTIN_SCOPES, COUNTRIES
 from caatch_ingestion.loader import load_parquet_to_database
 from caatch_ingestion.pipeline import run_ingest, run_refresh, run_transform
+from caatch_ingestion.precompute import run_ingestion_precompute
 from caatch_ingestion.retry import RetryPolicy
 from caatch_ingestion.runner import (
     run_backfill,
@@ -604,6 +605,28 @@ def _build_parser() -> argparse.ArgumentParser:
     p_qc.add_argument("--backoff-base", type=float, default=1.0)
     p_qc.add_argument("--backoff-max", type=float, default=60.0)
 
+    # precompute (offline/nearline embeddings, event clustering, article grouping & feed projections)
+    p_pc = subparsers.add_parser(
+        "precompute",
+        help="Run offline/nearline embeddings, event clustering, article grouping, and feed projections directly against CockroachDB.",
+    )
+    p_pc.add_argument(
+        "--database-url",
+        type=str,
+        default=os.getenv(
+            "DATABASE_URL", "cockroachdb+asyncpg://root@localhost:26257/caatch"
+        ),
+    )
+    p_pc.add_argument("--lookback-hours", type=float, default=72.0)
+    p_pc.add_argument("--max-publications", type=int, default=1000)
+    p_pc.add_argument("--limit-event-projections", type=int, default=2000)
+    p_pc.add_argument("--limit-person-projections", type=int, default=3000)
+    p_pc.add_argument(
+        "--dirty-only",
+        action="store_true",
+        help="Only drain dirty_work_queue (fast 2-min worker mode; skips unembedded/backfill scans).",
+    )
+
     # inspect
     p_inspect = subparsers.add_parser(
         "inspect",
@@ -1155,6 +1178,34 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Loaded entities    : {load_stats.entities_loaded}")
         print(f"Loaded connections : {load_stats.connections_loaded}")
         print(f"Loaded sources     : {load_stats.sources_loaded}")
+        return 0
+
+    if args.command == "precompute":
+        pc_stats = asyncio.run(
+            run_ingestion_precompute(
+                args.database_url,
+                drain_queue=True,
+                cluster_unembedded=not args.dirty_only,
+                lookback_hours=args.lookback_hours,
+                max_publications=args.max_publications,
+                limit_event_projections=(
+                    0 if args.dirty_only else args.limit_event_projections
+                ),
+                limit_person_projections=(
+                    0 if args.dirty_only else args.limit_person_projections
+                ),
+            )
+        )
+        print(f"Queue items drained  : {pc_stats.queue_items_drained}")
+        print(f"Media ratings sync   : {pc_stats.media_ratings_applied}")
+        print(
+            f"Pubs / Evs embedded  : {pc_stats.publications_embedded} / {pc_stats.events_embedded}"
+        )
+        print(f"Event links created  : {pc_stats.event_links_created}")
+        print(f"Event projections    : {pc_stats.event_projections_written}")
+        print(f"Person projections   : {pc_stats.person_projections_written}")
+        print(f"Smart ranks updated  : {pc_stats.smart_ranks_updated}")
+        print(f"Duration (ms)        : {pc_stats.duration_ms}")
         return 0
 
     if args.command == "inspect":

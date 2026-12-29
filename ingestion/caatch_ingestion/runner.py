@@ -16,6 +16,7 @@ from caatch_ingestion.loader import (
     load_parquet_to_database,
 )
 from caatch_ingestion.pipeline import _known_entities_by_name, run_ingest
+from caatch_ingestion.precompute import run_ingestion_precompute
 from caatch_ingestion.publications import fetch_rss_publications
 from caatch_ingestion.retry import RetryPolicy, retry_async
 from caatch_ingestion.sinks import DataSink, SinkMetrics, build_sink
@@ -412,7 +413,32 @@ async def run_backfill(
                     if good_ts:
                         last_ts = good_ts
 
-        if cluster_events_url and (ent_total > 0 or conn_total > 0):
+        if (
+            database_url
+            and database_url.startswith(("cockroachdb", "postgresql"))
+            and (ent_total > 0 or conn_total > 0)
+        ):
+            try:
+                pc = await run_ingestion_precompute(
+                    database_url,
+                    drain_queue=True,
+                    cluster_unembedded=True,
+                    lookback_hours=72.0,
+                    max_publications=1000,
+                    limit_event_projections=500,
+                    limit_person_projections=500,
+                )
+                logger.info(
+                    "In-ingestion precompute complete: pubs_emb=%d links=%d ev_proj=%d person_proj=%d (%.1fms)",
+                    pc.publications_embedded,
+                    pc.event_links_created,
+                    pc.event_projections_written,
+                    pc.person_projections_written,
+                    pc.duration_ms,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("In-ingestion precompute skipped/failed: %s", exc)
+        elif cluster_events_url and (ent_total > 0 or conn_total > 0):
             await trigger_event_clustering(cluster_events_url, retry_policy=policy)
 
         if recompute_url and (ent_total > 0 or conn_total > 0):
@@ -604,7 +630,33 @@ async def run_stream_cycle(
                 conn_total += rss_metrics.connections_written
                 src_total += rss_metrics.sources_written
 
-        if cluster_events_url and (ent_total > 0 or conn_total > 0):
+        if (
+            auto_load
+            and database_url
+            and database_url.startswith(("cockroachdb", "postgresql"))
+            and (ent_total > 0 or conn_total > 0)
+        ):
+            try:
+                pc = await run_ingestion_precompute(
+                    database_url,
+                    drain_queue=True,
+                    cluster_unembedded=True,
+                    lookback_hours=72.0,
+                    max_publications=1000,
+                    limit_event_projections=500,
+                    limit_person_projections=500,
+                )
+                logger.info(
+                    "In-ingestion precompute complete: pubs_emb=%d links=%d ev_proj=%d person_proj=%d (%.1fms)",
+                    pc.publications_embedded,
+                    pc.event_links_created,
+                    pc.event_projections_written,
+                    pc.person_projections_written,
+                    pc.duration_ms,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("In-ingestion precompute skipped/failed: %s", exc)
+        elif cluster_events_url and (ent_total > 0 or conn_total > 0):
             await trigger_event_clustering(cluster_events_url, retry_policy=policy)
 
         if recompute_url and (ent_total > 0 or conn_total > 0):

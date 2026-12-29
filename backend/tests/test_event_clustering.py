@@ -77,7 +77,7 @@ async def test_event_driven_publication_creation_groups_to_active_event_and_skip
         )
     ).json()
 
-    # Creating a new Publication immediately triggers event-driven grouping!
+    # Creating a new Publication enqueues lightweight dirty work (no sync clustering)
     new_pub = (
         await client.post(
             "/api/publications",
@@ -92,7 +92,13 @@ async def test_event_driven_publication_creation_groups_to_active_event_and_skip
         )
     ).json()
 
-    # The active event automatically gained the new publication as a mention
+    # Offline/nearline clustering pipeline embeds the new publication and matches active events
+    first_run = await client.post("/api/system/cluster-events?only_unembedded=true")
+    assert first_run.status_code == 200
+    assert first_run.json()["publications_scanned"] == 1
+    assert first_run.json()["links_created"] >= 1
+
+    # The active event gained the new publication as a mention
     active_pubs = (
         await client.get(f"/api/events/{active_ev['id']}/publications")
     ).json()["items"]
@@ -104,7 +110,7 @@ async def test_event_driven_publication_creation_groups_to_active_event_and_skip
     ]
     assert all(p["counterpart_id"] != new_pub["id"] for p in old_pubs)
 
-    # Incremental catch-up pipeline skips already-embedded publications (0 redundant work!)
+    # Repeat incremental run skips already-embedded publications (0 redundant work!)
     inc_resp = await client.post("/api/system/cluster-events?only_unembedded=true")
     assert inc_resp.status_code == 200
     inc_stats = inc_resp.json()

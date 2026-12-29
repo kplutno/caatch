@@ -20,7 +20,6 @@ import {
   formatDateSpan,
   formatEventDateSpan,
   formatFullDate,
-  formatRelationLabel,
   formatSourceLabel,
   getEntityDetailHref,
 } from '../lib/format';
@@ -28,7 +27,6 @@ import {
 const CONNECTIONS_PAGE_SIZE = 15;
 
 const TAB_OPTIONS: { id: string; label: string }[] = [
-  { id: 'all', label: 'All' },
   { id: 'event', label: 'Events' },
   { id: 'publication', label: 'Publications' },
   { id: 'organization', label: 'Organizations' },
@@ -41,11 +39,8 @@ function PersonDetailContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const personId = searchParams.get('id')?.trim() || '';
-  const tabRaw = (searchParams.get('tab') || 'all').toLowerCase();
-  const activeTab = VALID_TABS.has(tabRaw) ? tabRaw : 'all';
-  const sortRaw = (searchParams.get('sort') || 'smart').toLowerCase();
-  const activeSort: 'smart' | 'recent' | 'impact' =
-    sortRaw === 'recent' || sortRaw === 'impact' ? sortRaw : 'smart';
+  const tabRaw = (searchParams.get('tab') || 'event').toLowerCase();
+  const activeTab = VALID_TABS.has(tabRaw) ? tabRaw : 'event';
   const pageRaw = Number.parseInt(searchParams.get('page') || '1', 10);
   const currentPage = Number.isFinite(pageRaw) && pageRaw >= 1 ? pageRaw : 1;
 
@@ -67,22 +62,15 @@ function PersonDetailContent() {
   const [connectionsReloadTick, setConnectionsReloadTick] = useState(0);
 
   const buildConnectionsUrl = useCallback(
-    (
-      targetPersonId: string,
-      tab: string,
-      page: number,
-      sortMode: 'smart' | 'recent' | 'impact'
-    ) => {
+    (targetPersonId: string, tab: string, page: number) => {
       const params = new URLSearchParams({
         page: String(page),
         page_size: String(CONNECTIONS_PAGE_SIZE),
         include_sources: 'true',
+        entity_type: tab,
       });
-      if (tab !== 'all') {
-        params.set('entity_type', tab);
-      }
-      if (tab === 'event' && sortMode !== 'smart') {
-        params.set('sort', sortMode);
+      if (tab === 'event') {
+        params.set('sort', 'smart');
       }
       return `${API_URL}/api/persons/${encodeURIComponent(targetPersonId)}/connections?${params.toString()}`;
     },
@@ -146,7 +134,7 @@ function PersonDetailContent() {
     const loadConnections = async () => {
       try {
         const res = await fetch(
-          buildConnectionsUrl(personId, activeTab, currentPage, activeSort),
+          buildConnectionsUrl(personId, activeTab, currentPage),
           { signal: controller.signal, cache: 'no-store' }
         );
         if (!res.ok) {
@@ -182,23 +170,15 @@ function PersonDetailContent() {
   }, [
     personId,
     activeTab,
-    activeSort,
     currentPage,
     connectionsReloadTick,
     buildConnectionsUrl,
   ]);
 
-  const navigateWithParams = (
-    nextTab: string,
-    nextPage: number,
-    nextSort: 'smart' | 'recent' | 'impact' = activeSort
-  ) => {
+  const navigateWithParams = (nextTab: string, nextPage: number) => {
     const params = new URLSearchParams();
     if (personId) params.set('id', personId);
-    if (nextTab !== 'all') params.set('tab', nextTab);
-    if (nextTab === 'event' && nextSort !== 'smart') {
-      params.set('sort', nextSort);
-    }
+    if (nextTab !== 'event') params.set('tab', nextTab);
     if (nextPage > 1) params.set('page', String(nextPage));
     setIsLoadingConnections(true);
     router.replace(`/person?${params.toString()}`, { scroll: false });
@@ -292,62 +272,30 @@ function PersonDetailContent() {
 
             {/* Database-Paginated Linked Items */}
             <section className="space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div
-                  role="tablist"
-                  aria-label="Linked item categories"
-                  className="flex flex-wrap items-center gap-1.5"
-                >
-                  {TAB_OPTIONS.map((tab) => {
-                    const isActive = activeTab === tab.id;
-                    return (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={isActive}
-                        onClick={() => navigateWithParams(tab.id, 1)}
-                        className={`inline-flex items-center h-7 px-2.5 rounded-md text-xs font-medium leading-none border transition-colors cursor-pointer ${
-                          isActive
-                            ? 'bg-[#141413] text-white border-[#141413]'
-                            : 'bg-white text-[#5E5C57] border-[#E5E3DD] hover:border-[#CFCBC2] hover:text-[#141413]'
-                        }`}
-                      >
-                        {tab.label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {activeTab === 'event' && (
-                  <div
-                    role="group"
-                    aria-label="Sort events"
-                    className="inline-flex items-center rounded-md border border-[#E5E3DD] bg-white p-0.5 text-[11px]"
-                  >
-                    {(
-                      [
-                        { id: 'smart', label: 'Smart' },
-                        { id: 'recent', label: 'Recent' },
-                        { id: 'impact', label: 'Impact' },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        aria-pressed={activeSort === opt.id}
-                        onClick={() => navigateWithParams('event', 1, opt.id)}
-                        className={`h-6 px-2 rounded text-[11px] font-medium leading-none transition-colors cursor-pointer ${
-                          activeSort === opt.id
-                            ? 'bg-[#141413] text-white'
-                            : 'text-[#5E5C57] hover:text-[#141413]'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                )}
+              <div
+                role="tablist"
+                aria-label="Linked item categories"
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                {TAB_OPTIONS.map((tab) => {
+                  const isActive = activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={isActive}
+                      onClick={() => navigateWithParams(tab.id, 1)}
+                      className={`inline-flex items-center h-7 px-2.5 rounded-md text-xs font-medium leading-none border transition-colors cursor-pointer ${
+                        isActive
+                          ? 'bg-[#141413] text-white border-[#141413]'
+                          : 'bg-white text-[#5E5C57] border-[#E5E3DD] hover:border-[#CFCBC2] hover:text-[#141413]'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                })}
               </div>
 
               {connectionsError && (
@@ -442,14 +390,6 @@ function PersonDetailContent() {
                       >
                         <div className="flex items-start justify-between gap-3">
                           <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
-                            {activeTab === 'all' && (
-                              <span className="inline-flex items-center h-5 px-1.5 rounded text-[10px] uppercase tracking-wider font-semibold leading-none text-[#8A8780] bg-[#F5F4F0] border border-[#E5E3DD] shrink-0">
-                                {formatRelationLabel(
-                                  conn.label,
-                                  conn.counterpart_type
-                                )}
-                              </span>
-                            )}
                             {detailHref ? (
                               <Link
                                 href={detailHref}

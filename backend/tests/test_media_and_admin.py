@@ -98,7 +98,7 @@ async def test_media_seed_enrichment_and_admin_hitl_workflow(
         j["name"] == "A Christmas Carol" for j in queue["queues"]["ner_junk_candidates"]
     )
 
-    # 3. Moderator classifies custompolishnews.pl -> propagates immediately & survives re-seed
+    # 3. Moderator classifies custompolishnews.pl -> enqueues async media sync & survives re-seed
     mod_media = await client.put(
         "/api/admin/media-outlets",
         json={
@@ -114,6 +114,11 @@ async def test_media_seed_enrichment_and_admin_hitl_workflow(
     )
     assert mod_media.status_code == 200
     assert mod_media.json()["outlet"]["human_verified"] is True
+    assert mod_media.json()["queued_for_precompute"] is True
+
+    # Offline media enrichment / re-seed propagates ratings while preserving verified outlets
+    reseed_apply = await client.post("/api/admin/media-outlets/seed")
+    assert reseed_apply.status_code == 200
 
     unknown_read = (await client.get(f"/api/publications/{pub_unknown.id}")).json()
     assert unknown_read["media_leaning"] == "center_right"

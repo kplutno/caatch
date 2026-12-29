@@ -1,0 +1,1396 @@
+"""Offline/nearline precomputation engine running inside `caatch-ingestion` workers.
+
+Moves ALL heavy batch computation off `caatch-backend` HTTP pods:
+1. Drains `dirty_work_queue` written asynchronously by interactive API/admin mutations.
+2. Applies `media_outlet` reliability/leaning ratings in bulk SQL when outlets change.
+3. Computes 128-dim orthogonal hybrid embeddings (`pub_embed_v1` / `event_embed_v1`) and
+   groups active publications onto matching `±72h` Events (freezing historical events).
+4. Pre-groups identical/syndicated cross-page articles into `event_mention_projection`.
+5. Precomputes Smart MMR person-event ranking (`connection.smart_rank_score`) and
+   materializes `person_feed_projection` (`top_events_json` + `connection_breakdown_json`)
+   so `GET /api/persons`, `GET /api/persons/{id}/connections`, and
+   `GET /api/events/{id}/publications` execute in <5ms with ZERO runtime compute and ZERO cache.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import time
+import unicodedata
+import uuid
+from collections import defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+import asyncpg
+
+from caatch_ingestion.ids import connection_uuid
+
+PUB_VECTOR_DIM = 128
+PUB_VECTOR_VERSION = "pub_embed_v1"
+EVENT_VECTOR_VERSION = "event_embed_v1"
+
+_LATIN_TRANSLIT = str.maketrans(
+    {
+        "ł": "l",
+        "Ł": "L",
+        "ß": "ss",
+        "ø": "o",
+        "Ø": "O",
+        "æ": "ae",
+        "Æ": "AE",
+        "œ": "oe",
+        "Œ": "OE",
+        "đ": "d",
+        "Đ": "D",
+    }
+)
+_WORD_RE = re.compile(r"[a-z0-9]{3,}")
+_TRACKING_PARAM_PREFIXES = ("utm_", "fbclid", "gclid", "mc_", "ocid", "smid", "ref")
+_LEADING_WIRE_TAG_RE = re.compile(
+    r"^(?:\[(?:zdj[eę]cia|wideo|video|live|aktualizacja|relacja|opinia|analiza)\]\s*|"
+    r"(?:pilne|breaking|na\s+[zż]ywo|aktualizacja|update\s*\d*|exclusive|live|watch)\s*[:\-–—]\s*)+",
+    re.IGNORECASE,
+)
+_TRAILING_OUTLET_RE = re.compile(
+    r"\s+(?:[|\u2014\u2013]|-(?=\s+[A-ZĄĆĘŁŃÓŚŹŻ]))\s+[^|\u2014\u2013-]{2,42}$"
+)
+_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "into",
+        "over",
+        "after",
+        "about",
+        "will",
+        "have",
+        "has",
+        "are",
+        "was",
+        "were",
+        "not",
+        "but",
+        "news",
+        "report",
+        "says",
+        "said",
+        "oraz",
+        "przez",
+        "dla",
+        "pod",
+        "nad",
+        "jest",
+        "bedzie",
+        "ktory",
+        "ktora",
+        "jako",
+        "tylko",
+        "tego",
+        "und",
+        "der",
+        "die",
+        "das",
+        "von",
+        "mit",
+        "auf",
+        "fur",
+        "aus",
+        "den",
+        "des",
+        "les",
+        "pour",
+        "avec",
+        "dans",
+        "sur",
+        "par",
+        "une",
+        "est",
+        "del",
+        "las",
+        "los",
+        "por",
+        "con",
+        "una",
+        "para",
+        "che",
+        "per",
+        "della",
+    }
+)
+
+
+@dataclass(frozen=True)
+class PrecomputeStats:
+    queue_items_drained: int = 0
+    media_ratings_applied: int = 0
+    publications_embedded: int = 0
+    events_embedded: int = 0
+    event_links_created: int = 0
+    event_projections_written: int = 0
+    person_projections_written: int = 0
+    smart_ranks_updated: int = 0
+    duration_ms: float = 0.0
+
+
+def _fold_text(raw: str | None) -> str:
+    if not raw:
+        return ""
+    trans = raw.translate(_LATIN_TRANSLIT)
+    decomposed = unicodedata.normalize("NFKD", trans)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).lower()
+
+
+def _canonicalize_url(url: str | None) -> str | None:
+    if not url:
+        return None
+    raw = url.strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return raw.lower()
+    host = (parsed.netloc or "").lower().strip()
+    for prefix in ("www.", "m.", "mobile.", "amp."):
+        host = host.removeprefix(prefix)
+    path = re.sub(r"/+$", "", parsed.path or "")
+    kept = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=False)
+        if not any(k.lower().startswith(p) for p in _TRACKING_PARAM_PREFIXES)
+    ]
+    kept.sort()
+    return urlunparse(("", host, path, "", urlencode(kept), "")).lstrip("/")
+
+
+def _normalize_headline(title: str | None) -> str:
+    if not title:
+        return ""
+    cleaned = _LEADING_WIRE_TAG_RE.sub("", title.strip())
+    stripped = _TRAILING_OUTLET_RE.sub("", cleaned)
+    if len(stripped) >= 18:
+        cleaned = stripped
+    folded = re.sub(r"[^a-z0-9\s]", " ", _fold_text(cleaned))
+    return re.sub(r"\s+", " ", folded).strip()
+
+
+def _extract_blocking_tokens(title: str | None) -> set[str]:
+    return {
+        w
+        for w in _WORD_RE.findall(_fold_text(title))
+        if len(w) >= 4 and w not in _STOPWORDS
+    }
+
+
+def build_hybrid_embedding(
+    *,
+    title: str | None,
+    description: str | None,
+    country_code: str | None,
+    timestamp: datetime | None,
+    linked_entity_ids: Sequence[uuid.UUID] = (),
+    dim: int = PUB_VECTOR_DIM,
+) -> tuple[list[float], int]:
+    """Deterministic 128-dim orthogonal 3-channel hybrid embedding (pure CPU, <0.2ms)."""
+    vec = [0.0] * dim
+    title_words = [
+        w for w in _WORD_RE.findall(_fold_text(title)) if w not in _STOPWORDS
+    ]
+    desc_words = [
+        w for w in _WORD_RE.findall(_fold_text(description)) if w not in _STOPWORDS
+    ][:25]
+
+    lex_features: dict[str, float] = {}
+    for w in title_words:
+        lex_features[f"w:{w}"] = lex_features.get(f"w:{w}", 0.0) + 1.5
+        if len(w) >= 4:
+            lex_features[f"p4:{w[:4]}"] = lex_features.get(f"p4:{w[:4]}", 0.0) + 1.4
+            if len(w) >= 5:
+                lex_features[f"p5:{w[:5]}"] = lex_features.get(f"p5:{w[:5]}", 0.0) + 1.6
+            for idx in range(min(len(w) - 3, 6)):
+                ng = w[idx : idx + 4]
+                lex_features[f"c:{ng}"] = lex_features.get(f"c:{ng}", 0.0) + 0.75
+    for i in range(len(title_words) - 1):
+        bg = f"{title_words[i]}_{title_words[i + 1]}"
+        lex_features[f"b:{bg}"] = lex_features.get(f"b:{bg}", 0.0) + 1.2
+    for w in desc_words:
+        lex_features[f"w:{w}"] = lex_features.get(f"w:{w}", 0.0) + 0.6
+        if len(w) >= 4:
+            lex_features[f"p4:{w[:4]}"] = lex_features.get(f"p4:{w[:4]}", 0.0) + 0.5
+        if len(w) >= 5:
+            lex_features[f"p5:{w[:5]}"] = lex_features.get(f"p5:{w[:5]}", 0.0) + 0.6
+
+    ent_feats = {f"e:{eid}": 1.0 for eid in linked_entity_ids}
+    geo_feats: dict[str, float] = {}
+    if country_code:
+        geo_feats[f"cc:{country_code.upper()}"] = 1.0
+    if timestamp is not None:
+        day_ord = timestamp.replace(tzinfo=None).toordinal()
+        geo_feats[f"d:{day_ord // 3}"] = 1.0
+        geo_feats[f"d2:{(day_ord + 1) // 3}"] = 0.7
+
+    lex_dim = max(1, dim // 2)
+    ent_dim = max(1, (dim * 11) // 32)
+    geo_dim = max(1, dim - lex_dim - ent_dim)
+
+    def _project(
+        feats: dict[str, float], *, offset: int, width: int, energy_weight: float
+    ) -> int:
+        if not feats or width <= 0:
+            return 0
+        sub = [0.0] * width
+        for key, val in feats.items():
+            digest = hashlib.blake2b(key.encode("utf-8"), digest_size=8).digest()
+            bucket = int.from_bytes(digest[:4], "little") % width
+            sign = 1.0 if (digest[4] & 1) == 0 else -1.0
+            sub[bucket] += sign * val
+        sub_norm = math.sqrt(sum(x * x for x in sub))
+        if sub_norm <= 0.0:
+            return 0
+        scale = math.sqrt(energy_weight) / sub_norm
+        for i, val in enumerate(sub):
+            vec[offset + i] = val * scale
+        return len(feats)
+
+    fcnt = 0
+    fcnt += _project(lex_features, offset=0, width=lex_dim, energy_weight=0.50)
+    fcnt += _project(ent_feats, offset=lex_dim, width=ent_dim, energy_weight=0.35)
+    fcnt += _project(
+        geo_feats, offset=lex_dim + ent_dim, width=geo_dim, energy_weight=0.15
+    )
+
+    vec_norm = math.sqrt(sum(x * x for x in vec))
+    if vec_norm > 0.0:
+        vec = [round(x / vec_norm, 5) for x in vec]
+    return vec, fcnt
+
+
+def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
+    if len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    return max(0.0, min(1.0, dot))
+
+
+def _pub_event_score(
+    *,
+    pub_vec: Sequence[float],
+    event_vec: Sequence[float],
+    pub_entities: set[uuid.UUID],
+    event_entities: set[uuid.UUID],
+    pub_time: datetime | None,
+    event_time: datetime | None,
+    max_time_gap_hours: float = 96.0,
+) -> float:
+    if pub_time is not None and event_time is not None:
+        gap_h = (
+            abs(
+                (
+                    pub_time.replace(tzinfo=None) - event_time.replace(tzinfo=None)
+                ).total_seconds()
+            )
+            / 3600.0
+        )
+        if gap_h > max_time_gap_hours:
+            return 0.0
+        time_sim = math.exp(-gap_h / 36.0)
+    else:
+        time_sim = 0.5
+
+    cos_sim = _cosine(pub_vec, event_vec)
+    if pub_entities and event_entities:
+        inter = len(pub_entities & event_entities)
+        union = len(pub_entities | event_entities)
+        ent_sim = (inter / union) if union > 0 else 0.0
+        return round(0.55 * cos_sim + 0.30 * ent_sim + 0.15 * time_sim, 4)
+    return round(0.80 * cos_sim + 0.20 * time_sim, 4)
+
+
+def _compute_person_event_utility(row: dict[str, Any]) -> float:
+    freshness = max(0.04, min(1.0, float(row.get("freshness") or 0.04)))
+    weight = max(0.0, float(row.get("weight") or 0.0))
+    log_w = math.log1p(weight)
+    corroboration = log_w / (log_w + 2.0)
+    base = 0.50 * freshness + 0.35 * corroboration + 0.15 * freshness * corroboration
+    directness = 1.0 if str(row.get("label") or "").upper() == "ATTENDED" else 0.85
+    has_date = (
+        row.get("counterpart_ended_at")
+        or row.get("counterpart_occurred_at")
+        or row.get("effective_at")
+    ) is not None
+    clean_len = len(str(row.get("counterpart_name") or "").strip())
+    completeness = 1.0 if (has_date and clean_len >= 18) else 0.78
+    return round(base * directness * completeness, 6)
+
+
+def _rank_events_mmr(
+    events: list[dict[str, Any]], *, diversity_lambda: float = 0.28
+) -> list[tuple[dict[str, Any], float]]:
+    """Return `[(event_dict, mmr_rank_score), ...]` ordered by Smart MMR diversity."""
+    if not events:
+        return []
+    utilities = [_compute_person_event_utility(e) for e in events]
+    tokens = [
+        {
+            w
+            for w in _normalize_headline(e.get("counterpart_name")).split()
+            if len(w) >= 4
+        }
+        for e in events
+    ]
+    timestamps = [
+        e.get("counterpart_ended_at")
+        or e.get("counterpart_occurred_at")
+        or e.get("effective_at")
+        for e in events
+    ]
+
+    remaining = list(range(len(events)))
+    selected: list[int] = []
+    ranked_scores: list[tuple[dict[str, Any], float]] = []
+
+    while remaining:
+        best_idx = remaining[0]
+        best_mmr = float("-inf")
+        for idx in remaining:
+            max_sim = 0.0
+            toks_a = tokens[idx]
+            ts_a = timestamps[idx]
+            if toks_a:
+                for prev_idx in selected:
+                    toks_b = tokens[prev_idx]
+                    if not toks_b:
+                        continue
+                    ts_b = timestamps[prev_idx]
+                    if (
+                        ts_a is not None
+                        and ts_b is not None
+                        and abs((ts_a - ts_b).total_seconds()) / 3600.0 > 72.0
+                    ):
+                        continue
+                    inter = len(toks_a & toks_b)
+                    if inter > 0:
+                        sim = inter / len(toks_a | toks_b)
+                        max_sim = max(max_sim, sim)
+            mmr = utilities[idx] - diversity_lambda * max_sim
+            if mmr > best_mmr or (
+                abs(mmr - best_mmr) < 1e-9 and utilities[idx] > utilities[best_idx]
+            ):
+                best_mmr = mmr
+                best_idx = idx
+        selected.append(best_idx)
+        remaining.remove(best_idx)
+        # Guarantee strict monotonic order matching MMR selection for SQL `ORDER BY smart_rank_score DESC`
+        order_score = round(
+            max(0.0001, 10.0 - 0.01 * len(selected) + 0.001 * utilities[best_idx]), 6
+        )
+        ranked_scores.append((events[best_idx], order_score))
+
+    return ranked_scores
+
+
+def _iso(dt: datetime | None) -> str | None:
+    return dt.replace(tzinfo=None).isoformat() if dt is not None else None
+
+
+def _group_event_mention_rows(
+    rows: list[dict[str, Any]],
+    *,
+    max_time_gap_hours: float = 48.0,
+) -> list[dict[str, Any]]:
+    """Fold identical/syndicated cross-page articles into canonical mention payloads."""
+    if not rows:
+        return []
+    n = len(rows)
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    by_url: dict[str, int] = {}
+    by_title: dict[str, int] = {}
+    by_token: dict[str, list[int]] = defaultdict(list)
+    norm_titles: list[str] = []
+    tok_sets: list[set[str]] = []
+    timestamps: list[datetime | None] = []
+    lex_vecs: dict[int, list[float]] = {}
+
+    for idx, r in enumerate(rows):
+        curl = _canonicalize_url(r.get("counterpart_url"))
+        nt = _normalize_headline(r.get("counterpart_name"))
+        toks = {w for w in _WORD_RE.findall(nt) if w not in _STOPWORDS}
+        ts = (
+            r.get("counterpart_published_at")
+            or r.get("counterpart_occurred_at")
+            or r.get("effective_at")
+        )
+        norm_titles.append(nt)
+        tok_sets.append(toks)
+        timestamps.append(ts)
+
+        if curl:
+            if curl in by_url:
+                _union(by_url[curl], idx)
+            else:
+                by_url[curl] = idx
+        if len(nt) >= 18:
+            if nt in by_title:
+                prev_ts = timestamps[by_title[nt]]
+                if (
+                    ts is None
+                    or prev_ts is None
+                    or abs((ts - prev_ts).total_seconds()) / 3600.0
+                    <= max_time_gap_hours * 2
+                ):
+                    _union(by_title[nt], idx)
+            else:
+                by_title[nt] = idx
+        for t in toks:
+            if len(by_token[t]) < 80:
+                by_token[t].append(idx)
+
+    def _lex_vec(i: int) -> list[float]:
+        if i not in lex_vecs:
+            lex_vecs[i], _ = build_hybrid_embedding(
+                title=norm_titles[i],
+                description=None,
+                country_code=None,
+                timestamp=None,
+            )
+        return lex_vecs[i]
+
+    for idx in range(n):
+        toks_a = tok_sets[idx]
+        if len(toks_a) < 4:
+            continue
+        hits: dict[int, int] = defaultdict(int)
+        for t in toks_a:
+            for other in by_token.get(t, ()):
+                if other > idx:
+                    hits[other] += 1
+        ts_a = timestamps[idx]
+        for other, shared in hits.items():
+            if _find(idx) == _find(other) or shared < 3:
+                continue
+            toks_b = tok_sets[other]
+            if len(toks_b) < 4:
+                continue
+            ts_b = timestamps[other]
+            if (
+                ts_a is not None
+                and ts_b is not None
+                and abs((ts_a - ts_b).total_seconds()) / 3600.0 > max_time_gap_hours
+            ):
+                continue
+            if (
+                shared / len(toks_a | toks_b) >= 0.72
+                and _cosine(_lex_vec(idx), _lex_vec(other)) >= 0.80
+            ):
+                _union(idx, other)
+
+    groups: dict[int, list[int]] = defaultdict(list)
+    for idx in range(n):
+        groups[_find(idx)].append(idx)
+
+    def _pub_label(r: dict[str, Any]) -> str:
+        if r.get("counterpart_publisher"):
+            return str(r["counterpart_publisher"]).strip()
+        u = r.get("counterpart_url")
+        if u:
+            host = (urlparse(str(u)).netloc or "").lower()
+            for p in ("www.", "m.", "amp."):
+                host = host.removeprefix(p)
+            if host:
+                return host
+        return "Source"
+
+    def _canon_key(r: dict[str, Any]) -> tuple[float, float, int]:
+        ts = (
+            r.get("counterpart_published_at")
+            or r.get("counterpart_occurred_at")
+            or r.get("effective_at")
+        )
+        return (
+            round(float(r.get("weight") or 0.0), 4),
+            -ts.timestamp() if ts is not None else float("-inf"),
+            len(str(r.get("counterpart_name") or "")),
+        )
+
+    out: list[tuple[int, dict[str, Any]]] = []
+    for idxs in groups.values():
+        members = [rows[i] for i in idxs]
+        canonical = max(members, key=_canon_key)
+        c_url = _canonicalize_url(canonical.get("counterpart_url")) or ""
+        seen_keys = {(_pub_label(canonical).lower(), c_url)}
+        also_on: list[dict[str, Any]] = []
+        for m in members:
+            if m["counterpart_id"] == canonical["counterpart_id"]:
+                continue
+            m_url = m.get("counterpart_url")
+            m_pub = _pub_label(m)
+            key = (m_pub.lower(), _canonicalize_url(m_url) or "")
+            if key not in seen_keys:
+                seen_keys.add(key)
+                m_ts = (
+                    m.get("counterpart_published_at")
+                    or m.get("counterpart_occurred_at")
+                    or m.get("effective_at")
+                )
+                also_on.append(
+                    {
+                        "publication_id": str(m["counterpart_id"]),
+                        "title": str(m["counterpart_name"]),
+                        "publisher": m_pub,
+                        "url": m_url,
+                        "published_at": _iso(m_ts),
+                    }
+                )
+        also_on.sort(key=lambda c: (c["publisher"].lower(), c["title"].lower()))
+        payload = _serialize_connection_row(canonical)
+        payload["also_published_on"] = also_on
+        payload["article_copies_count"] = 1 + len(also_on)
+        out.append((min(idxs), payload))
+
+    out.sort(key=lambda pair: pair[0])
+    return [item for _, item in out]
+
+
+def _serialize_connection_row(r: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": str(r["id"]),
+        "label": str(r["label"]),
+        "description": r.get("description"),
+        "counterpart_id": str(r["counterpart_id"]),
+        "counterpart_name": str(r["counterpart_name"]),
+        "counterpart_type": str(r["counterpart_type"]),
+        "counterpart_description": r.get("counterpart_description"),
+        "counterpart_url": r.get("counterpart_url"),
+        "counterpart_publisher": r.get("counterpart_publisher"),
+        "counterpart_country_code": r.get("counterpart_country_code"),
+        "counterpart_country_name": r.get("counterpart_country_name"),
+        "counterpart_city": r.get("counterpart_city"),
+        "counterpart_occurred_at": _iso(r.get("counterpart_occurred_at")),
+        "counterpart_ended_at": _iso(r.get("counterpart_ended_at")),
+        "counterpart_published_at": _iso(r.get("counterpart_published_at")),
+        "counterpart_source_updated_at": _iso(r.get("counterpart_source_updated_at")),
+        "start_time": _iso(r.get("start_time")),
+        "end_time": _iso(r.get("end_time")),
+        "effective_at": _iso(r.get("effective_at")),
+        "freshness": round(float(r.get("freshness") or 0.0), 4),
+        "weight": round(float(r.get("weight") or 0.0), 4),
+        "is_ongoing": bool(r.get("is_ongoing", False)),
+        "sources": r.get("sources") or [],
+        "also_published_on": r.get("also_published_on") or [],
+        "article_copies_count": int(r.get("article_copies_count") or 1),
+    }
+
+
+def _normalize_dsn(database_url: str) -> str:
+    return (
+        database_url.replace("cockroachdb+asyncpg://", "postgresql://")
+        .replace("postgresql+asyncpg://", "postgresql://")
+        .replace("cockroachdb://", "postgresql://")
+    )
+
+
+async def _apply_media_ratings_sql(conn: asyncpg.Connection) -> int:
+    """Propagate media_outlet ratings to matching publications in a single bulk SQL pass."""
+    outlets = await conn.fetch(
+        "SELECT domain, political_leaning, reliability_score FROM media_outlet"
+    )
+    if not outlets:
+        return 0
+    lookup = {
+        str(r["domain"]).lower(): (
+            str(r["political_leaning"]),
+            float(r["reliability_score"]),
+        )
+        for r in outlets
+    }
+    pubs = await conn.fetch(
+        "SELECT id, url, media_leaning, media_reliability FROM entity WHERE type = 'publication' AND url IS NOT NULL"
+    )
+    upd_ids: list[uuid.UUID] = []
+    upd_lean: list[str] = []
+    upd_rel: list[float] = []
+    for p in pubs:
+        host = (urlparse(str(p["url"])).netloc or "").lower()
+        for pref in ("www.", "m.", "amp."):
+            host = host.removeprefix(pref)
+        parts = host.split(".")
+        matched = lookup.get(host)
+        if matched is None and len(parts) >= 2:
+            matched = lookup.get(".".join(parts[-2:]))
+        if matched is None:
+            continue
+        lean, rel = matched
+        if p["media_leaning"] != lean or p["media_reliability"] != rel:
+            upd_ids.append(p["id"])
+            upd_lean.append(lean)
+            upd_rel.append(rel)
+
+    for off in range(0, len(upd_ids), 500):
+        await conn.execute(
+            """
+            UPDATE entity AS e
+            SET media_leaning = u.leaning, media_reliability = u.rel
+            FROM unnest($1::uuid[], $2::text[], $3::float8[]) AS u(id, leaning, rel)
+            WHERE e.id = u.id
+            """,
+            upd_ids[off : off + 500],
+            upd_lean[off : off + 500],
+            upd_rel[off : off + 500],
+        )
+    return len(upd_ids)
+
+
+async def _cluster_active_publications(
+    conn: asyncpg.Connection,
+    *,
+    publication_ids: Sequence[uuid.UUID] | None,
+    lookback_hours: float,
+    max_publications: int,
+    min_similarity: float,
+) -> tuple[int, int, int, set[uuid.UUID], set[uuid.UUID]]:
+    """Embed active/new publications and match them onto ±lookback_hours Events in-worker."""
+    now = datetime.now(UTC).replace(tzinfo=None)
+    cutoff = now - timedelta(hours=lookback_hours)
+
+    if publication_ids is not None:
+        target_pubs = await conn.fetch(
+            """
+            SELECT id, name, description, country_code, published_at, occurred_at, ingested_at
+            FROM entity
+            WHERE type = 'publication' AND id = ANY($1::uuid[])
+            """,
+            list(publication_ids),
+        )
+    else:
+        target_pubs = await conn.fetch(
+            """
+            SELECT e.id, e.name, e.description, e.country_code, e.published_at, e.occurred_at, e.ingested_at
+            FROM entity e
+            LEFT JOIN entity_vector ev
+              ON ev.entity_id = e.id AND ev.vector_version = $1
+            WHERE e.type = 'publication'
+              AND ev.entity_id IS NULL
+              AND COALESCE(e.published_at, e.occurred_at, e.ingested_at) >= $2
+            ORDER BY e.published_at DESC NULLS LAST
+            LIMIT $3
+            """,
+            PUB_VECTOR_VERSION,
+            cutoff,
+            max_publications,
+        )
+
+    if not target_pubs:
+        return 0, 0, 0, set(), set()
+
+    pub_times = [
+        p["published_at"] or p["occurred_at"] or p["ingested_at"]
+        for p in target_pubs
+        if (p["published_at"] or p["occurred_at"] or p["ingested_at"]) is not None
+    ]
+    win_start = (
+        (min(pub_times) - timedelta(hours=lookback_hours)) if pub_times else cutoff
+    )
+    win_end = (
+        (max(pub_times) + timedelta(hours=lookback_hours))
+        if pub_times
+        else now + timedelta(hours=24)
+    )
+
+    candidate_events = await conn.fetch(
+        """
+        SELECT id, name, description, country_code, occurred_at, published_at, ingested_at
+        FROM entity
+        WHERE type = 'event'
+          AND COALESCE(occurred_at, published_at, ingested_at) >= $1
+          AND COALESCE(occurred_at, published_at, ingested_at) <= $2
+        ORDER BY occurred_at DESC NULLS LAST
+        LIMIT 6000
+        """,
+        win_start,
+        win_end,
+    )
+
+    pub_id_list = [p["id"] for p in target_pubs]
+    ev_id_list = [e["id"] for e in candidate_events]
+    ev_by_id = {e["id"]: e for e in candidate_events}
+
+    pub_entities: dict[uuid.UUID, set[uuid.UUID]] = defaultdict(set)
+    existing_pub_events: dict[uuid.UUID, set[uuid.UUID]] = defaultdict(set)
+    for row in await conn.fetch(
+        """
+        SELECT source_id, target_id, target_type
+        FROM connection
+        WHERE source_id = ANY($1::uuid[]) AND label = 'MENTIONS'
+        """,
+        pub_id_list,
+    ):
+        if row["target_type"] == "event":
+            existing_pub_events[row["source_id"]].add(row["target_id"])
+        else:
+            pub_entities[row["source_id"]].add(row["target_id"])
+
+    event_entities: dict[uuid.UUID, set[uuid.UUID]] = defaultdict(set)
+    event_persons: dict[uuid.UUID, set[uuid.UUID]] = defaultdict(set)
+    if ev_id_list:
+        for row in await conn.fetch(
+            """
+            SELECT source_id, target_id, label, source_type, target_type
+            FROM connection
+            WHERE (target_id = ANY($1::uuid[]) AND label = 'ATTENDED')
+               OR (source_id = ANY($1::uuid[]) AND label = 'LOCATED_IN')
+            """,
+            ev_id_list,
+        ):
+            if row["label"] == "ATTENDED":
+                event_entities[row["target_id"]].add(row["source_id"])
+                if row["source_type"] == "person":
+                    event_persons[row["target_id"]].add(row["source_id"])
+            else:
+                event_entities[row["source_id"]].add(row["target_id"])
+
+    # Load already-persisted event vectors
+    cached_ev_vecs: dict[uuid.UUID, list[float]] = {}
+    if ev_id_list:
+        for off in range(0, len(ev_id_list), 1000):
+            for vr in await conn.fetch(
+                """
+                SELECT entity_id, vector_json
+                FROM entity_vector
+                WHERE entity_id = ANY($1::uuid[]) AND vector_version = $2
+                """,
+                ev_id_list[off : off + 1000],
+                EVENT_VECTOR_VERSION,
+            ):
+                try:
+                    parsed = json.loads(vr["vector_json"])
+                    if isinstance(parsed, list) and len(parsed) == PUB_VECTOR_DIM:
+                        cached_ev_vecs[vr["entity_id"]] = [float(x) for x in parsed]
+                except (TypeError, ValueError):
+                    continue
+
+    event_vecs: dict[uuid.UUID, list[float]] = {}
+    new_ev_vec_rows: list[tuple[uuid.UUID, int, str, float, int, str, datetime]] = []
+    events_by_entity: dict[uuid.UUID, list[uuid.UUID]] = defaultdict(list)
+    events_by_token: dict[str, list[uuid.UUID]] = defaultdict(list)
+
+    for ev in candidate_events:
+        eid = ev["id"]
+        if eid in cached_ev_vecs:
+            event_vecs[eid] = cached_ev_vecs[eid]
+        else:
+            vec, fcnt = build_hybrid_embedding(
+                title=ev["name"],
+                description=ev["description"],
+                country_code=ev["country_code"],
+                timestamp=ev["occurred_at"] or ev["published_at"] or ev["ingested_at"],
+                linked_entity_ids=list(event_entities.get(eid, ())),
+            )
+            event_vecs[eid] = vec
+            new_ev_vec_rows.append(
+                (
+                    eid,
+                    PUB_VECTOR_DIM,
+                    json.dumps(vec),
+                    1.0,
+                    fcnt,
+                    EVENT_VECTOR_VERSION,
+                    now,
+                )
+            )
+        for le in event_entities.get(eid, ()):
+            events_by_entity[le].append(eid)
+        for tok in _extract_blocking_tokens(ev["name"]):
+            if len(events_by_token[tok]) < 150:
+                events_by_token[tok].append(eid)
+
+    pub_vec_rows: list[tuple[uuid.UUID, int, str, float, int, str, datetime]] = []
+    new_links: list[tuple[uuid.UUID, uuid.UUID, uuid.UUID, str, datetime | None]] = []
+    touched_events: set[uuid.UUID] = set()
+    touched_people: set[uuid.UUID] = set()
+
+    for pub in target_pubs:
+        pid = pub["id"]
+        p_ents = pub_entities.get(pid, set())
+        p_time = pub["published_at"] or pub["occurred_at"] or pub["ingested_at"]
+        p_vec, p_fcnt = build_hybrid_embedding(
+            title=pub["name"],
+            description=pub["description"],
+            country_code=pub["country_code"],
+            timestamp=p_time,
+            linked_entity_ids=list(p_ents),
+        )
+        pub_vec_rows.append(
+            (
+                pid,
+                PUB_VECTOR_DIM,
+                json.dumps(p_vec),
+                1.0,
+                p_fcnt,
+                PUB_VECTOR_VERSION,
+                now,
+            )
+        )
+
+        cand_hits: dict[uuid.UUID, int] = defaultdict(int)
+        for le in p_ents:
+            for eid in events_by_entity.get(le, ()):
+                cand_hits[eid] += 2
+        for tok in _extract_blocking_tokens(pub["name"]):
+            for eid in events_by_token.get(tok, ()):
+                cand_hits[eid] += 1
+
+        already = existing_pub_events.get(pid, set())
+        matches: list[tuple[float, uuid.UUID]] = []
+        for eid, hits in cand_hits.items():
+            if hits < 2 or eid in already:
+                continue
+            ev = ev_by_id[eid]
+            sim = _pub_event_score(
+                pub_vec=p_vec,
+                event_vec=event_vecs[eid],
+                pub_entities=p_ents,
+                event_entities=event_entities.get(eid, set()),
+                pub_time=p_time,
+                event_time=ev["occurred_at"] or ev["published_at"] or ev["ingested_at"],
+            )
+            if sim >= min_similarity:
+                matches.append((sim, eid))
+        matches.sort(key=lambda pair: pair[0], reverse=True)
+
+        for sim, eid in matches[:3]:
+            cid = uuid.UUID(connection_uuid(str(pid), str(eid), "MENTIONS", None, None))
+            ev_dt = (
+                p_time or ev_by_id[eid]["occurred_at"] or ev_by_id[eid]["published_at"]
+            )
+            new_links.append(
+                (cid, pid, eid, f"Grouped via hybrid embedding (sim={sim:.2f})", ev_dt)
+            )
+            touched_events.add(eid)
+            touched_people.update(event_persons.get(eid, ()))
+
+    # Bulk upsert vectors
+    all_vecs = [*new_ev_vec_rows, *pub_vec_rows]
+    for off in range(0, len(all_vecs), 500):
+        chunk = all_vecs[off : off + 500]
+        await conn.execute(
+            """
+            INSERT INTO entity_vector
+                (entity_id, vector_dim, vector_json, norm, feature_count, vector_version, updated_at)
+            SELECT u.id, u.dim, u.vjson, u.norm, u.fcnt, u.ver, u.upd
+            FROM unnest(
+                $1::uuid[], $2::int4[], $3::text[], $4::float8[],
+                $5::int4[], $6::text[], $7::timestamp[]
+            ) AS u(id, dim, vjson, norm, fcnt, ver, upd)
+            ON CONFLICT (entity_id) DO UPDATE SET
+                vector_dim = EXCLUDED.vector_dim,
+                vector_json = EXCLUDED.vector_json,
+                norm = EXCLUDED.norm,
+                feature_count = EXCLUDED.feature_count,
+                vector_version = EXCLUDED.vector_version,
+                updated_at = EXCLUDED.updated_at
+            """,
+            [r[0] for r in chunk],
+            [r[1] for r in chunk],
+            [r[2] for r in chunk],
+            [r[3] for r in chunk],
+            [r[4] for r in chunk],
+            [r[5] for r in chunk],
+            [r[6] for r in chunk],
+        )
+
+    # Bulk insert deterministic MENTIONS connections
+    links_created = 0
+    for off in range(0, len(new_links), 500):
+        chunk = new_links[off : off + 500]
+        res = await conn.execute(
+            """
+            INSERT INTO connection
+                (id, source_id, target_id, source_type, target_type, effective_at,
+                 label, description, origin, freshness, weight, smart_rank_score)
+            SELECT u.id, u.src, u.dst, 'publication', 'event', u.eff,
+                   'MENTIONS', u.descr, 'ingested', 0.85, 0.85, 0.0
+            FROM unnest(
+                $1::uuid[], $2::uuid[], $3::uuid[], $4::text[], $5::timestamp[]
+            ) AS u(id, src, dst, descr, eff)
+            ON CONFLICT (id) DO NOTHING
+            """,
+            [r[0] for r in chunk],
+            [r[1] for r in chunk],
+            [r[2] for r in chunk],
+            [r[3] for r in chunk],
+            [r[4] for r in chunk],
+        )
+        try:
+            links_created += int(res.split()[-1])
+        except (ValueError, IndexError):
+            links_created += len(chunk)
+
+    return (
+        len(pub_vec_rows),
+        len(new_ev_vec_rows),
+        links_created,
+        touched_events,
+        touched_people,
+    )
+
+
+async def precompute_event_mention_projections(
+    conn: asyncpg.Connection,
+    *,
+    event_ids: Sequence[uuid.UUID] | None = None,
+    limit_events: int = 2000,
+) -> int:
+    """Pre-group identical cross-page articles into `event_mention_projection`."""
+    now = datetime.now(UTC).replace(tzinfo=None)
+    if event_ids is not None:
+        target_eids = list(dict.fromkeys(event_ids))
+    else:
+        rows = await conn.fetch(
+            """
+            SELECT e.id
+            FROM entity e
+            LEFT JOIN (
+                SELECT DISTINCT event_id FROM event_mention_projection
+            ) p ON p.event_id = e.id
+            WHERE e.type = 'event' AND p.event_id IS NULL
+            ORDER BY e.relevance_score DESC, e.occurred_at DESC NULLS LAST
+            LIMIT $1
+            """,
+            limit_events,
+        )
+        target_eids = [r["id"] for r in rows]
+
+    if not target_eids:
+        return 0
+
+    total_written = 0
+    for off in range(0, len(target_eids), 250):
+        batch_eids = target_eids[off : off + 250]
+        raw_rows = await conn.fetch(
+            """
+            SELECT
+                c.target_id AS event_id,
+                c.id,
+                c.label,
+                c.description,
+                c.start_time,
+                c.end_time,
+                c.effective_at,
+                c.freshness,
+                c.weight,
+                pub.id AS counterpart_id,
+                pub.name AS counterpart_name,
+                pub.type AS counterpart_type,
+                pub.description AS counterpart_description,
+                pub.url AS counterpart_url,
+                pub.publisher AS counterpart_publisher,
+                pub.country_code AS counterpart_country_code,
+                pub.country_name AS counterpart_country_name,
+                pub.city AS counterpart_city,
+                pub.occurred_at AS counterpart_occurred_at,
+                pub.ended_at AS counterpart_ended_at,
+                pub.published_at AS counterpart_published_at,
+                pub.source_updated_at AS counterpart_source_updated_at
+            FROM connection c
+            JOIN entity pub ON pub.id = c.source_id
+            WHERE c.target_id = ANY($1::uuid[])
+              AND c.source_type = 'publication'
+            ORDER BY c.target_id, c.weight DESC, c.freshness DESC, c.effective_at DESC NULLS LAST, c.id DESC
+            """,
+            batch_eids,
+        )
+        by_event: dict[uuid.UUID, list[dict[str, Any]]] = defaultdict(list)
+        for r in raw_rows:
+            if len(by_event[r["event_id"]]) < 200:
+                by_event[r["event_id"]].append(dict(r))
+
+        proj_eids: list[uuid.UUID] = []
+        proj_ranks: list[int] = []
+        proj_cids: list[uuid.UUID] = []
+        proj_pids: list[uuid.UUID] = []
+        proj_copies: list[int] = []
+        proj_jsons: list[str] = []
+
+        for eid in batch_eids:
+            grouped = _group_event_mention_rows(by_event.get(eid, []))
+            for rank_idx, payload in enumerate(grouped):
+                proj_eids.append(eid)
+                proj_ranks.append(rank_idx)
+                proj_cids.append(uuid.UUID(payload["id"]))
+                proj_pids.append(uuid.UUID(payload["counterpart_id"]))
+                proj_copies.append(int(payload["article_copies_count"]))
+                proj_jsons.append(json.dumps(payload, ensure_ascii=False))
+
+        await conn.execute(
+            "DELETE FROM event_mention_projection WHERE event_id = ANY($1::uuid[])",
+            batch_eids,
+        )
+        for p_off in range(0, len(proj_eids), 500):
+            sl = slice(p_off, p_off + 500)
+            await conn.execute(
+                """
+                INSERT INTO event_mention_projection
+                    (event_id, group_rank, canonical_connection_id, canonical_publication_id,
+                     article_copies_count, payload_json, updated_at)
+                SELECT u.eid, u.rk, u.cid, u.pid, u.cnt, u.js, $7::timestamp
+                FROM unnest(
+                    $1::uuid[], $2::int4[], $3::uuid[], $4::uuid[], $5::int4[], $6::text[]
+                ) AS u(eid, rk, cid, pid, cnt, js)
+                """,
+                proj_eids[sl],
+                proj_ranks[sl],
+                proj_cids[sl],
+                proj_pids[sl],
+                proj_copies[sl],
+                proj_jsons[sl],
+                now,
+            )
+            total_written += len(proj_eids[sl])
+
+    return total_written
+
+
+async def precompute_person_feed_projections(
+    conn: asyncpg.Connection,
+    *,
+    person_ids: Sequence[uuid.UUID] | None = None,
+    limit_people: int = 5000,
+    max_events_per_person: int = 10,
+) -> tuple[int, int]:
+    """Precompute Smart MMR top events (`person_feed_projection`) + `connection.smart_rank_score`."""
+    now = datetime.now(UTC).replace(tzinfo=None)
+    if person_ids is not None:
+        target_pids = list(dict.fromkeys(person_ids))
+    else:
+        rows = await conn.fetch(
+            """
+            SELECT e.id
+            FROM entity e
+            LEFT JOIN person_feed_projection p ON p.person_id = e.id
+            WHERE e.type = 'person' AND e.is_journalist = false AND p.person_id IS NULL
+            ORDER BY e.relevance_score DESC, e.connection_count DESC
+            LIMIT $1
+            """,
+            limit_people,
+        )
+        target_pids = [r["id"] for r in rows]
+
+    if not target_pids:
+        return 0, 0
+
+    projections_written = 0
+    smart_ranks_updated = 0
+
+    for off in range(0, len(target_pids), 200):
+        batch_pids = target_pids[off : off + 200]
+
+        # 1. Breakdown counts per person in 1 indexed query
+        bd_rows = await conn.fetch(
+            """
+            SELECT anchor_id, cp_type, count(*) AS cnt
+            FROM (
+                SELECT source_id AS anchor_id, target_type AS cp_type
+                FROM connection
+                WHERE source_id = ANY($1::uuid[]) AND target_type IS NOT NULL
+                UNION ALL
+                SELECT target_id AS anchor_id, source_type AS cp_type
+                FROM connection
+                WHERE target_id = ANY($1::uuid[]) AND source_type IS NOT NULL
+            ) t
+            GROUP BY anchor_id, cp_type
+            """,
+            batch_pids,
+        )
+        breakdowns: dict[uuid.UUID, dict[str, int]] = defaultdict(dict)
+        for r in bd_rows:
+            breakdowns[r["anchor_id"]][str(r["cp_type"])] = int(r["cnt"])
+
+        # 2. Top 40 candidate events per person in 1 windowed query
+        ev_rows = await conn.fetch(
+            """
+            WITH ranked AS (
+                SELECT
+                    c.source_id AS person_id,
+                    c.id,
+                    c.label,
+                    c.description,
+                    c.start_time,
+                    c.end_time,
+                    c.effective_at,
+                    c.freshness,
+                    c.weight,
+                    c.target_id AS event_id,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY c.source_id
+                        ORDER BY c.weight DESC, c.freshness DESC, c.effective_at DESC NULLS LAST, c.id DESC
+                    ) AS rn
+                FROM connection c
+                WHERE c.source_id = ANY($1::uuid[])
+                  AND c.target_type = 'event'
+            )
+            SELECT
+                r.person_id, r.id, r.label, r.description, r.start_time, r.end_time,
+                r.effective_at, r.freshness, r.weight,
+                e.id AS counterpart_id, e.name AS counterpart_name, e.type AS counterpart_type,
+                e.description AS counterpart_description, e.url AS counterpart_url,
+                e.publisher AS counterpart_publisher, e.country_code AS counterpart_country_code,
+                e.country_name AS counterpart_country_name, e.city AS counterpart_city,
+                e.occurred_at AS counterpart_occurred_at, e.ended_at AS counterpart_ended_at,
+                e.published_at AS counterpart_published_at, e.source_updated_at AS counterpart_source_updated_at
+            FROM ranked r
+            JOIN entity e ON e.id = r.event_id
+            WHERE r.rn <= 40
+            """,
+            batch_pids,
+        )
+        by_person: dict[uuid.UUID, list[dict[str, Any]]] = defaultdict(list)
+        for r in ev_rows:
+            by_person[r["person_id"]].append(dict(r))
+
+        proj_pids: list[uuid.UUID] = []
+        proj_events_json: list[str] = []
+        proj_bd_json: list[str] = []
+        proj_ev_counts: list[int] = []
+        conn_rank_ids: list[uuid.UUID] = []
+        conn_rank_scores: list[float] = []
+
+        for pid in batch_pids:
+            cands = by_person.get(pid, [])
+            ranked_all = _rank_events_mmr(cands)
+            for item_dict, score_val in ranked_all:
+                conn_rank_ids.append(item_dict["id"])
+                conn_rank_scores.append(score_val)
+
+            fresh_only = [
+                item_dict
+                for item_dict, _ in ranked_all
+                if float(item_dict.get("freshness") or 0.0) >= 0.18
+            ]
+            if fresh_only:
+                selected_top = fresh_only[:max_events_per_person]
+            else:
+                selected_top = [item_dict for item_dict, _ in ranked_all[:2]]
+
+            serialized = [_serialize_connection_row(x) for x in selected_top]
+            bd = breakdowns.get(pid, {})
+            proj_pids.append(pid)
+            proj_events_json.append(json.dumps(serialized, ensure_ascii=False))
+            proj_bd_json.append(json.dumps(bd))
+            proj_ev_counts.append(int(bd.get("event", len(cands))))
+
+        # Bulk update connection.smart_rank_score
+        for c_off in range(0, len(conn_rank_ids), 500):
+            sl = slice(c_off, c_off + 500)
+            await conn.execute(
+                """
+                UPDATE connection AS c
+                SET smart_rank_score = u.score
+                FROM unnest($1::uuid[], $2::float8[]) AS u(id, score)
+                WHERE c.id = u.id
+                """,
+                conn_rank_ids[sl],
+                conn_rank_scores[sl],
+            )
+            smart_ranks_updated += len(conn_rank_ids[sl])
+
+        # Bulk upsert person_feed_projection
+        await conn.execute(
+            """
+            INSERT INTO person_feed_projection
+                (person_id, top_events_json, connection_breakdown_json, event_count, updated_at)
+            SELECT u.pid, u.ev_json, u.bd_json, u.ev_cnt, $5::timestamp
+            FROM unnest(
+                $1::uuid[], $2::text[], $3::text[], $4::int4[]
+            ) AS u(pid, ev_json, bd_json, ev_cnt)
+            ON CONFLICT (person_id) DO UPDATE SET
+                top_events_json = EXCLUDED.top_events_json,
+                connection_breakdown_json = EXCLUDED.connection_breakdown_json,
+                event_count = EXCLUDED.event_count,
+                updated_at = EXCLUDED.updated_at
+            """,
+            proj_pids,
+            proj_events_json,
+            proj_bd_json,
+            proj_ev_counts,
+            now,
+        )
+        projections_written += len(proj_pids)
+
+    return projections_written, smart_ranks_updated
+
+
+async def run_ingestion_precompute(
+    database_url: str,
+    *,
+    publication_ids: Sequence[uuid.UUID] | None = None,
+    person_ids: Sequence[uuid.UUID] | None = None,
+    event_ids: Sequence[uuid.UUID] | None = None,
+    drain_queue: bool = True,
+    cluster_unembedded: bool = True,
+    lookback_hours: float = 72.0,
+    max_publications: int = 1000,
+    limit_event_projections: int = 2000,
+    limit_person_projections: int = 3000,
+) -> PrecomputeStats:
+    """Execute one offline/nearline precomputation pass directly from `caatch-ingestion`."""
+    t0 = time.perf_counter()
+    dsn = _normalize_dsn(database_url)
+    conn = await asyncpg.connect(dsn)
+    try:
+        # Check if precompute tables exist yet (graceful on unmigrated DBs)
+        has_queue = bool(
+            await conn.fetchval(
+                "SELECT COUNT(*) = 1 FROM information_schema.tables WHERE table_name = 'dirty_work_queue'"
+            )
+        )
+        has_proj = bool(
+            await conn.fetchval(
+                "SELECT COUNT(*) = 2 FROM information_schema.tables "
+                "WHERE table_name IN ('person_feed_projection', 'event_mention_projection')"
+            )
+        )
+
+        queued_pub_ids: set[uuid.UUID] = set(publication_ids or ())
+        queued_person_ids: set[uuid.UUID] = set(person_ids or ())
+        queued_event_ids: set[uuid.UUID] = set(event_ids or ())
+        run_media_sync = False
+        queue_ids: list[uuid.UUID] = []
+
+        if drain_queue and has_queue:
+            q_rows = await conn.fetch(
+                """
+                SELECT id, entity_id, entity_type, reason
+                FROM dirty_work_queue
+                WHERE processed_at IS NULL
+                ORDER BY created_at ASC
+                LIMIT 5000
+                """
+            )
+            for qr in q_rows:
+                queue_ids.append(qr["id"])
+                reason = str(qr["reason"])
+                eid = qr["entity_id"]
+                etype = qr["entity_type"]
+                if reason == "media_outlet_updated":
+                    run_media_sync = True
+                elif eid is not None:
+                    if reason == "publication_created" or etype == "publication":
+                        queued_pub_ids.add(eid)
+                    elif etype == "person":
+                        queued_person_ids.add(eid)
+                    elif etype == "event":
+                        queued_event_ids.add(eid)
+                    else:
+                        # Unknown type: resolve cleanly if needed
+                        queued_person_ids.add(eid)
+                        queued_event_ids.add(eid)
+
+        media_applied = 0
+        if run_media_sync:
+            media_applied = await _apply_media_ratings_sql(conn)
+
+        pubs_emb = 0
+        evs_emb = 0
+        links_created = 0
+        if queued_pub_ids:
+            pe, ee, lc, te, tp = await _cluster_active_publications(
+                conn,
+                publication_ids=list(queued_pub_ids),
+                lookback_hours=lookback_hours,
+                max_publications=max_publications,
+                min_similarity=0.62,
+            )
+            pubs_emb += pe
+            evs_emb += ee
+            links_created += lc
+            queued_event_ids.update(te)
+            queued_person_ids.update(tp)
+
+        if cluster_unembedded:
+            pe, ee, lc, te, tp = await _cluster_active_publications(
+                conn,
+                publication_ids=None,
+                lookback_hours=lookback_hours,
+                max_publications=max_publications,
+                min_similarity=0.62,
+            )
+            pubs_emb += pe
+            evs_emb += ee
+            links_created += lc
+            queued_event_ids.update(te)
+            queued_person_ids.update(tp)
+
+        ev_proj_written = 0
+        person_proj_written = 0
+        smart_ranks = 0
+
+        if has_proj:
+            # Refresh dirty events + backfill missing event projections
+            if queued_event_ids:
+                ev_proj_written += await precompute_event_mention_projections(
+                    conn, event_ids=list(queued_event_ids)
+                )
+            if limit_event_projections > 0:
+                ev_proj_written += await precompute_event_mention_projections(
+                    conn, event_ids=None, limit_events=limit_event_projections
+                )
+
+            # Refresh dirty people + backfill missing person projections
+            if queued_person_ids:
+                pw, sr = await precompute_person_feed_projections(
+                    conn, person_ids=list(queued_person_ids)
+                )
+                person_proj_written += pw
+                smart_ranks += sr
+            if limit_person_projections > 0:
+                pw, sr = await precompute_person_feed_projections(
+                    conn, person_ids=None, limit_people=limit_person_projections
+                )
+                person_proj_written += pw
+                smart_ranks += sr
+
+        if queue_ids and has_queue:
+            now_done = datetime.now(UTC).replace(tzinfo=None)
+            await conn.execute(
+                "UPDATE dirty_work_queue SET processed_at = $2 WHERE id = ANY($1::uuid[])",
+                queue_ids,
+                now_done,
+            )
+
+        return PrecomputeStats(
+            queue_items_drained=len(queue_ids),
+            media_ratings_applied=media_applied,
+            publications_embedded=pubs_emb,
+            events_embedded=evs_emb,
+            event_links_created=links_created,
+            event_projections_written=ev_proj_written,
+            person_projections_written=person_proj_written,
+            smart_ranks_updated=smart_ranks,
+            duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        )
+    finally:
+        await conn.close()

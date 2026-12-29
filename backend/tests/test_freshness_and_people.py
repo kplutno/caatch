@@ -267,6 +267,10 @@ async def test_persons_sorted_by_weighted_relevance_and_include_connections(
         },
     )
 
+    # Run offline weight pipeline (connections enqueue dirty work instead of blocking writes)
+    wr = await client.post("/api/system/refresh-weights")
+    assert wr.status_code == 200
+
     resp = await client.get(
         "/api/persons?sort=relevance&include_connections=true&include_sources=true"
     )

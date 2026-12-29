@@ -19,8 +19,7 @@ from app.models.connection import (
 from app.models.entity import EntityType
 from app.models.pagination import PaginatedResponse
 from app.models.source import SourceReference
-from app.services.event_clustering_pipeline import cluster_publications_into_events
-from app.services.freshness import recompute_entity_scores
+from app.services.dirty_queue import enqueue_dirty_work
 
 router = APIRouter(prefix="/api/connections")
 
@@ -94,21 +93,26 @@ async def create_connection(
     session.add(db_connection)
     await session.commit()
     await session.refresh(db_connection)
-    await recompute_entity_scores(
-        session, [db_connection.source_id, db_connection.target_id]
+    # Decoupled nearline precompute: enqueue touched endpoints for ingestion worker
+    # instead of running synchronous weight recomputation or embedding clustering inline.
+    await enqueue_dirty_work(
+        session,
+        reason="connection_changed",
+        entity_ids=[db_connection.source_id, db_connection.target_id],
+        commit=False,
     )
-    # Event-driven clustering: when a Publication gains a new entity/event mention,
-    # re-evaluate ONLY that publication against active ±72h events so sibling stories group cleanly.
     if (
         source.type == EntityType.publication
         and db_connection.label == ConnectionLabel.MENTIONS
     ):
-        await cluster_publications_into_events(
+        await enqueue_dirty_work(
             session,
-            publication_ids=[db_connection.source_id],
-            only_unembedded=False,
-            recompute_touched_weights=True,
+            reason="publication_created",
+            entity_ids=[db_connection.source_id],
+            entity_type=EntityType.publication.value,
+            commit=False,
         )
+    await session.commit()
     return db_connection
 
 
@@ -152,5 +156,9 @@ async def delete_connection(
     )
     await session.delete(db_connection)
     await session.commit()
-    await recompute_entity_scores(session, affected_ids)
+    await enqueue_dirty_work(
+        session,
+        reason="connection_changed",
+        entity_ids=affected_ids,
+    )
     return {"message": "Connection deleted successfully"}

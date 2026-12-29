@@ -19,14 +19,13 @@ from app.models.connection import ALLOWED_CONNECTIONS, Connection, ConnectionLab
 from app.models.entity import Entity, EntityBase, EntityType
 from app.models.pagination import PaginatedResponse
 from app.models.person import WeightedConnectionRead
+from app.models.projections import EventMentionProjection, PersonFeedProjection
 from app.models.source import SourceReference, SourceReferenceRead
 from app.services.article_grouping import group_article_mentions
 from app.services.db_resilience import run_with_db_retry
+from app.services.dirty_queue import enqueue_dirty_work
 from app.services.event_ranking import PersonEventSort, rank_person_events_smart
-from app.services.freshness import (
-    evaluate_connection_freshness,
-    recompute_entity_scores,
-)
+from app.services.freshness import evaluate_connection_freshness
 from app.services.geo_scopes import resolve_country_codes
 
 SortOrder = Literal["name", "freshness", "relevance"]
@@ -363,279 +362,323 @@ async def _list_typed_entities_once(
         page_ids = [obj.id for obj in sliced]
         page_map = {obj.id: obj for obj in sliced}
 
-        # 1. Optional SQL GROUP BY connection_breakdown (skipped when UI doesn't display counts).
-        # Uses index-only source_type/target_type from ix_conn_src_fast / ix_conn_dst_fast
-        # when populated (eliminating 15,000+ Entity PK joins on top supernodes).
-        if include_breakdown:
-            bd_null_out = sa_select(col(Connection.id)).where(
-                and_(
-                    col(Connection.source_id).in_(page_ids),
-                    col(Connection.target_type).is_(None),
-                )
-            )
-            bd_null_in = sa_select(col(Connection.id)).where(
-                and_(
-                    col(Connection.target_id).in_(page_ids),
-                    col(Connection.source_type).is_(None),
-                )
-            )
-            bd_has_null = (
-                await session.execute(union_all(bd_null_out, bd_null_in).limit(1))
-            ).first()
-            if bd_has_null is None:
-                out_bd_fast: Any = sa_select(
-                    col(Connection.source_id).label("anchor_id"),
-                    col(Connection.target_type).label("cp_type"),
-                ).where(col(Connection.source_id).in_(page_ids))
-                in_bd_fast: Any = sa_select(
-                    col(Connection.target_id).label("anchor_id"),
-                    col(Connection.source_type).label("cp_type"),
-                ).where(col(Connection.target_id).in_(page_ids))
-                bd_fast_subq = union_all(out_bd_fast, in_bd_fast).subquery()
-                bd_stmt = sa_select(
-                    bd_fast_subq.c.anchor_id,
-                    bd_fast_subq.c.cp_type,
-                    func.count().label("cnt"),
-                ).group_by(bd_fast_subq.c.anchor_id, bd_fast_subq.c.cp_type)
-            else:
-                out_edges_bd: Any = sa_select(
-                    col(Connection.source_id).label("anchor_id"),
-                    col(Connection.target_id).label("cp_id"),
-                ).where(col(Connection.source_id).in_(page_ids))
-
-                in_edges_bd: Any = sa_select(
-                    col(Connection.target_id).label("anchor_id"),
-                    col(Connection.source_id).label("cp_id"),
-                ).where(col(Connection.target_id).in_(page_ids))
-
-                bd_edges = union_all(out_edges_bd, in_edges_bd).subquery()
-                bd_stmt = (
-                    sa_select(
-                        bd_edges.c.anchor_id,
-                        col(Entity.type),
-                        func.count().label("cnt"),
-                    )
-                    .select_from(bd_edges)
-                    .join(Entity, col(Entity.id) == bd_edges.c.cp_id)
-                    .group_by(bd_edges.c.anchor_id, col(Entity.type))
-                )
-            for anchor_id, cp_type_raw, cnt in (await session.execute(bd_stmt)).all():
-                cp_type_key = str(getattr(cp_type_raw, "value", cp_type_raw))
-                breakdown_by_id.setdefault(anchor_id, {})[cp_type_key] = int(cnt)
-
-        # 2. SQL Window Function Top-K per anchor entity
-        sql_cap = max_connections_per_entity + 5
+        # Precomputed Read Projection fast-path (written offline by ingestion worker):
+        # 1 primary-key batch lookup -> ZERO SQL window functions, ZERO Python freshness/MMR!
+        proj_ids_hit: set[uuid.UUID] = set()
         if (
             entity_type == EntityType.person
             and connection_entity_type == EntityType.event
+            and dynamic_connections
         ):
-            # Ultra-fast index-only path: person -> event edges are strictly outgoing ATTENDED!
-            # Uses ix_connection_src_label_fresh (source_id, label, freshness, weight, target_id)
-            # with ZERO connection_pkey lookups and ZERO 8k-row Entity joins!
-            att_order: list[Any] = (
-                [
-                    col(Connection.freshness).desc(),
-                    col(Connection.weight).desc(),
-                    col(Connection.id).desc(),
-                ]
-                if dynamic_connections
-                else [
-                    col(Connection.weight).desc(),
-                    col(Connection.freshness).desc(),
-                    col(Connection.id).desc(),
-                ]
-            )
-            att_ranked = (
-                sa_select(
-                    col(Connection.source_id).label("anchor_id"),
-                    col(Connection.id).label("conn_id"),
-                    col(Connection.target_id).label("cp_id"),
-                    func.row_number()
-                    .over(
-                        partition_by=col(Connection.source_id),
-                        order_by=att_order,
+            proj_rows = (
+                await session.exec(
+                    select(PersonFeedProjection).where(
+                        col(PersonFeedProjection.person_id).in_(page_ids)
                     )
-                    .label("rn"),
                 )
-                .where(
+            ).all()
+            for pr in proj_rows:
+                try:
+                    raw_events = json.loads(pr.top_events_json or "[]")
+                    raw_bd = json.loads(pr.connection_breakdown_json or "{}")
+                    if isinstance(raw_events, list) and isinstance(raw_bd, dict):
+                        top_conns_by_id[pr.person_id] = [
+                            WeightedConnectionRead.model_validate(item)
+                            for item in raw_events[:max_connections_per_entity]
+                        ]
+                        if include_breakdown:
+                            breakdown_by_id[pr.person_id] = {
+                                str(k): int(v) for k, v in raw_bd.items()
+                            }
+                        proj_ids_hit.add(pr.person_id)
+                except (TypeError, ValueError):
+                    continue
+
+        fallback_ids = [eid for eid in page_ids if eid not in proj_ids_hit]
+        if fallback_ids:
+            # Fallback for newly created rows before the 2-min precompute worker runs
+            page_ids = fallback_ids
+            # 1. Optional SQL GROUP BY connection_breakdown (skipped when UI doesn't display counts).
+            # Uses index-only source_type/target_type from ix_conn_src_fast / ix_conn_dst_fast
+            # when populated (eliminating 15,000+ Entity PK joins on top supernodes).
+            if include_breakdown:
+                bd_null_out = sa_select(col(Connection.id)).where(
                     and_(
                         col(Connection.source_id).in_(page_ids),
-                        col(Connection.label) == ConnectionLabel.ATTENDED.value,
+                        col(Connection.target_type).is_(None),
                     )
                 )
-                .subquery()
-            )
-            top_pair_rows = (
-                await session.execute(
-                    sa_select(
-                        att_ranked.c.anchor_id,
-                        att_ranked.c.conn_id,
-                        att_ranked.c.cp_id,
-                    ).where(att_ranked.c.rn <= sql_cap)
-                )
-            ).all()
-        else:
-            out_edges: Any = sa_select(
-                col(Connection.source_id).label("anchor_id"),
-                col(Connection.target_id).label("cp_id"),
-                col(Connection.id).label("conn_id"),
-                col(Connection.freshness).label("freshness"),
-                col(Connection.weight).label("weight"),
-                col(Connection.start_time).label("start_time"),
-                col(Connection.end_time).label("end_time"),
-            ).where(col(Connection.source_id).in_(page_ids))
-
-            in_edges: Any = sa_select(
-                col(Connection.target_id).label("anchor_id"),
-                col(Connection.source_id).label("cp_id"),
-                col(Connection.id).label("conn_id"),
-                col(Connection.freshness).label("freshness"),
-                col(Connection.weight).label("weight"),
-                col(Connection.start_time).label("start_time"),
-                col(Connection.end_time).label("end_time"),
-            ).where(col(Connection.target_id).in_(page_ids))
-
-            all_page_edges = union_all(out_edges, in_edges).subquery()
-
-            recency_expr = func.coalesce(
-                all_page_edges.c.end_time,
-                all_page_edges.c.start_time,
-                col(Entity.ended_at),
-                col(Entity.published_at),
-                col(Entity.occurred_at),
-            )
-            if dynamic_connections:
-                window_order = [
-                    all_page_edges.c.freshness.desc(),
-                    all_page_edges.c.weight.desc(),
-                    recency_expr.desc().nulls_last(),
-                    all_page_edges.c.conn_id.asc(),
-                ]
-            else:
-                window_order = [
-                    all_page_edges.c.weight.desc(),
-                    all_page_edges.c.freshness.desc(),
-                    recency_expr.desc().nulls_last(),
-                    all_page_edges.c.conn_id.asc(),
-                ]
-
-            ranked_stmt = (
-                sa_select(
-                    all_page_edges.c.anchor_id.label("anchor_id"),
-                    all_page_edges.c.conn_id.label("conn_id"),
-                    all_page_edges.c.cp_id.label("cp_id"),
-                    func.row_number()
-                    .over(
-                        partition_by=all_page_edges.c.anchor_id,
-                        order_by=window_order,
+                bd_null_in = sa_select(col(Connection.id)).where(
+                    and_(
+                        col(Connection.target_id).in_(page_ids),
+                        col(Connection.source_type).is_(None),
                     )
-                    .label("rn"),
                 )
-                .select_from(all_page_edges)
-                .join(Entity, col(Entity.id) == all_page_edges.c.cp_id)
-            )
-            if connection_entity_type is not None:
-                ranked_stmt = ranked_stmt.where(
-                    col(Entity.type) == connection_entity_type
-                )
-
-            ranked_subq = ranked_stmt.subquery()
-            top_pair_rows = (
-                await session.execute(
-                    sa_select(
-                        ranked_subq.c.anchor_id,
-                        ranked_subq.c.conn_id,
-                        ranked_subq.c.cp_id,
-                    ).where(ranked_subq.c.rn <= sql_cap)
-                )
-            ).all()
-
-        top_conn_ids = list({r[1] for r in top_pair_rows})
-        top_cp_ids = list({r[2] for r in top_pair_rows} - set(page_map.keys()))
-
-        conns_map: dict[uuid.UUID, Connection] = {}
-        if top_conn_ids:
-            for c_obj in (
-                await session.exec(
-                    select(Connection).where(col(Connection.id).in_(top_conn_ids))
-                )
-            ).all():
-                conns_map[c_obj.id] = c_obj
-
-        counterparts_map: dict[uuid.UUID, Entity] = dict(page_map)
-        if top_cp_ids:
-            for cp_obj in (
-                await session.exec(select(Entity).where(col(Entity.id).in_(top_cp_ids)))
-            ).all():
-                counterparts_map[cp_obj.id] = cp_obj
-
-        scored_by_anchor: dict[uuid.UUID, list[WeightedConnectionRead]] = {
-            eid: [] for eid in page_ids
-        }
-        for anchor_id, conn_id, cp_id in top_pair_rows:
-            anchor_ent = page_map.get(anchor_id)
-            c = conns_map.get(conn_id)
-            cp_ent = counterparts_map.get(cp_id)
-            if anchor_ent is None or c is None or cp_ent is None:
-                continue
-            score = evaluate_connection_freshness(anchor_ent, c, cp_ent)
-            use_persisted = c.weight_updated_at is not None and c.weight > 0.0
-            eff_freshness = (
-                round(float(c.freshness), 4) if use_persisted else score.freshness
-            )
-            eff_weight = round(float(c.weight), 4) if use_persisted else score.weight
-            cp_type_key = str(getattr(cp_ent.type, "value", cp_ent.type))
-            scored_by_anchor[anchor_id].append(
-                WeightedConnectionRead(
-                    id=c.id,
-                    label=str(getattr(c.label, "value", c.label)),
-                    description=c.description,
-                    counterpart_id=cp_ent.id,
-                    counterpart_name=cp_ent.name,
-                    counterpart_type=EntityType(cp_type_key),
-                    counterpart_description=cp_ent.description,
-                    counterpart_url=cp_ent.url,
-                    counterpart_publisher=cp_ent.publisher,
-                    counterpart_country_code=cp_ent.country_code,
-                    counterpart_country_name=cp_ent.country_name,
-                    counterpart_city=cp_ent.city,
-                    counterpart_occurred_at=cp_ent.occurred_at,
-                    counterpart_ended_at=cp_ent.ended_at,
-                    counterpart_published_at=cp_ent.published_at,
-                    counterpart_source_updated_at=cp_ent.source_updated_at,
-                    start_time=c.start_time,
-                    end_time=c.end_time,
-                    effective_at=score.effective_at,
-                    freshness=eff_freshness,
-                    weight=eff_weight,
-                    is_ongoing=score.is_ongoing,
-                )
-            )
-
-        for eid, items_list in scored_by_anchor.items():
-            if dynamic_connections:
-                # Under the dual-horizon curve, freshness >= 0.18 cleanly covers ~7 days
-                # of recent news while filtering out archival/historical items to the fallback cap.
-                fresh_items = [x for x in items_list if x.freshness >= 0.18]
-                if fresh_items:
-                    top_conns_by_id[eid] = rank_person_events_smart(
-                        fresh_items,
-                        sort_mode="smart",
-                        limit=max_connections_per_entity,
-                    )
+                bd_has_null = (
+                    await session.execute(union_all(bd_null_out, bd_null_in).limit(1))
+                ).first()
+                if bd_has_null is None:
+                    out_bd_fast: Any = sa_select(
+                        col(Connection.source_id).label("anchor_id"),
+                        col(Connection.target_type).label("cp_type"),
+                    ).where(col(Connection.source_id).in_(page_ids))
+                    in_bd_fast: Any = sa_select(
+                        col(Connection.target_id).label("anchor_id"),
+                        col(Connection.source_type).label("cp_type"),
+                    ).where(col(Connection.target_id).in_(page_ids))
+                    bd_fast_subq = union_all(out_bd_fast, in_bd_fast).subquery()
+                    bd_stmt = sa_select(
+                        bd_fast_subq.c.anchor_id,
+                        bd_fast_subq.c.cp_type,
+                        func.count().label("cnt"),
+                    ).group_by(bd_fast_subq.c.anchor_id, bd_fast_subq.c.cp_type)
                 else:
-                    fallback_cap = min(2, max_connections_per_entity, len(items_list))
-                    top_conns_by_id[eid] = rank_person_events_smart(
-                        items_list,
-                        sort_mode="smart",
-                        limit=fallback_cap,
+                    out_edges_bd: Any = sa_select(
+                        col(Connection.source_id).label("anchor_id"),
+                        col(Connection.target_id).label("cp_id"),
+                    ).where(col(Connection.source_id).in_(page_ids))
+
+                    in_edges_bd: Any = sa_select(
+                        col(Connection.target_id).label("anchor_id"),
+                        col(Connection.source_id).label("cp_id"),
+                    ).where(col(Connection.target_id).in_(page_ids))
+
+                    bd_edges = union_all(out_edges_bd, in_edges_bd).subquery()
+                    bd_stmt = (
+                        sa_select(
+                            bd_edges.c.anchor_id,
+                            col(Entity.type),
+                            func.count().label("cnt"),
+                        )
+                        .select_from(bd_edges)
+                        .join(Entity, col(Entity.id) == bd_edges.c.cp_id)
+                        .group_by(bd_edges.c.anchor_id, col(Entity.type))
                     )
-            else:
-                items_list.sort(
-                    key=lambda x: (x.weight, x.freshness, x.counterpart_name),
-                    reverse=True,
+                for anchor_id, cp_type_raw, cnt in (
+                    await session.execute(bd_stmt)
+                ).all():
+                    cp_type_key = str(getattr(cp_type_raw, "value", cp_type_raw))
+                    breakdown_by_id.setdefault(anchor_id, {})[cp_type_key] = int(cnt)
+
+            # 2. SQL Window Function Top-K per anchor entity
+            sql_cap = max_connections_per_entity + 5
+            if (
+                entity_type == EntityType.person
+                and connection_entity_type == EntityType.event
+            ):
+                # Ultra-fast index-only path: person -> event edges are strictly outgoing ATTENDED!
+                # Uses ix_connection_src_label_fresh (source_id, label, freshness, weight, target_id)
+                # with ZERO connection_pkey lookups and ZERO 8k-row Entity joins!
+                att_order: list[Any] = (
+                    [
+                        col(Connection.freshness).desc(),
+                        col(Connection.weight).desc(),
+                        col(Connection.id).desc(),
+                    ]
+                    if dynamic_connections
+                    else [
+                        col(Connection.weight).desc(),
+                        col(Connection.freshness).desc(),
+                        col(Connection.id).desc(),
+                    ]
                 )
-                top_conns_by_id[eid] = items_list[:max_connections_per_entity]
+                att_ranked = (
+                    sa_select(
+                        col(Connection.source_id).label("anchor_id"),
+                        col(Connection.id).label("conn_id"),
+                        col(Connection.target_id).label("cp_id"),
+                        func.row_number()
+                        .over(
+                            partition_by=col(Connection.source_id),
+                            order_by=att_order,
+                        )
+                        .label("rn"),
+                    )
+                    .where(
+                        and_(
+                            col(Connection.source_id).in_(page_ids),
+                            col(Connection.label) == ConnectionLabel.ATTENDED.value,
+                        )
+                    )
+                    .subquery()
+                )
+                top_pair_rows = (
+                    await session.execute(
+                        sa_select(
+                            att_ranked.c.anchor_id,
+                            att_ranked.c.conn_id,
+                            att_ranked.c.cp_id,
+                        ).where(att_ranked.c.rn <= sql_cap)
+                    )
+                ).all()
+            else:
+                out_edges: Any = sa_select(
+                    col(Connection.source_id).label("anchor_id"),
+                    col(Connection.target_id).label("cp_id"),
+                    col(Connection.id).label("conn_id"),
+                    col(Connection.freshness).label("freshness"),
+                    col(Connection.weight).label("weight"),
+                    col(Connection.start_time).label("start_time"),
+                    col(Connection.end_time).label("end_time"),
+                ).where(col(Connection.source_id).in_(page_ids))
+
+                in_edges: Any = sa_select(
+                    col(Connection.target_id).label("anchor_id"),
+                    col(Connection.source_id).label("cp_id"),
+                    col(Connection.id).label("conn_id"),
+                    col(Connection.freshness).label("freshness"),
+                    col(Connection.weight).label("weight"),
+                    col(Connection.start_time).label("start_time"),
+                    col(Connection.end_time).label("end_time"),
+                ).where(col(Connection.target_id).in_(page_ids))
+
+                all_page_edges = union_all(out_edges, in_edges).subquery()
+
+                recency_expr = func.coalesce(
+                    all_page_edges.c.end_time,
+                    all_page_edges.c.start_time,
+                    col(Entity.ended_at),
+                    col(Entity.published_at),
+                    col(Entity.occurred_at),
+                )
+                if dynamic_connections:
+                    window_order = [
+                        all_page_edges.c.freshness.desc(),
+                        all_page_edges.c.weight.desc(),
+                        recency_expr.desc().nulls_last(),
+                        all_page_edges.c.conn_id.asc(),
+                    ]
+                else:
+                    window_order = [
+                        all_page_edges.c.weight.desc(),
+                        all_page_edges.c.freshness.desc(),
+                        recency_expr.desc().nulls_last(),
+                        all_page_edges.c.conn_id.asc(),
+                    ]
+
+                ranked_stmt = (
+                    sa_select(
+                        all_page_edges.c.anchor_id.label("anchor_id"),
+                        all_page_edges.c.conn_id.label("conn_id"),
+                        all_page_edges.c.cp_id.label("cp_id"),
+                        func.row_number()
+                        .over(
+                            partition_by=all_page_edges.c.anchor_id,
+                            order_by=window_order,
+                        )
+                        .label("rn"),
+                    )
+                    .select_from(all_page_edges)
+                    .join(Entity, col(Entity.id) == all_page_edges.c.cp_id)
+                )
+                if connection_entity_type is not None:
+                    ranked_stmt = ranked_stmt.where(
+                        col(Entity.type) == connection_entity_type
+                    )
+
+                ranked_subq = ranked_stmt.subquery()
+                top_pair_rows = (
+                    await session.execute(
+                        sa_select(
+                            ranked_subq.c.anchor_id,
+                            ranked_subq.c.conn_id,
+                            ranked_subq.c.cp_id,
+                        ).where(ranked_subq.c.rn <= sql_cap)
+                    )
+                ).all()
+
+            top_conn_ids = list({r[1] for r in top_pair_rows})
+            top_cp_ids = list({r[2] for r in top_pair_rows} - set(page_map.keys()))
+
+            conns_map: dict[uuid.UUID, Connection] = {}
+            if top_conn_ids:
+                for c_obj in (
+                    await session.exec(
+                        select(Connection).where(col(Connection.id).in_(top_conn_ids))
+                    )
+                ).all():
+                    conns_map[c_obj.id] = c_obj
+
+            counterparts_map: dict[uuid.UUID, Entity] = dict(page_map)
+            if top_cp_ids:
+                for cp_obj in (
+                    await session.exec(
+                        select(Entity).where(col(Entity.id).in_(top_cp_ids))
+                    )
+                ).all():
+                    counterparts_map[cp_obj.id] = cp_obj
+
+            scored_by_anchor: dict[uuid.UUID, list[WeightedConnectionRead]] = {
+                eid: [] for eid in page_ids
+            }
+            for anchor_id, conn_id, cp_id in top_pair_rows:
+                anchor_ent = page_map.get(anchor_id)
+                c = conns_map.get(conn_id)
+                cp_ent = counterparts_map.get(cp_id)
+                if anchor_ent is None or c is None or cp_ent is None:
+                    continue
+                score = evaluate_connection_freshness(anchor_ent, c, cp_ent)
+                use_persisted = c.weight_updated_at is not None and c.weight > 0.0
+                eff_freshness = (
+                    round(float(c.freshness), 4) if use_persisted else score.freshness
+                )
+                eff_weight = (
+                    round(float(c.weight), 4) if use_persisted else score.weight
+                )
+                cp_type_key = str(getattr(cp_ent.type, "value", cp_ent.type))
+                scored_by_anchor[anchor_id].append(
+                    WeightedConnectionRead(
+                        id=c.id,
+                        label=str(getattr(c.label, "value", c.label)),
+                        description=c.description,
+                        counterpart_id=cp_ent.id,
+                        counterpart_name=cp_ent.name,
+                        counterpart_type=EntityType(cp_type_key),
+                        counterpart_description=cp_ent.description,
+                        counterpart_url=cp_ent.url,
+                        counterpart_publisher=cp_ent.publisher,
+                        counterpart_country_code=cp_ent.country_code,
+                        counterpart_country_name=cp_ent.country_name,
+                        counterpart_city=cp_ent.city,
+                        counterpart_occurred_at=cp_ent.occurred_at,
+                        counterpart_ended_at=cp_ent.ended_at,
+                        counterpart_published_at=cp_ent.published_at,
+                        counterpart_source_updated_at=cp_ent.source_updated_at,
+                        start_time=c.start_time,
+                        end_time=c.end_time,
+                        effective_at=score.effective_at,
+                        freshness=eff_freshness,
+                        weight=eff_weight,
+                        is_ongoing=score.is_ongoing,
+                    )
+                )
+
+            for eid, items_list in scored_by_anchor.items():
+                if dynamic_connections:
+                    # Under the dual-horizon curve, freshness >= 0.18 cleanly covers ~7 days
+                    # of recent news while filtering out archival/historical items to the fallback cap.
+                    fresh_items = [x for x in items_list if x.freshness >= 0.18]
+                    if fresh_items:
+                        top_conns_by_id[eid] = rank_person_events_smart(
+                            fresh_items,
+                            sort_mode="smart",
+                            limit=max_connections_per_entity,
+                        )
+                    else:
+                        fallback_cap = min(
+                            2, max_connections_per_entity, len(items_list)
+                        )
+                        top_conns_by_id[eid] = rank_person_events_smart(
+                            items_list,
+                            sort_mode="smart",
+                            limit=fallback_cap,
+                        )
+                else:
+                    items_list.sort(
+                        key=lambda x: (x.weight, x.freshness, x.counterpart_name),
+                        reverse=True,
+                    )
+                    top_conns_by_id[eid] = items_list[:max_connections_per_entity]
 
     items: list[TRead] = []
     for obj in sliced:
@@ -892,10 +935,61 @@ async def _list_entity_connections_paginated_once(
     use_article_grouping = (
         group_duplicate_articles and counterpart_type == EntityType.publication
     )
+
+    # Precomputed EventMentionProjection fast-path (written offline by ingestion worker):
+    # 1 indexed range scan -> ZERO runtime URL canonicalization, headline grouping, or 128-dim cosine!
+    if use_article_grouping and entity_type == EntityType.event:
+        proj_stmt = (
+            sa_select(
+                col(EventMentionProjection.payload_json),
+                func.count().over().label("total_cnt"),
+            )
+            .where(col(EventMentionProjection.event_id) == entity_id)
+            .order_by(col(EventMentionProjection.group_rank).asc())
+            .offset(offset)
+            .limit(page_size)
+        )
+        proj_rows = (await session.execute(proj_stmt)).all()
+        if proj_rows:
+            proj_total = int(proj_rows[0][1])
+            proj_items = [
+                WeightedConnectionRead.model_validate_json(row[0]) for row in proj_rows
+            ]
+            return PaginatedResponse(
+                items=proj_items,
+                total=proj_total,
+                page=page,
+                page_size=page_size,
+                total_pages=max(1, math.ceil(proj_total / page_size)),
+            )
+
+    use_precomputed_smart_rank = False
+    if (
+        entity_type == EntityType.person
+        and counterpart_type == EntityType.event
+        and event_sort == "smart"
+        and use_denorm_fast_path
+    ):
+        has_smart = (
+            await session.execute(
+                sa_select(col(Connection.id))
+                .where(
+                    and_(
+                        col(Connection.source_id) == entity_id,
+                        col(Connection.target_type) == EntityType.event.value,
+                        col(Connection.smart_rank_score) > 0.0,
+                    )
+                )
+                .limit(1)
+            )
+        ).first()
+        use_precomputed_smart_rank = has_smart is not None
+
     use_smart_event_sort = (
         entity_type == EntityType.person
         and counterpart_type == EntityType.event
         and event_sort == "smart"
+        and not use_precomputed_smart_rank
         and offset < 180
     )
     use_recent_event_sort = (
@@ -917,7 +1011,7 @@ async def _list_entity_connections_paginated_once(
 
     if use_denorm_fast_path:
         # Ultra-fast all-DESC revscan path:
-        # - Single-direction tabs (e.g. person->event via ix_conn_src_fast,
+        # - Single-direction tabs (e.g. person->event via ix_conn_src_smart / ix_conn_src_fast,
         #   person<-publication via ix_conn_dst_fast) read ONLY `fetch_limit` KV rows!
         # - Bidirectional tabs (e.g. All tab via ix_conn_src_all / ix_conn_dst_all)
         #   push `ORDER BY ... LIMIT (fetch_offset + fetch_limit)` into EACH branch before
@@ -930,8 +1024,14 @@ async def _list_entity_connections_paginated_once(
             out_conds.append(col(Connection.target_type) == counterpart_type.value)
             in_conds.append(col(Connection.source_type) == counterpart_type.value)
 
-        if use_recent_event_sort:
+        if use_precomputed_smart_rank:
             rev_order: list[Any] = [
+                col(Connection.smart_rank_score).desc(),
+                col(Connection.effective_at).desc().nulls_last(),
+                col(Connection.id).desc(),
+            ]
+        elif use_recent_event_sort:
+            rev_order = [
                 col(Connection.effective_at).desc().nulls_last(),
                 col(Connection.weight).desc(),
                 col(Connection.freshness).desc(),
@@ -952,6 +1052,7 @@ async def _list_entity_connections_paginated_once(
                     col(Connection.weight).label("weight"),
                     col(Connection.freshness).label("freshness"),
                     col(Connection.effective_at).label("eff_at"),
+                    col(Connection.smart_rank_score).label("smart_score"),
                 )
                 .where(and_(*out_conds))
                 .order_by(*rev_order)
@@ -967,6 +1068,7 @@ async def _list_entity_connections_paginated_once(
                     col(Connection.weight).label("weight"),
                     col(Connection.freshness).label("freshness"),
                     col(Connection.effective_at).label("eff_at"),
+                    col(Connection.smart_rank_score).label("smart_score"),
                 )
                 .where(and_(*in_conds))
                 .order_by(*rev_order)
@@ -982,6 +1084,7 @@ async def _list_entity_connections_paginated_once(
                     col(Connection.weight).label("weight"),
                     col(Connection.freshness).label("freshness"),
                     col(Connection.effective_at).label("eff_at"),
+                    col(Connection.smart_rank_score).label("smart_score"),
                 )
                 .where(and_(*out_conds))
                 .order_by(*rev_order)
@@ -994,6 +1097,7 @@ async def _list_entity_connections_paginated_once(
                     col(Connection.weight).label("weight"),
                     col(Connection.freshness).label("freshness"),
                     col(Connection.effective_at).label("eff_at"),
+                    col(Connection.smart_rank_score).label("smart_score"),
                 )
                 .where(and_(*in_conds))
                 .order_by(*rev_order)
@@ -1009,22 +1113,31 @@ async def _list_entity_connections_paginated_once(
                     merged_top.c.weight,
                     merged_top.c.freshness,
                     merged_top.c.eff_at,
+                    merged_top.c.smart_score,
                 )
                 .order_by(
                     *(
                         [
-                            merged_top.c.eff_at.desc().nulls_last(),
-                            merged_top.c.weight.desc(),
-                            merged_top.c.freshness.desc(),
-                            merged_top.c.conn_id.desc(),
-                        ]
-                        if use_recent_event_sort
-                        else [
-                            merged_top.c.weight.desc(),
-                            merged_top.c.freshness.desc(),
+                            merged_top.c.smart_score.desc(),
                             merged_top.c.eff_at.desc().nulls_last(),
                             merged_top.c.conn_id.desc(),
                         ]
+                        if use_precomputed_smart_rank
+                        else (
+                            [
+                                merged_top.c.eff_at.desc().nulls_last(),
+                                merged_top.c.weight.desc(),
+                                merged_top.c.freshness.desc(),
+                                merged_top.c.conn_id.desc(),
+                            ]
+                            if use_recent_event_sort
+                            else [
+                                merged_top.c.weight.desc(),
+                                merged_top.c.freshness.desc(),
+                                merged_top.c.eff_at.desc().nulls_last(),
+                                merged_top.c.conn_id.desc(),
+                            ]
+                        )
                     )
                 )
                 .offset(fetch_offset)
@@ -1044,18 +1157,26 @@ async def _list_entity_connections_paginated_once(
             .order_by(
                 *(
                     [
-                        page_cte.c.eff_at.desc().nulls_last(),
-                        page_cte.c.weight.desc(),
-                        page_cte.c.freshness.desc(),
-                        page_cte.c.conn_id.desc(),
-                    ]
-                    if use_recent_event_sort
-                    else [
-                        page_cte.c.weight.desc(),
-                        page_cte.c.freshness.desc(),
+                        page_cte.c.smart_score.desc(),
                         page_cte.c.eff_at.desc().nulls_last(),
                         page_cte.c.conn_id.desc(),
                     ]
+                    if use_precomputed_smart_rank
+                    else (
+                        [
+                            page_cte.c.eff_at.desc().nulls_last(),
+                            page_cte.c.weight.desc(),
+                            page_cte.c.freshness.desc(),
+                            page_cte.c.conn_id.desc(),
+                        ]
+                        if use_recent_event_sort
+                        else [
+                            page_cte.c.weight.desc(),
+                            page_cte.c.freshness.desc(),
+                            page_cte.c.eff_at.desc().nulls_last(),
+                            page_cte.c.conn_id.desc(),
+                        ]
+                    )
                 )
             )
         )
@@ -1320,6 +1441,12 @@ async def update_typed_entity(
     session.add(db_obj)
     await session.commit()
     await session.refresh(db_obj)
+    await enqueue_dirty_work(
+        session,
+        reason="entity_updated",
+        entity_ids=[db_obj.id],
+        entity_type=entity_type.value,
+    )
     return db_obj
 
 
@@ -1365,5 +1492,9 @@ async def delete_typed_entity(
     await session.delete(db_obj)
     await session.commit()
     if affected_neighbors:
-        await recompute_entity_scores(session, affected_neighbors)
+        await enqueue_dirty_work(
+            session,
+            reason="connection_changed",
+            entity_ids=affected_neighbors,
+        )
     return {"message": f"{label} and associated connections deleted successfully"}

@@ -74,10 +74,10 @@
                   <td>Monotonic watermarks &amp; failed-slice backfill queue.</td>
                 </tr>
                 <tr>
-                  <td><a href="#cluster-events"><strong>cluster-events</strong></a></td>
-                  <td>Event-driven + post-stream</td>
-                  <td>Embeds new publications and groups them onto matching Events.</td>
-                  <td>Active &plusmn;72h event window; historical events frozen.</td>
+                  <td><a href="#cluster-events"><strong>precompute / cluster-events</strong></a></td>
+                  <td>In-ingest + 2-min worker</td>
+                  <td>Runs inside ingestion workers: embeds new publications, groups them onto Events, folds cross-page copies, and precomputes feed/event read projections.</td>
+                  <td>Active &plusmn;72h event window; drains <code>dirty_work_queue</code> with zero sync API load.</td>
                 </tr>
                 <tr>
                   <td><a href="#refresh-weights"><strong>refresh-weights</strong></a></td>
@@ -213,10 +213,14 @@
 
         <!-- 4. EVENT-DRIVEN & DISTRIBUTED SCALING -->
         <section id="distributed-scaling" class="section">
-          <h2>4. Event-Driven Execution &amp; Distributed Scaling</h2>
+          <h2>4. Ingestion-Owned Precomputation &amp; Distributed Scaling</h2>
           <p>
-            Grouping runs only when new information enters the graph: immediately when a publication or mention link is
-            created through the API, and incrementally at the end of each 15-minute streaming ingestion batch.
+            All heavy compute runs inside <code>caatch-ingestion</code> workers—never on interactive HTTP API pods.
+            Every 15-minute streaming batch computes embeddings, event clustering, cross-page article groups
+            (<code>event_mention_projection</code>), smart MMR person-event ranks (<code>smart_rank_score</code>), and
+            feed cards (<code>person_feed_projection</code>) directly before finishing. Rare manual/admin edits via the
+            API simply append a row to <code>dirty_work_queue</code> in under a millisecond, which a lightweight
+            2-minute worker drains automatically.
           </p>
 
           <div class="diagram-wrap">
